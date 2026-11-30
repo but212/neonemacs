@@ -3,12 +3,12 @@
 //! `mode` may hold a `BufferId` as a value, but this group never dereferences it.
 
 use crate::buffer::BufferId;
+use crate::effect::RecoveredFile;
 use crate::search::Pattern;
 use crate::width::Metrics;
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
-use alloc::vec::Vec;
 
 /// Kind of a command, for commands that chain (§6, §7, I-09).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,9 +145,7 @@ pub enum Confirm {
     RevertModified(BufferId),
     RecoverFile {
         id: BufferId,
-        doc: crate::Doc,
-        eol: crate::Eol,
-        rec_paths: Vec<String>,
+        recovered: RecoveredFile,
     },
 }
 
@@ -159,17 +157,47 @@ pub struct Isearch {
     pub text: String,
     /// Point when the search started; restored on cancel and used after backspace.
     pub origin: usize,
-    /// Where the next incremental search starts: the start of the current match.
-    pub anchor: usize,
-    /// The current match as `start..end`, or `None` when the text is empty or nothing matches.
-    pub found: Option<(usize, usize)>,
+    pub(crate) progress: SearchProgress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchProgress {
+    Anchor(usize),
+    Hit(usize, usize),
+    /// A repeat missed, but another forward repeat still needs to advance past this point.
+    MissAfterEmptyHit(usize),
+}
+
+impl SearchProgress {
+    pub(crate) const fn anchor(self) -> usize {
+        match self {
+            Self::Anchor(at) | Self::Hit(at, _) | Self::MissAfterEmptyHit(at) => at,
+        }
+    }
+
+    pub(crate) const fn empty_hit(self) -> Option<usize> {
+        match self {
+            Self::Hit(start, end) if start == end => Some(start),
+            Self::MissAfterEmptyHit(at) => Some(at),
+            _ => None,
+        }
+    }
 }
 
 impl Isearch {
+    /// The current match as `start..end`, excluding hits from before a miss.
+    #[must_use]
+    pub const fn found(&self) -> Option<(usize, usize)> {
+        match self.progress {
+            SearchProgress::Hit(start, end) => Some((start, end)),
+            _ => None,
+        }
+    }
+
     /// A non-empty search text with no match.
     #[must_use]
     pub const fn failed(&self) -> bool {
-        !self.text.is_empty() && self.found.is_none()
+        !self.text.is_empty() && self.found().is_none()
     }
 }
 

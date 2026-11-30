@@ -23,7 +23,7 @@ pub fn request_open(
     fx.push(Effect::ReadFile {
         target: ReadTarget::Open { line, show },
         path: ed.resolve_path(path).as_str().to_owned(),
-        max_size: ed.config().max_file_size,
+        max_size: ed.config().max_file_size(),
     });
     fx
 }
@@ -50,6 +50,9 @@ pub(crate) fn find_file(ed: Editor, input: &str, fx: Effects) -> (Editor, Effect
 
 pub(crate) fn revert_buffer(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let id = ed.window().buffer;
+    if ed.buffer().file_path().is_none() {
+        return (ed.set_message("Buffer has no file to revert to"), fx);
+    }
     if ed.buffer().modified() {
         let ed = ed.confirm(
             Confirm::RevertModified(id),
@@ -69,7 +72,7 @@ pub(crate) fn revert_now(ed: Editor, id: BufferId, mut fx: Effects) -> (Editor, 
     fx.push(Effect::ReadFile {
         target: ReadTarget::Revert(id),
         path,
-        max_size: ed.config().max_file_size,
+        max_size: ed.config().max_file_size(),
     });
     (ed, fx)
 }
@@ -84,8 +87,8 @@ pub fn file_read(
     result: Result<Option<RawFile>, String>,
     mut fx: Effects,
 ) -> (Editor, Effects) {
-    let max_size = ed.config().max_file_size;
-    let default_eol = ed.config().default_eol;
+    let max_size = ed.config().max_file_size();
+    let default_eol = ed.config().default_eol();
     let file = ed.resolve_path(&path);
     match (target, result) {
         (ReadTarget::Open { line, show }, Ok(read)) => {
@@ -143,21 +146,28 @@ pub fn file_read(
     }
 }
 
-/// Prompts the user to restore an orphan `.rec` backup when a newly opened buffer has one.
+/// Prompts for a crash backup or reports why it could not be read.
 #[must_use]
-pub fn recovery_probed(ed: Editor, id: BufferId, rec: Option<RecoveredFile>) -> Editor {
-    let Some(rec) = rec else {
+pub fn recovery_probed(
+    ed: Editor,
+    id: BufferId,
+    result: Result<Option<RecoveredFile>, String>,
+) -> Editor {
+    let Some(buffer) = ed.buffers().iter().find(|b| b.id() == id) else {
         return ed;
     };
-    if !ed.buffers().iter().any(|b| b.id() == id) {
-        return ed;
+    let name = buffer.name();
+    match result {
+        Ok(Some(rec)) => {
+            let prompt = format!("Recover {name} from crash backup? (y or n)");
+            ed.enqueue_recovery(id, rec, prompt)
+        }
+        Ok(None) => ed,
+        Err(error) => {
+            let notice = format!("Cannot recover {name}: {error}");
+            ed.append_message(notice)
+        }
     }
-    let name = ed.buffer_by_id(id).name().to_owned();
-    ed.enqueue_recovery(
-        id,
-        rec,
-        format!("Recover {name} from crash backup? (y or n)"),
-    )
 }
 
 #[cfg(test)]
@@ -166,7 +176,7 @@ mod tests {
 
     use super::*;
     use crate::Doc;
-    use crate::config::Config;
+    use crate::config::{Config, Setting, Value};
     use crate::eol::Eol;
     use crate::file::RawFile;
     use crate::file::{Backing, DiskState, FilePath};
@@ -174,10 +184,11 @@ mod tests {
 
     /// An editor whose `max-file-size` is 4 bytes.
     fn small_limit() -> Editor {
-        Editor::new(Config {
-            max_file_size: 4,
-            ..Config::default()
-        })
+        Editor::new(
+            Config::default()
+                .set(Setting::MaxFileSize, Value::Int(4))
+                .unwrap(),
+        )
     }
 
     #[test]
@@ -348,7 +359,7 @@ mod tests {
 
     #[test]
     fn open_emits_probe_recovery_and_confirm_handles_yes_no_cancel() {
-        use crate::effect::{Event, RecoveredFile};
+        use crate::effect::{Event, RecoveredFile, RecoveryCleanup, RecoverySnapshotRef};
         use crate::keymap::{Code, Key};
         use crate::step;
         use core::time::Duration;
@@ -377,12 +388,26 @@ mod tests {
             }]
         );
 
+        let cleanup = RecoveryCleanup {
+            directory: b"/state".to_vec(),
+            directory_id: [1, 2],
+            snapshots: alloc::vec![RecoverySnapshotRef {
+                name: b"1-1-abc.rec".to_vec(),
+                file_id: [1, 3],
+            }],
+        };
         let rec = RecoveredFile {
             doc: Doc::from_bytes(b"recovered"),
             eol: Eol::Crlf,
-            rec_paths: alloc::vec!["/state/1-1-abc.rec".to_owned()],
+            cleanup: cleanup.clone(),
         };
-        let (ed, fx) = step(ed, Event::RecoveryProbed { id, rec: Some(rec) });
+        let (ed, fx) = step(
+            ed,
+            Event::RecoveryProbed {
+                id,
+                result: Ok(Some(rec)),
+            },
+        );
         assert!(fx.is_empty());
         assert!(matches!(
             ed.mode(),
@@ -402,12 +427,7 @@ mod tests {
         let (ed_no, fx_no) = step(ed.clone(), Event::Key(Key::plain(Code::Char('n'))));
         assert_eq!(*ed_no.buffer().text(), Doc::from_bytes(b"disk"));
         assert!(!ed_no.buffer().modified());
-        assert_eq!(
-            fx_no,
-            [Effect::DeleteRecovery {
-                rec_paths: alloc::vec!["/state/1-1-abc.rec".to_owned()],
-            }]
-        );
+        assert_eq!(fx_no, [Effect::DeleteRecovery(cleanup.clone())]);
 
         // 'y' restores doc & eol, marks modified, preserves disk Backing, and deletes .rec.
         let (ed_yes, fx_yes) = step(ed, Event::Key(Key::plain(Code::Char('y'))));
@@ -415,11 +435,17 @@ mod tests {
         assert_eq!(ed_yes.buffer().eol(), Eol::Crlf);
         assert!(ed_yes.buffer().modified());
         assert_eq!(ed_yes.buffer().backing().disk(), disk);
-        assert_eq!(
-            fx_yes,
-            [Effect::DeleteRecovery {
-                rec_paths: alloc::vec!["/state/1-1-abc.rec".to_owned()],
-            }]
-        );
+        assert_eq!(fx_yes, [Effect::DeleteRecovery(cleanup)]);
+    }
+
+    #[test]
+    fn revert_buffer_on_modified_unbacked_buffer_does_not_confirm() {
+        let ed = crate::test_support::typ(editor(), "unsaved scratch text");
+        assert!(ed.buffer().modified());
+        assert!(ed.buffer().file_path().is_none());
+        let (ed, fx) = revert_buffer(ed, Vec::new());
+        assert_eq!(ed.mode(), &crate::editor::Mode::normal());
+        assert_eq!(ed.message(), "Buffer has no file to revert to");
+        assert!(fx.is_empty());
     }
 }

@@ -55,18 +55,18 @@ fn make_file_session(
 #[test]
 fn idle_backup_writes_rec_and_removes_on_save_and_kill() {
     let orig_dir = tempfile::tempdir().unwrap();
-    let rec_dir = tempfile::tempdir().unwrap();
+    let rec_dir = orig_dir.path().join("recovery");
     let target_file = orig_dir.path().join("note.txt");
     fs::write(&target_file, b"init").unwrap();
 
-    let (mut session, id) = make_file_session(&target_file, rec_dir.path());
+    let (mut session, id) = make_file_session(&target_file, &rec_dir);
     session.handle_event(&press(KeyCode::Char('X'), KeyModifiers::NONE));
     assert!(session.ed.buffer_by_id(id).modified());
 
     thread::sleep(Duration::from_millis(30));
     session.tick();
 
-    let expected_rec = rec_dir.path().join(recovery_file_name(
+    let expected_rec = rec_dir.join(recovery_file_name(
         std::process::id(),
         id,
         session.ed.buffer_by_id(id).file_path(),
@@ -110,9 +110,19 @@ fn idle_backup_writes_rec_and_removes_on_save_and_kill() {
     );
 }
 
+fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.prefix("recovery-").tempdir().unwrap()
+}
+
 #[test]
 fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
-    let state_dir = tempfile::tempdir().unwrap();
+    let state_dir = private_tempdir();
     let work_dir = tempfile::tempdir().unwrap();
     let file_a = work_dir.path().join("crash_a.txt");
     let file_b = work_dir.path().join("crash_b.txt");
@@ -121,12 +131,11 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
 
     let resolved_a = FilePath::resolve("", file_a.to_str().unwrap());
     let resolved_b = FilePath::resolve("", file_b.to_str().unwrap());
-    let rec_dir = state_dir.path().join("neonemacs").join("recovery");
-    fs::create_dir_all(&rec_dir).unwrap();
+    let rec_dir = state_dir.path();
 
     // Two orphan .rec files for crash_a.txt (older + newer) and one for crash_b.txt.
     let rec_a1 = write_recovery_file(
-        &rec_dir,
+        rec_dir,
         std::process::id().wrapping_add(1),
         &RecoverySnapshot {
             buffer_id: BufferId(1),
@@ -138,7 +147,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
     )
     .unwrap();
     let rec_a2 = write_recovery_file(
-        &rec_dir,
+        rec_dir,
         std::process::id().wrapping_add(2),
         &RecoverySnapshot {
             buffer_id: BufferId(1),
@@ -150,7 +159,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
     )
     .unwrap();
     let rec_b = write_recovery_file(
-        &rec_dir,
+        rec_dir,
         std::process::id().wrapping_add(3),
         &RecoverySnapshot {
             buffer_id: BufferId(2),
@@ -178,7 +187,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
                 line: None,
             },
         ],
-        Some(&rec_dir),
+        rec_dir,
     );
     assert!(matches!(ed.mode(), Mode::Confirm { .. }));
     assert!(ed.message().contains("crash_a.txt"));
@@ -193,6 +202,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
     // Decline second file: keeps on-disk-b, deletes rec_b, and returns to Normal mode.
     session.handle_event(&press(KeyCode::Char('n'), KeyModifiers::NONE));
     assert!(!rec_b.exists());
+    assert_eq!(fs::read_dir(rec_dir).unwrap().count(), 0);
     assert!(matches!(session.ed.mode(), Mode::Normal { .. }));
 
     let buf_a = session
@@ -213,14 +223,69 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
 }
 
 #[test]
+fn recovery_confirmation_keeps_snapshot_in_replaced_directory_and_reports_it() {
+    let rec_dir = private_tempdir();
+    let replacement_dir = private_tempdir();
+    let work = tempfile::tempdir().unwrap();
+    let target = work.path().join("note.txt");
+    fs::write(&target, b"on-disk").unwrap();
+    let mut snap = RecoverySnapshot {
+        buffer_id: BufferId(1),
+        path: Some(
+            FilePath::resolve("", target.to_str().unwrap())
+                .as_str()
+                .to_owned(),
+        ),
+        name: "note.txt".to_owned(),
+        doc: Doc::from_bytes(b"original backup"),
+        eol: Eol::Lf,
+    };
+    let original = write_recovery_file(rec_dir.path(), 0, &snap).unwrap();
+    let lua = lua::new_state().unwrap();
+    let ed = open_files_with_recovery_dir(
+        lua::bootstrap(Editor::default(), &lua),
+        Some(&lua),
+        &[FileArg {
+            path: target,
+            line: None,
+        }],
+        rec_dir.path(),
+    );
+    assert!(matches!(ed.mode(), Mode::Confirm { .. }));
+
+    snap.doc = Doc::from_bytes(b"replacement backup");
+    let replacement = write_recovery_file(replacement_dir.path(), 0, &snap).unwrap();
+    let replacement_bytes = fs::read(&replacement).unwrap();
+    let moved = work.path().join("previous-recovery");
+    fs::rename(rec_dir.path(), &moved).unwrap();
+    fs::rename(replacement_dir.path(), rec_dir.path()).unwrap();
+
+    let mut session = ShellSession::with_recovery_dir(ed, lua, None);
+    session.handle_event(&press(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(
+        *session.ed.buffer().text(),
+        Doc::from_bytes(b"original backup")
+    );
+    assert!(
+        session
+            .ed
+            .message()
+            .contains("Cannot clean up crash backups")
+    );
+    assert_eq!(fs::read(&original).unwrap(), replacement_bytes);
+    assert!(moved.join(original.file_name().unwrap()).exists());
+}
+
+#[test]
 fn idle_backup_skips_scratch_buffer_without_path() {
-    let rec_dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let rec_dir = state_dir.path().join("recovery");
     let lua = lua::new_state().unwrap();
     let ed = lua::bootstrap(Editor::new(Config::default()), &lua);
     let scratch_id = ed.buffer().id();
     assert!(ed.buffer_by_id(scratch_id).file_path().is_none());
 
-    let mut session = ShellSession::with_recovery_dir(ed, lua, Some(rec_dir.path().to_path_buf()));
+    let mut session = ShellSession::with_recovery_dir(ed, lua, Some(rec_dir.clone()));
     session.set_idle_backup_delay(Duration::from_millis(15));
     session.handle_event(&press(KeyCode::Char('S'), KeyModifiers::NONE));
     assert!(session.ed.buffer_by_id(scratch_id).modified());
@@ -229,5 +294,73 @@ fn idle_backup_skips_scratch_buffer_without_path() {
     session.tick();
     thread::sleep(Duration::from_millis(50));
 
-    assert_eq!(fs::read_dir(rec_dir.path()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&rec_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn interactive_find_file_probes_session_recovery_dir_and_disabled_never_probes() {
+    let isolated_dir = private_tempdir();
+    let work_dir = tempfile::tempdir().unwrap();
+    let target = work_dir.path().join("note.txt");
+    fs::write(&target, b"on-disk").unwrap();
+
+    let target_str = target.to_str().unwrap();
+    let resolved = FilePath::resolve("", target_str);
+    write_recovery_file(
+        isolated_dir.path(),
+        std::process::id().wrapping_add(11),
+        &RecoverySnapshot {
+            buffer_id: BufferId(1),
+            path: Some(resolved.as_str().to_owned()),
+            name: "note.txt".to_owned(),
+            doc: Doc::from_bytes(b"from-isolated-rec"),
+            eol: Eol::Lf,
+        },
+    )
+    .unwrap();
+
+    // The snapshot outgrew max-file-size after opening. Recovery has a separate limit.
+    // A session with Some(isolated_dir) probes isolated_dir on C-x C-f.
+    let lua = lua::new_state().unwrap();
+    let config = Config::default()
+        .set(
+            neonemacs::core::Setting::MaxFileSize,
+            neonemacs::core::Value::Int(7),
+        )
+        .unwrap();
+    let ed = lua::bootstrap(Editor::new(config), &lua);
+    let mut session =
+        ShellSession::with_recovery_dir(ed, lua, Some(isolated_dir.path().to_path_buf()));
+    session.handle_event(&press(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    session.handle_event(&press(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    for c in target_str.chars() {
+        session.handle_event(&press(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    session.handle_event(&press(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert!(
+        matches!(session.ed.mode(), Mode::Confirm { .. }),
+        "expected recovery confirm prompt, got {:?} (msg={:?})",
+        session.ed.mode(),
+        session.ed.message()
+    );
+    assert!(session.ed.message().contains("Recover note.txt"));
+    session.handle_event(&press(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(
+        *session.ed.buffer().text(),
+        Doc::from_bytes(b"from-isolated-rec")
+    );
+
+    // 2. Session with None disables recovery probing.
+    let lua2 = lua::new_state().unwrap();
+    let ed2 = lua::bootstrap(Editor::new(Config::default()), &lua2);
+    let mut disabled = ShellSession::with_recovery_dir(ed2, lua2, None);
+    disabled.handle_event(&press(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    disabled.handle_event(&press(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    for c in target_str.chars() {
+        disabled.handle_event(&press(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    disabled.handle_event(&press(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(disabled.ed.mode(), Mode::Normal { .. }));
+    assert_eq!(*disabled.ed.buffer().text(), Doc::from_bytes(b"on-disk"));
 }

@@ -178,6 +178,7 @@ fn busy_rejection_attaches_notice_and_completion_delivers_multiline_output() {
     tx.send(Ok("line1\nline2\n".to_owned())).unwrap();
     session.tick();
     assert!(session.active_shell.is_none());
+    assert_eq!(session.ed.message(), "");
     assert!(
         session
             .ed
@@ -186,6 +187,67 @@ fn busy_rejection_attaches_notice_and_completion_delivers_multiline_output() {
             .any(|b| b.name() == "*Shell Command Output*"
                 && *b.text() == Doc::from_bytes(b"line1\nline2"))
     );
+}
+
+#[test]
+fn multiline_shell_completion_preserves_unrelated_echo() {
+    let mut session = make_session();
+    let (tx, rx) = mpsc::channel();
+    session.active_shell = Some(ActiveShell::new(rx));
+    session.ed = session.ed.set_message("Cannot save notes.txt");
+
+    tx.send(Ok("line1\nline2\n".to_owned())).unwrap();
+    session.tick();
+
+    assert!(session.active_shell.is_none());
+    assert_eq!(session.ed.message(), "Cannot save notes.txt");
+}
+
+#[test]
+fn find_file_probes_configured_directory_even_without_a_worker() {
+    use crate::core::{BufferId, FilePath};
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("recovery");
+    fs::write(&rec_dir, b"not a directory").unwrap();
+    let target = dir.path().join("notes.txt");
+    fs::write(&target, b"saved").unwrap();
+    let lua = lua::new_state().unwrap();
+    let ed = lua::bootstrap(Editor::new(Config::default()), &lua);
+    let mut session = ShellSession::with_recovery_dir(ed, lua, Some(rec_dir.clone()));
+    assert!(session.recovery.is_none());
+
+    fs::remove_file(&rec_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&rec_dir).unwrap();
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(&rec_dir).unwrap();
+    let path = target.to_str().unwrap();
+    crate::shell::recovery::write_recovery_file(
+        &rec_dir,
+        0,
+        &RecoverySnapshot {
+            buffer_id: BufferId(1),
+            path: Some(FilePath::resolve("", path).as_str().to_owned()),
+            name: "notes.txt".to_owned(),
+            doc: Doc::from_bytes(b"unsaved"),
+            eol: Eol::Lf,
+        },
+    )
+    .unwrap();
+
+    for key in ['x', 'f'] {
+        session.handle_event(&press(KeyCode::Char(key), KeyModifiers::CONTROL));
+    }
+    for c in path.chars() {
+        session.handle_event(&press(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    session.handle_event(&press(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(session.ed.message().contains("Recover notes.txt"));
 }
 
 #[test]
@@ -298,7 +360,7 @@ fn print_styled_row_aligns_wide_hangul_and_combining_marks_without_shifting_colo
         &mut expected,
         SetForegroundColor(Color::Green),
         Print("\"가\""),
-        ResetColor,
+        SetForegroundColor(Color::Reset),
         Print(" "),
         SetForegroundColor(Color::Cyan),
         Print("let"),
@@ -334,7 +396,7 @@ fn print_styled_row_aligns_wide_hangul_and_combining_marks_without_shifting_colo
         &mut comb_expected,
         SetForegroundColor(Color::Cyan),
         Print("e\u{0301}"),
-        ResetColor,
+        SetForegroundColor(Color::Reset),
         Print(" "),
         SetForegroundColor(Color::Yellow),
         Print("1"),
@@ -342,6 +404,110 @@ fn print_styled_row_aligns_wide_hangul_and_combining_marks_without_shifting_colo
     )
     .unwrap();
     assert_eq!(comb_out, comb_expected);
+}
+
+#[test]
+fn print_styled_row_preserves_reverse_across_syntax_to_normal_transitions() {
+    use crossterm::style::{Attribute, SetAttribute};
+    let cell = |glyph: &str, style: TokenKind| crate::shell::render::Cell {
+        glyph: glyph.into(),
+        style,
+        reverse: true,
+    };
+    let cells = [
+        cell("l", TokenKind::Keyword),
+        cell("e", TokenKind::Keyword),
+        cell("t", TokenKind::Keyword),
+        cell(" ", TokenKind::Normal),
+        cell("1", TokenKind::Number),
+        cell(";", TokenKind::Normal),
+    ];
+
+    let mut out = Vec::new();
+    print_styled_row(&mut out, &cells, &mut String::new()).unwrap();
+    let s = String::from_utf8(out.clone()).unwrap();
+    let mid_row = s.strip_suffix("\x1b[0m").expect("row ends with ResetColor");
+    assert!(
+        !mid_row.contains("\x1b[0m"),
+        "SGR 0 must not appear mid-row and clear Reverse: {s:?}"
+    );
+    assert!(
+        mid_row.contains("\x1b[39m"),
+        "TokenKind::Normal transition should emit SGR 39: {s:?}"
+    );
+
+    let mut expected = Vec::new();
+    queue!(
+        &mut expected,
+        SetAttribute(Attribute::Reverse),
+        SetForegroundColor(Color::Cyan),
+        Print("let"),
+        SetForegroundColor(Color::Reset),
+        Print(" "),
+        SetForegroundColor(Color::Yellow),
+        Print("1"),
+        SetForegroundColor(Color::Reset),
+        Print(";"),
+        SetAttribute(Attribute::NoReverse),
+        ResetColor
+    )
+    .unwrap();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn drain_events_stops_immediately_on_quit_and_suspend() {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    let mut session = make_session();
+    let queued = RefCell::new(VecDeque::from([
+        press(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        press(KeyCode::Char('a'), KeyModifiers::NONE),
+    ]));
+    let mut polls = 0usize;
+    session
+        .drain_events_with(
+            || Ok(queued.borrow_mut().pop_front().unwrap()),
+            || {
+                polls += 1;
+                Ok(!queued.borrow().is_empty())
+            },
+        )
+        .unwrap();
+
+    assert!(session.is_quit());
+    assert_eq!(polls, 1, "must not poll again after quit key");
+    assert_eq!(
+        queued.borrow().len(),
+        1,
+        "trailing queued key must remain unread"
+    );
+    assert_eq!(*session.ed.buffer().text(), Doc::from_bytes(b""));
+
+    #[cfg(unix)]
+    {
+        let mut session = make_session();
+        let queued = RefCell::new(VecDeque::from([
+            press(KeyCode::Char('z'), KeyModifiers::CONTROL),
+            press(KeyCode::Char('b'), KeyModifiers::NONE),
+        ]));
+        let mut polls = 0usize;
+        session
+            .drain_events_with(
+                || Ok(queued.borrow_mut().pop_front().unwrap()),
+                || {
+                    polls += 1;
+                    Ok(!queued.borrow().is_empty())
+                },
+            )
+            .unwrap();
+        assert!(session.pending_suspend);
+        assert_eq!(polls, 0, "must not poll again after suspend key");
+        assert_eq!(queued.borrow().len(), 1);
+        assert_eq!(*session.ed.buffer().text(), Doc::from_bytes(b""));
+    }
 }
 
 #[test]
@@ -442,7 +608,7 @@ fn reload_init_replaces_settings_and_keeps_documents() {
     );
     assert_eq!(session.ed.message(), "Loaded init.lua");
     assert_eq!(bound(&session, "C-x 9").as_deref(), Some("hello"));
-    assert_eq!(session.ed.config().fill_column, 85);
+    assert_eq!(session.ed.config().fill_column(), 85);
     assert_eq!(*session.ed.buffer().text(), Doc::from_bytes(b"ab"));
     assert!(session.ed.buffer().modified());
 
@@ -454,7 +620,7 @@ fn reload_init_replaces_settings_and_keeps_documents() {
     // A setting that the new file no longer makes is gone, as after a restart.
     reload(&mut session, "");
     assert_eq!(bound(&session, "C-x 9"), None);
-    assert_eq!(session.ed.config().fill_column, 70);
+    assert_eq!(session.ed.config().fill_column(), 70);
     assert_eq!(
         bound(&session, "C-x 2").as_deref(),
         Some("split-window-below")
@@ -546,19 +712,167 @@ fn suspend_key_and_full_redraw_behavior() {
 }
 
 #[test]
+fn recovery_worker_start_failure_appends_a_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_dir = dir.path().join("file");
+    std::fs::write(&not_a_dir, b"").unwrap();
+    let lua = lua::new_state().unwrap();
+    let ed = Editor::new(Config::default()).set_message("Earlier startup notice");
+    let session = ShellSession::with_recovery_dir(ed, lua, Some(not_a_dir));
+    assert!(session.recovery.is_none());
+    assert!(
+        session
+            .ed
+            .message()
+            .starts_with("Earlier startup notice; Crash backups disabled:")
+    );
+}
+
+#[test]
+fn idle_backup_reports_both_first_failures_after_a_prompt() {
+    use crate::core::{Backing, DiskState, FilePath};
+    use crate::shell::recovery::recovery_file_name;
+    use std::{fs, thread};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("recovery");
+    let mut ed = Editor::default();
+    let mut targets = Vec::new();
+    for name in ["first.txt", "second.txt"] {
+        let path = FilePath::resolve("", &dir.path().join(name).to_string_lossy());
+        let (next, id) = ed.add_buffer(
+            name,
+            Doc::from_bytes(b"unsaved"),
+            Backing::file(path.clone(), DiskState::Unknown),
+        );
+        ed = next.with_buffer(id, crate::core::Buffer::mark_modified);
+        targets.push((id, path));
+    }
+    let mut session =
+        ShellSession::with_recovery_dir(ed, lua::new_state().unwrap(), Some(rec_dir.clone()));
+    for (id, path) in &targets {
+        fs::create_dir(rec_dir.join(recovery_file_name(
+            std::process::id(),
+            *id,
+            Some(path.as_str()),
+        )))
+        .unwrap();
+    }
+    session.ed = step(session.ed, CoreEvent::Run("find-file".to_owned())).0;
+    assert!(matches!(session.ed.mode(), Mode::Prompt(_)));
+    let prompt = session.ed.message().to_owned();
+    session.set_idle_backup_delay(Duration::ZERO);
+    session.tick();
+    session.set_idle_backup_delay(Duration::from_secs(60));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        session.tick();
+        if targets.iter().all(|(id, _)| {
+            matches!(
+                session.tracked_backups[id].attempt,
+                BackupAttempt::FailedAt(_)
+            )
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker did not report both failures"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(session.ed.message(), prompt);
+    session.handle_event(&press(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    session.tick();
+    assert!(session.ed.message().contains("Cannot back up first.txt:"));
+    assert!(session.ed.message().contains("Cannot back up second.txt:"));
+}
+
+#[test]
+fn idle_backup_retries_an_unchanged_snapshot_after_a_write_failure() {
+    use crate::core::{Backing, DiskState, FilePath};
+    use crate::shell::recovery::{parse_recovery_file, recovery_file_name};
+    use std::{fs, thread};
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let rec_dir = state_dir.path().join("recovery");
+    let path = FilePath::resolve("", &state_dir.path().join("note.txt").to_string_lossy());
+    let ed = Editor::default()
+        .with_current_buffer(|buf| {
+            buf.set_name("note.txt")
+                .set_backing(Backing::file(path.clone(), DiskState::Unknown))
+        })
+        .insert_at(0, b"unsaved");
+    let id = ed.buffer().id();
+    let mut session =
+        ShellSession::with_recovery_dir(ed, lua::new_state().unwrap(), Some(rec_dir.clone()));
+    session.set_idle_backup_delay(Duration::ZERO);
+    session.ed = step(session.ed, CoreEvent::Run("find-file".to_owned())).0;
+    assert!(matches!(session.ed.mode(), Mode::Prompt(_)));
+    let prompt = session.ed.message().to_owned();
+
+    // An existing directory at the destination makes the atomic rename fail.
+    let destination = rec_dir.join(recovery_file_name(
+        std::process::id(),
+        id,
+        Some(path.as_str()),
+    ));
+    fs::create_dir(&destination).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let failed_at = loop {
+        session.tick();
+        if let BackupAttempt::FailedAt(at) = session.tracked_backups[&id].attempt {
+            break at;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker did not report the failed write"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(session.ed.message(), prompt);
+
+    fs::remove_dir(&destination).unwrap();
+    session.tick();
+    assert!(
+        matches!(session.tracked_backups[&id].attempt, BackupAttempt::FailedAt(at) if at == failed_at)
+    );
+    assert!(!destination.exists());
+    session.tracked_backups.get_mut(&id).unwrap().attempt =
+        BackupAttempt::FailedAt(failed_at - MIN_BACKUP_RETRY_DELAY);
+    session.tick();
+    assert!(matches!(
+        session.tracked_backups[&id].attempt,
+        BackupAttempt::Retry
+    ));
+    assert_eq!(session.ed.message(), prompt);
+    session.handle_event(&press(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    session.tick();
+    assert!(session.ed.message().contains("Cannot back up note.txt"));
+
+    // Dropping the worker drains pending writes without removing recovery files.
+    drop(session.recovery.take());
+    let raw = fs::read(&destination).unwrap();
+    let (_, body) = parse_recovery_file(&raw).unwrap();
+    assert_eq!(body, b"unsaved");
+}
+
+#[test]
 fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
     use crate::core::Eol;
     use crate::shell::recovery::parse_recovery_file;
     use std::time::Duration;
 
-    let rec_dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let rec_dir = state_dir.path().join("recovery");
     let work_dir = tempfile::tempdir().unwrap();
     let file_path = work_dir.path().join("note.txt");
     std::fs::write(&file_path, b"init\n").unwrap();
 
     let lua = lua::new_state().unwrap();
     let ed = lua::bootstrap(Editor::new(Config::default()), &lua);
-    let mut session = ShellSession::with_recovery_dir(ed, lua, Some(rec_dir.path().to_path_buf()));
+    let mut session = ShellSession::with_recovery_dir(ed, lua, Some(rec_dir.clone()));
     session.idle_backup_delay = Duration::from_secs(60);
 
     // Open file and modify it
@@ -586,7 +900,7 @@ fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut rec_file = None;
     while std::time::Instant::now() < deadline {
-        if let Some(entry) = std::fs::read_dir(rec_dir.path())
+        if let Some(entry) = std::fs::read_dir(&rec_dir)
             .unwrap()
             .flatten()
             .find(|e| e.file_name().to_string_lossy().ends_with(".rec"))

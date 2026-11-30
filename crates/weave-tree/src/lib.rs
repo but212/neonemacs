@@ -625,11 +625,6 @@ impl<S: Summary> WeaveTree<S> {
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.total_bytes() == 0
-    }
-
-    #[must_use]
     pub fn is_boundary(&self, offset: usize) -> bool {
         let total = self.total_bytes();
         if offset > total {
@@ -655,7 +650,7 @@ impl<S: Summary> WeaveTree<S> {
     }
 
     fn leading_raw_bytes3(&self, offset: usize) -> ([u8; 3], usize) {
-        let win_end = (offset + 6).min(self.total_bytes());
+        let win_end = offset.saturating_add(6).min(self.total_bytes());
         let win_len = win_end.saturating_sub(offset);
         let buf = self.read_small_range::<6>(offset..win_end);
         extract_leading_raw3(&buf[..win_len])

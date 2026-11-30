@@ -19,8 +19,7 @@ fn run(files: &[FileArg]) -> io::Result<()> {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    match parse_args(&args) {
+    match parse_args(env::args_os().skip(1)) {
         Ok(Invocation::Run(files)) => {
             if let Err(e) = run(&files) {
                 eprintln!("neonemacs: {e}");

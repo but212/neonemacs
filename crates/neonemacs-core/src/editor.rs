@@ -20,6 +20,7 @@ use crate::keymap::{KeyAliases, Keymap};
 use crate::syntax::SyntaxRegistry;
 use crate::window::WindowManager;
 pub use documents::KillRing;
+pub(crate) use interaction::SearchProgress;
 pub use interaction::{
     Confirm, Direction, Isearch, LastCommand, MatchKind, Mode, Prefix, Prompt, Purpose,
     QueryReplace,
@@ -66,7 +67,7 @@ impl Editor {
             height: 0,
         };
         Self {
-            buffers: BufferPool::new(),
+            buffers: BufferPool::new(config.default_eol()),
             windows: WindowManager::new(initial_window),
             kill_ring: KillRing::new(),
             mode: Mode::normal(),
@@ -154,15 +155,7 @@ impl Editor {
         rec: crate::effect::RecoveredFile,
         text: String,
     ) -> Self {
-        self.confirm(
-            Confirm::RecoverFile {
-                id,
-                doc: rec.doc,
-                eol: rec.eol,
-                rec_paths: rec.rec_paths,
-            },
-            text,
-        )
+        self.confirm(Confirm::RecoverFile { id, recovered: rec }, text)
     }
 
     /// Advances to the next queued recovery prompt whose buffer still exists, if any.
@@ -330,25 +323,54 @@ impl Editor {
     /// Killing the last buffer leaves an empty `*scratch*` (A4).
     #[must_use]
     pub fn kill_buffer_id(mut self, id: BufferId) -> Self {
-        let (buffers, replacement) = self.buffers.kill(id);
+        if self.window().buffer == id {
+            self.last = LastCommand::Other;
+        }
+        let (buffers, replacement) = self.buffers.kill(id, self.settings.config.default_eol());
         self.buffers = buffers;
         let saved = self.buffer_by_id(replacement).saved_point();
         self.windows = self.windows.retarget(id, replacement, saved);
         self
     }
 
+    /// Shows `id` in `index` without changing which window is selected.
+    pub(crate) fn show_buffer_in_window(mut self, index: usize, id: BufferId) -> Self {
+        let old = *self.windows.layout().leaf(index);
+        if old.buffer == id {
+            return self;
+        }
+        self = self.with_buffer(old.buffer, |b| b.set_saved_point(old.point));
+        let point = self.buffer_by_id(id).saved_point();
+        if index == self.windows.selected() {
+            self.last = LastCommand::Other;
+        }
+        self.set_window(
+            index,
+            Window {
+                buffer: id,
+                point,
+                top: 0,
+                ..old
+            },
+        )
+    }
+
     /// Replaces the selected window with `f` applied to it (I-19).
     #[must_use]
-    pub fn with_window(mut self, f: impl FnOnce(Window) -> Window) -> Self {
+    pub fn with_window(self, f: impl FnOnce(Window) -> Window) -> Self {
         let w = f(*self.window());
+        let index = self.windows.selected();
+        self.set_window(index, w)
+    }
+
+    fn set_window(mut self, index: usize, w: Window) -> Self {
         let text = self.buffer_by_id(w.buffer).text();
         let w = Window {
             point: text.floor_boundary(w.point),
             top: text.floor_boundary(w.top),
             ..w
         };
-        let sel = self.windows.selected();
-        self.windows = self.windows.set_leaf(sel, w);
+        self.windows = self.windows.set_leaf(index, w);
         self
     }
 
@@ -386,17 +408,15 @@ impl Editor {
 
     /// Snaps `point` and resets `top` for every window displaying buffer `id` (I-01).
     #[must_use]
-    pub fn snap_windows_for_buffer(self, id: BufferId) -> Self {
-        self.reset_windows_for_buffer(id, |w| w.point)
-    }
-
-    /// Moves every window displaying buffer `id` to `point(window)`, snapped, with `top` reset.
-    fn reset_windows_for_buffer(mut self, id: BufferId, point: impl Fn(&Window) -> usize) -> Self {
+    pub fn snap_windows_for_buffer(mut self, id: BufferId) -> Self {
+        if self.window().buffer == id {
+            self.last = LastCommand::Other;
+        }
         let text = self.buffers.get_by_id(id).text();
         self.windows = self.windows.map_windows(&|w| {
             if w.buffer == id {
                 Window {
-                    point: text.floor_boundary(point(&w)),
+                    point: text.floor_boundary(w.point),
                     top: 0,
                     ..w
                 }
@@ -410,11 +430,16 @@ impl Editor {
     /// Adds a buffer and returns its id. Ids are never reused.
     #[must_use]
     pub fn add_buffer(mut self, name: &str, text: Doc, backing: Backing) -> (Self, BufferId) {
-        let (buffers, id) = self.buffers.add(name, text, backing);
+        let eol = self.settings.config.default_eol();
+        let (buffers, id) = self.buffers.add(name, text, backing, eol);
         self.buffers = buffers;
-        let eol = self.settings.config.default_eol;
-        let ed = self.with_buffer(id, |b| b.set_eol(eol));
-        (ed, id)
+        (self, id)
+    }
+
+    pub(crate) fn add_scratch(mut self) -> (Self, BufferId) {
+        let (buffers, id) = self.buffers.add_scratch(self.settings.config.default_eol());
+        self.buffers = buffers;
+        (self, id)
     }
 
     /// Moves point to `pos`, snapped to a unit boundary (I-01).
@@ -472,12 +497,27 @@ mod tests {
 
     #[test]
     fn new_buffers_take_the_default_eol() {
-        let ed = Editor::new(Config {
-            default_eol: Eol::Crlf,
-            ..Config::default()
-        });
+        let ed = Editor::new(
+            Config::default()
+                .set(
+                    crate::Setting::DefaultEol,
+                    crate::Value::Str("crlf".to_owned()),
+                )
+                .unwrap(),
+        );
+        assert_eq!(ed.buffer().eol(), Eol::Crlf);
+        let scratch = ed.buffer().id();
         let (ed, id) = ed.add_buffer("n", Doc::default(), Backing::None);
         assert_eq!(ed.buffer_by_id(id).eol(), Eol::Crlf);
+
+        let ed = ed
+            .with_buffer(id, |b| b.set_eol(Eol::Lf))
+            .kill_buffer_id(scratch);
+        assert_eq!(ed.buffer().id(), id);
+        assert_eq!(ed.buffer().eol(), Eol::Lf);
+        let ed = ed.kill_buffer_id(id);
+        assert!(ed.buffer().backing().is_scratch());
+        assert_eq!(ed.buffer().eol(), Eol::Crlf);
     }
 
     #[test]
@@ -538,15 +578,16 @@ mod tests {
     fn adopt_settings_moves_settings_and_keeps_documents() {
         // I-58
         let ed = editor_with("kept").set_message("kept message");
-        let from = Editor::new(Config {
-            fill_column: 85,
-            ..Config::default()
-        })
+        let from = Editor::new(
+            Config::default()
+                .set(crate::Setting::FillColumn, crate::Value::Int(85))
+                .unwrap(),
+        )
         .with_cwd("elsewhere".to_owned())
         .with_keymap(|km| km.bind_str("C-x 9", "forward-char").unwrap())
         .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"dropped")));
         let ed = ed.adopt_settings(from);
-        assert_eq!(ed.config().fill_column, 85);
+        assert_eq!(ed.config().fill_column(), 85);
         assert_eq!(ed.cwd(), "elsewhere");
         let key = crate::keymap::parse_key_seq("C-x 9").unwrap();
         assert_eq!(ed.keymap().lookup(&key), Some("forward-char"));
@@ -578,6 +619,7 @@ mod tests {
         use crate::syntax::SyntaxDef;
         use alloc::vec;
         use alloc::vec::Vec;
+        use core::num::NonZeroUsize;
 
         let c_style = SyntaxDef::new(
             "demo",
@@ -588,7 +630,8 @@ mod tests {
             Vec::new(),
             false,
         )
-        .with_block_comment("/*", "*/");
+        .with_block_comment("/*", "*/", false)
+        .unwrap();
         let pascal_style = SyntaxDef::new(
             "demo",
             vec!["demo".to_owned()],
@@ -598,7 +641,8 @@ mod tests {
             Vec::new(),
             false,
         )
-        .with_block_comment("(*", "*)");
+        .with_block_comment("(*", "*)", false)
+        .unwrap();
 
         let ed = Editor::new(Config::default())
             .with_syntax_registry(|reg| reg.register(c_style.clone()))
@@ -610,7 +654,9 @@ mod tests {
         let ed = render::scroll(ed, 20, 6);
         assert_eq!(
             ed.buffer().syntax_start_state(1),
-            Some(LexState::BlockComment)
+            Some(LexState::BlockComment {
+                depth: NonZeroUsize::MIN
+            })
         );
 
         // Replacing syntax definition via with_syntax_registry clears cached LexState.
@@ -625,7 +671,9 @@ mod tests {
         let ed = render::scroll(ed, 20, 6);
         assert_eq!(
             ed.buffer().syntax_start_state(1),
-            Some(LexState::BlockComment)
+            Some(LexState::BlockComment {
+                depth: NonZeroUsize::MIN
+            })
         );
     }
 }

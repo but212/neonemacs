@@ -18,13 +18,6 @@ impl KillRing {
         }
     }
 
-    /// Builds a ring from entries without the `max` check, so tests only (I-26).
-    #[cfg(test)]
-    #[must_use]
-    pub const fn from_entries(entries: Vec<Doc>) -> Self {
-        Self { entries }
-    }
-
     #[must_use]
     pub fn entries(&self) -> &[Doc] {
         &self.entries
@@ -84,7 +77,6 @@ impl KillRing {
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
-    use alloc::vec;
 
     use super::*;
 
@@ -102,11 +94,10 @@ mod tests {
             Some(&Doc::from_bytes(max.to_string().as_bytes()))
         );
 
-        let kr = KillRing::from_entries(vec![
-            Doc::from_bytes(b"a"),
-            Doc::from_bytes(b"b"),
-            Doc::from_bytes(b"c"),
-        ]);
+        let kr = KillRing::new()
+            .push(Doc::from_bytes(b"a"), 3)
+            .push(Doc::from_bytes(b"b"), 3)
+            .push(Doc::from_bytes(b"c"), 3);
         let kr = kr.push(Doc::from_bytes(b"d"), 2);
         assert_eq!(
             kr.entries(),

@@ -5,7 +5,7 @@ use neonemacs::core::Config;
 use neonemacs::core::effect::{Effect, Event, StatTarget};
 use neonemacs::core::parse_keys;
 use neonemacs::core::step;
-use neonemacs::core::{Backing, FilePath};
+use neonemacs::core::{Backing, FilePath, Setting, Value};
 use neonemacs::core::{Confirm, Editor, Mode, Prefix, Window};
 use neonemacs::core::{confirmed, request_open};
 use neonemacs::shell::file;
@@ -31,10 +31,11 @@ fn oversized_file_is_refused_and_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("big.txt");
     fs::write(&path, b"0123456789").unwrap();
-    let ed = editor().set_config(Config {
-        max_file_size: 4,
-        ..Config::default()
-    });
+    let ed = editor().set_config(
+        Config::default()
+            .set(Setting::MaxFileSize, Value::Int(4))
+            .unwrap(),
+    );
     let count = ed.buffers().iter().count();
     let ed = visit(ed, &path);
 
@@ -358,7 +359,12 @@ fn save_symlink_target_and_stat_disk_consistency() {
     }
 
     // Save through link_file
-    let state_after_save = file::save(&link_file, b"updated through symlink").unwrap();
+    let state_after_save = file::save_doc(
+        &link_file,
+        neonemacs::core::Eol::Lf,
+        &neonemacs::core::Doc::from_bytes(b"updated through symlink"),
+    )
+    .unwrap();
     let stat_via_link = file::disk_state(&link_file);
     let stat_via_target = file::disk_state(&real_file);
 

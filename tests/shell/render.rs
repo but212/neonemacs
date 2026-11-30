@@ -1,7 +1,7 @@
 //! C-07, C-08, I-22: Syntax highlighting and styled render without character width or cursor distortion.
 
 use crossterm::queue;
-use crossterm::style::{Color, Print, ResetColor, SetForegroundColor};
+use crossterm::style::{Color, Print, SetForegroundColor};
 use neonemacs::core::Backing;
 use neonemacs::core::Config;
 use neonemacs::core::Doc;
@@ -20,7 +20,7 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
 
     // Rust
     assert_eq!(
-        reg.find_by_filename("lib.rs").map(|d| d.name.as_str()),
+        reg.find_by_filename("lib.rs").map(|d| d.name()),
         Some("rust")
     );
     let rust_line = "let x = 10; // assign";
@@ -35,7 +35,7 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
 
     // Python
     assert_eq!(
-        reg.find_by_filename("script.py").map(|d| d.name.as_str()),
+        reg.find_by_filename("script.py").map(|d| d.name()),
         Some("python")
     );
     let py_line = "def foo(): # comment";
@@ -48,10 +48,7 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
     assert_eq!(py_tokens[11], TokenKind::Comment); // "# comment"
 
     // C
-    assert_eq!(
-        reg.find_by_filename("main.c").map(|d| d.name.as_str()),
-        Some("c")
-    );
+    assert_eq!(reg.find_by_filename("main.c").map(|d| d.name()), Some("c"));
     let c_line = "int a = 0; return a;";
     let c_tokens = highlight_line(
         reg.find_by_filename("main.c"),
@@ -65,7 +62,7 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
 
     // Lua
     assert_eq!(
-        reg.find_by_filename("init.lua").map(|d| d.name.as_str()),
+        reg.find_by_filename("init.lua").map(|d| d.name()),
         Some("lua")
     );
     let lua_line = "local v = 'str' -- comment";
@@ -153,15 +150,15 @@ fn shell_session_render_sized_wide_hangul_and_scroll_writeback() {
         &mut expected_fragment,
         SetForegroundColor(Color::Green),
         Print("\"가나다\""),
-        ResetColor,
+        SetForegroundColor(Color::Reset),
         Print("; "),
         SetForegroundColor(Color::Cyan),
         Print("let"),
-        ResetColor,
+        SetForegroundColor(Color::Reset),
         Print(" n = "),
         SetForegroundColor(Color::Yellow),
         Print("7"),
-        ResetColor
+        SetForegroundColor(Color::Reset)
     )
     .unwrap();
 

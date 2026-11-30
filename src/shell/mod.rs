@@ -25,6 +25,7 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
 
@@ -91,6 +92,29 @@ pub fn spawn_shell(command: String, shell: ShellSpec) -> mpsc::Receiver<Result<S
     rx
 }
 
+/// Directory policy shared by backup writes and recovery probes.
+#[derive(Clone)]
+pub(crate) enum RecoveryPolicy {
+    Dir { path: PathBuf, migrate_legacy: bool },
+    Disabled,
+}
+
+impl RecoveryPolicy {
+    fn from_env() -> Self {
+        recovery::recovery_dir().map_or(Self::Disabled, |path| Self::Dir {
+            path,
+            migrate_legacy: true,
+        })
+    }
+
+    fn explicit(path: PathBuf) -> Self {
+        Self::Dir {
+            path,
+            migrate_legacy: false,
+        }
+    }
+}
+
 /// Applies `event` in an interactive session.
 ///
 /// Spawns `RunShell` in the background (I-24) while performing other effects immediately. If
@@ -102,6 +126,18 @@ pub fn handle_interactive(
     lua: Option<&Lua>,
     event: Event,
     shell_busy: bool,
+) -> (Editor, ShellOutcome) {
+    handle_interactive_with_recovery(ed, lua, event, shell_busy, &RecoveryPolicy::from_env())
+}
+
+/// Applies `event` in an interactive session using `probe` for `Effect::ProbeRecovery`.
+#[must_use]
+pub(crate) fn handle_interactive_with_recovery(
+    ed: Editor,
+    lua: Option<&Lua>,
+    event: Event,
+    shell_busy: bool,
+    probe: &RecoveryPolicy,
 ) -> (Editor, ShellOutcome) {
     let (ed, effects) = step(ed, event);
     let mut outcome = ShellOutcome::None;
@@ -126,7 +162,7 @@ pub fn handle_interactive(
             effect => sync_effects.push(effect),
         }
     }
-    let ed = perform_all(ed, lua, sync_effects);
+    let ed = perform_all_with_recovery(ed, lua, sync_effects, probe);
     let ed = match &outcome {
         ShellOutcome::Spawned(_) => ed.set_message(RUNNING),
         ShellOutcome::BusyRejected => ed.set_message(BUSY_MESSAGE),
@@ -183,33 +219,34 @@ impl EditorSlot {
 /// Performs `effects` in order, until none are left. Returns the new editor.
 #[must_use]
 pub fn perform_all(ed: Editor, lua: Option<&Lua>, effects: Effects) -> Editor {
-    perform_all_with_recovery_dir(ed, lua, effects, None)
+    perform_all_with_recovery(ed, lua, effects, &RecoveryPolicy::from_env())
 }
 
-/// Performs `effects` in order with an explicit recovery directory override (for tests).
+/// Performs `effects` in order with an explicit recovery probe policy.
 #[must_use]
-pub(crate) fn perform_all_with_recovery_dir(
+pub(crate) fn perform_all_with_recovery(
     ed: Editor,
     lua: Option<&Lua>,
     effects: Effects,
-    rec_dir: Option<&Path>,
+    probe: &RecoveryPolicy,
 ) -> Editor {
-    let cell = RefCell::new(EditorSlot::new(ed));
-    let bound = if let Some(lua) = lua {
-        // The API stays bound for all of `effects`, so every Lua call in them sees the same editor.
-        lua::with_api(lua, &cell, |lua| {
-            perform_in_with_recovery_dir(&cell, Some(lua), effects, rec_dir);
-            Ok(())
-        })
-    } else {
-        perform_in_with_recovery_dir(&cell, None, effects, rec_dir);
-        Ok(())
-    };
-    let ed = cell.into_inner().into_editor();
-    match bound {
-        Ok(()) => ed,
-        Err(e) => ed.set_message(e.to_string()),
+    if effects.is_empty() {
+        return ed;
     }
+    with_owned_editor(ed, |cell| perform_effects(cell, lua, effects, probe)).0
+}
+
+fn with_owned_editor<R>(
+    ed: Editor,
+    run: impl FnOnce(&Rc<RefCell<EditorSlot>>) -> R,
+) -> (Editor, R) {
+    let cell = Rc::new(RefCell::new(EditorSlot::new(ed)));
+    let result = run(&cell);
+    let ed = Rc::try_unwrap(cell)
+        .unwrap_or_else(|_| panic!("editor cell still borrowed after Lua call"))
+        .into_inner()
+        .into_editor();
+    (ed, result)
 }
 
 /// Runs `f` against the editor in `cell`, putting the returned editor back. The cell is `InUse`
@@ -247,20 +284,16 @@ pub(crate) fn with_editor_cell<R>(
 
 /// Performs `effects` against the editor in `cell`. Each event goes back to the core.
 /// No `RefCell` borrow is held while an effect runs (I-21).
-pub fn perform_in(cell: &RefCell<EditorSlot>, lua: Option<&Lua>, effects: Effects) {
-    perform_in_with_recovery_dir(cell, lua, effects, None);
-}
-
-fn perform_in_with_recovery_dir(
-    cell: &RefCell<EditorSlot>,
+fn perform_effects(
+    cell: &Rc<RefCell<EditorSlot>>,
     lua: Option<&Lua>,
     effects: Effects,
-    rec_dir: Option<&Path>,
+    probe: &RecoveryPolicy,
 ) {
     for effect in effects {
-        if let Some(event) = perform_with_recovery_dir(cell, effect, lua, rec_dir) {
+        if let Some(event) = perform(cell, effect, lua, probe) {
             let next = with_editor_cell(cell, |ed| step(ed, event));
-            perform_in_with_recovery_dir(cell, lua, next, rec_dir);
+            perform_effects(cell, lua, next, probe);
         }
     }
 }
@@ -268,25 +301,19 @@ fn perform_in_with_recovery_dir(
 /// Runs Lua source with the API bound to `ed`. Commands that `run` performs take effect as they do from a key.
 /// `name` is the chunk name that error messages show: `=init.lua` reads as `init.lua:<line>:` (I-55).
 pub fn run_source(ed: Editor, lua: &Lua, name: &str, source: &str) -> (Editor, mlua::Result<()>) {
-    let cell = RefCell::new(EditorSlot::new(ed));
-    let result = lua::with_api(lua, &cell, |lua| lua.load(source).set_name(name).exec());
-    (cell.into_inner().into_editor(), result)
+    with_owned_editor(ed, |cell| {
+        lua::with_api(lua, Rc::clone(cell), RecoveryPolicy::from_env(), |lua| {
+            lua.load(source).set_name(name).exec()
+        })
+    })
 }
 
 /// Performs one effect and returns the event that answers it, if any.
-///
-/// # Panics
-/// Panics if `cell` does not contain a `Ready` editor (violating I-21 or poisoned).
-#[must_use]
-pub fn perform(cell: &RefCell<EditorSlot>, effect: Effect, lua: Option<&Lua>) -> Option<Event> {
-    perform_with_recovery_dir(cell, effect, lua, None)
-}
-
-fn perform_with_recovery_dir(
-    cell: &RefCell<EditorSlot>,
+fn perform(
+    cell: &Rc<RefCell<EditorSlot>>,
     effect: Effect,
     lua: Option<&Lua>,
-    rec_dir: Option<&Path>,
+    probe: &RecoveryPolicy,
 ) -> Option<Event> {
     let event = match effect {
         Effect::StatDisk { target, path } => Event::Disk {
@@ -316,35 +343,37 @@ fn perform_with_recovery_dir(
             }
         }
         Effect::ProbeRecovery { id, path } => {
-            let rec = rec_dir
-                .map(Path::to_path_buf)
-                .or_else(recovery::recovery_dir)
-                .and_then(|dir| recovery::find_latest_recovery(&dir, &path, std::process::id()))
-                .map(
-                    |(rec_paths, _meta, doc, eol)| crate::core::effect::RecoveredFile {
-                        doc,
-                        eol,
-                        rec_paths: rec_paths
-                            .into_iter()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .collect(),
-                    },
-                );
-            Event::RecoveryProbed { id, rec }
-        }
-        Effect::DeleteRecovery { rec_paths } => {
-            for rec_path in rec_paths {
-                let _ = std::fs::remove_file(rec_path);
+            let pid = std::process::id();
+            let result = match probe {
+                RecoveryPolicy::Dir {
+                    path: dir,
+                    migrate_legacy,
+                } => recovery::probe_directory(dir, &path, pid, *migrate_legacy),
+                RecoveryPolicy::Disabled => Ok(None),
+            };
+            Event::RecoveryProbed {
+                id,
+                result: result.map_err(|e| e.to_string()),
             }
-            return None;
+        }
+        Effect::DeleteRecovery(cleanup) => {
+            return recovery::remove_recovery_snapshots(cleanup)
+                .err()
+                .map(|error| {
+                    Event::RecoveryCleanupFailed(format!("Cannot clean up crash backups: {error}"))
+                });
         }
         Effect::RunShell { command, shell } => {
             Event::ShellDone(run_shell_capped(&command, &shell, MAX_SHELL_OUTPUT))
         }
-        Effect::RunLua { name } => Event::LuaDone(lua.map_or_else(
-            || Err(format!("No command named {name}")),
-            |lua| lua::call_lua(lua, &name).map_err(|e| e.to_string()),
-        )),
+        Effect::RunLua { name } => Event::LuaDone(match lua {
+            None => Err(format!("No command named {name}")),
+            // Nested Lua commands call `call_lua` directly; only dispatch from the core binds the API here.
+            Some(lua) => lua::with_api(lua, Rc::clone(cell), probe.clone(), |lua| {
+                lua::call_lua(lua, &name)
+            })
+            .map_err(|e| e.to_string()),
+        }),
         // Reached from a Lua command, which runs inside the state that a reload would replace.
         Effect::ReloadInit => Event::InitLoaded(crate::core::effect::InitLoad::Ignored),
         Effect::Suspend => {
@@ -375,8 +404,8 @@ fn spawn_reader(
 }
 
 fn run_shell_capped(command: &str, shell: &ShellSpec, cap: usize) -> Result<String, String> {
-    let mut child = Command::new(&shell.program)
-        .args([shell.switch.as_str(), command])
+    let mut child = Command::new(shell.program())
+        .args([shell.switch(), command])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -426,16 +455,13 @@ mod tests {
         let ed = Editor::new(Config::default())
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"hi")));
         let id = ed.buffer().id();
-        let cell = RefCell::new(EditorSlot::new(ed));
+        let cell = Rc::new(RefCell::new(EditorSlot::new(ed)));
+        let perform = |effect| super::perform(&cell, effect, None, &RecoveryPolicy::Disabled);
 
-        let stat = perform(
-            &cell,
-            Effect::StatDisk {
-                target: StatTarget::Save(id),
-                path: path.clone(),
-            },
-            None,
-        );
+        let stat = perform(Effect::StatDisk {
+            target: StatTarget::Save(id),
+            path: path.clone(),
+        });
         assert_eq!(
             stat,
             Some(Event::Disk {
@@ -444,14 +470,10 @@ mod tests {
                 state: DiskState::Unknown
             })
         );
-        let write = perform(
-            &cell,
-            Effect::WriteFile {
-                id,
-                path: path.clone(),
-            },
-            None,
-        );
+        let write = perform(Effect::WriteFile {
+            id,
+            path: path.clone(),
+        });
         assert!(matches!(
             write,
             Some(Event::Written {
@@ -459,15 +481,11 @@ mod tests {
                 ..
             })
         ));
-        let read = perform(
-            &cell,
-            Effect::ReadFile {
-                target: ReadTarget::Revert(id),
-                path,
-                max_size: 10,
-            },
-            None,
-        );
+        let read = perform(Effect::ReadFile {
+            target: ReadTarget::Revert(id),
+            path,
+            max_size: 10,
+        });
         assert!(matches!(
             read,
             Some(Event::FileRead {
@@ -475,26 +493,73 @@ mod tests {
                 ..
             })
         ));
-        let shell = perform(
-            &cell,
-            Effect::RunShell {
-                command: "echo hi".to_owned(),
-                shell: ShellSpec::default(),
-            },
-            None,
-        );
+        let shell = perform(Effect::RunShell {
+            command: "echo hi".to_owned(),
+            shell: ShellSpec::default(),
+        });
         assert!(matches!(shell, Some(Event::ShellDone(Ok(s))) if s.starts_with("hi")));
-        let lua_missing = perform(
-            &cell,
-            Effect::RunLua {
-                name: "nope".to_owned(),
-            },
-            None,
-        );
+        let lua_missing = perform(Effect::RunLua {
+            name: "nope".to_owned(),
+        });
         assert_eq!(
             lua_missing,
             Some(Event::LuaDone(Err("No command named nope".to_owned())))
         );
+    }
+
+    #[test]
+    fn lua_effect_binds_the_editor_api() {
+        let lua = lua::new_state().unwrap();
+        let (ed, result) = run_source(
+            Editor::default(),
+            &lua,
+            "=test",
+            r#"command("greet", function() message("hi") end)"#,
+        );
+        result.unwrap();
+        let cell = Rc::new(RefCell::new(EditorSlot::new(ed)));
+        let event = perform(
+            &cell,
+            Effect::RunLua {
+                name: "greet".to_owned(),
+            },
+            Some(&lua),
+            &RecoveryPolicy::Disabled,
+        );
+        assert_eq!(event, Some(Event::LuaDone(Ok(()))));
+        assert_eq!(cell.borrow().as_ref().message(), "hi");
+    }
+
+    #[test]
+    fn exhausted_lua_heap_does_not_skip_native_writes() {
+        use crate::core::Config;
+
+        let lua = lua::new_state().unwrap();
+        let ed = Editor::new(Config::default()).insert_at(0, b"hi");
+        assert!(ed.buffer().modified());
+        let (ed, result) = run_source(ed, &lua, "=test", "held = string.rep('x', 1000000)");
+        result.unwrap();
+        lua.gc_collect().unwrap();
+        lua.set_memory_limit(lua.used_memory()).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.txt");
+        let id = ed.buffer().id();
+        let ed = perform_all(
+            ed,
+            Some(&lua),
+            vec![
+                Effect::RunLua {
+                    name: "test".to_owned(),
+                },
+                Effect::WriteFile {
+                    id,
+                    path: path.to_str().unwrap().to_owned(),
+                },
+            ],
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"hi");
+        assert!(!ed.buffer().modified());
     }
 
     #[test]
@@ -542,6 +607,60 @@ mod tests {
 
         let ed = handle(ed, None, Event::Run("suspend-emacs".to_owned()));
         assert_eq!(ed.message(), "suspend-emacs: not available from Lua");
+    }
+
+    #[test]
+    fn nested_lua_effects_keep_the_recovery_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("file");
+        std::fs::write(&not_a_dir, b"not a directory").unwrap();
+        let lua = lua::new_state().unwrap();
+        let nested_probe = lua
+            .create_function(|lua, ()| {
+                let (cell, probe) = {
+                    let context = lua::active_context(lua)?;
+                    (Rc::clone(&context.cell), context.probe.clone())
+                };
+                let id = cell.borrow().as_ref().buffer().id();
+                perform_effects(
+                    &cell,
+                    Some(lua),
+                    vec![Effect::ProbeRecovery {
+                        id,
+                        path: "test.txt".to_owned(),
+                    }],
+                    &probe,
+                );
+                Ok(())
+            })
+            .unwrap();
+        lua.globals().set("nested_probe", nested_probe).unwrap();
+        let (ed, result) = run_source(
+            Editor::default(),
+            &lua,
+            "=test",
+            "command('probe', nested_probe)",
+        );
+        result.unwrap();
+        for (probe, fails) in [
+            (RecoveryPolicy::explicit(not_a_dir), true),
+            (RecoveryPolicy::Disabled, false),
+        ] {
+            let ed = perform_all_with_recovery(
+                ed.clone(),
+                Some(&lua),
+                vec![Effect::RunLua {
+                    name: "probe".to_owned(),
+                }],
+                &probe,
+            );
+            assert_eq!(
+                ed.message().contains("Cannot recover"),
+                fails,
+                "{}",
+                ed.message()
+            );
+        }
     }
 
     #[test]

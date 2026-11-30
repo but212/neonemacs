@@ -12,10 +12,8 @@ fn with_text_clears_stale_undo() {
     let initial_text = Doc::from_bytes(b"line 1\nline 2\nline 3\n");
     let (ed, id) = ed.add_buffer("test", initial_text, neonemacs::core::Backing::None);
 
-    let ed = ed.with_buffer(id, |b| {
-        b.apply_edit(Edit::insert(2, b"c".as_slice()), |a| a, 1 << 20)
-            .0
-    });
+    let ed = neonemacs::core::switch_to(ed, id);
+    let (ed, _) = ed.apply(Edit::insert(2, b"c".as_slice()));
 
     let replaced = ed.with_buffer(id, |b| {
         b.with_text(Doc::from_bytes(b"PRE_LINE\nline 1\nline 2\nline 3\n"))

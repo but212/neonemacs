@@ -15,10 +15,7 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn an_unrunnable_shell_program_reports_an_error() {
-    let shell = ShellSpec {
-        program: "neonemacs-no-such-shell".to_owned(),
-        switch: "-c".to_owned(),
-    };
+    let shell = ShellSpec::new("neonemacs-no-such-shell", "-c").unwrap();
     let task = spawn_shell("echo x".to_owned(), shell);
     let res = task
         .recv_timeout(Duration::from_secs(5))

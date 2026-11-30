@@ -189,17 +189,54 @@ fn kill_ring_empty_and_illegal_operations() {
 
 #[test]
 fn massive_kill_pop_and_undo_reversibility() {
+    let yank_pop = find("yank-pop").unwrap();
     let initial_text = "The quick brown fox jumps over the lazy dog.\nSecond line.\nThird line.";
     let mut ed = typ(editor(), initial_text);
 
-    // Perform a series of edits: kill lines, insert, delete, replace
-    ed = keys(ed, "C-a C-k C-k"); // Kill first line and newline
-    ed = typ(ed, "INSERTED ");
-    ed = keys(ed, "C-y"); // Yank back
-    ed = keys(ed, "M-y"); // Yank-pop
+    // Kill "The quick " on line 1 via survival bindings + M-x set-mark-command.
+    ed = set_mark(keys(ed, "C-p C-p C-a"));
+    for _ in 0..10 {
+        ed = keys(ed, "C-f");
+    }
+    ed = keys(ed, "C-w");
+    assert_eq!(
+        ed.kill_ring().entries(),
+        &[crate::Doc::from_bytes(b"The quick ")]
+    );
 
-    // Now undo all operations back to the initial state
-    // Consecutive undos should walk back through each edit group
+    // Move to line 2 (non-kill command breaks kill amalgamation) and kill "Second line.".
+    ed = set_mark(keys(ed, "C-n C-a"));
+    ed = keys(ed, "C-e C-w");
+    assert_eq!(
+        ed.kill_ring().entries(),
+        &[
+            crate::Doc::from_bytes(b"The quick "),
+            crate::Doc::from_bytes(b"Second line."),
+        ]
+    );
+
+    // Insert text, yank the latest kill ("Second line."), then yank-pop to "The quick ".
+    ed = typ(ed, "INSERTED ");
+    ed = keys(ed, "C-y");
+    assert_eq!(
+        text(&ed),
+        "brown fox jumps over the lazy dog.\nINSERTED Second line.\nThird line."
+    );
+    let (next, _) = crate::dispatch::command(ed, Vec::new(), yank_pop);
+    ed = next;
+    assert_eq!(
+        text(&ed),
+        "brown fox jumps over the lazy dog.\nINSERTED The quick \nThird line."
+    );
+    assert_eq!(
+        ed.kill_ring().entries(),
+        &[
+            crate::Doc::from_bytes(b"Second line."),
+            crate::Doc::from_bytes(b"The quick "),
+        ]
+    );
+
+    // Undo all operations back to the initial state.
     let mut steps = 0;
     let initial_doc = crate::Doc::from_bytes(initial_text.as_bytes());
     while *ed.buffer().text() != initial_doc && steps < 50 {
@@ -295,17 +332,64 @@ fn split_window_right_and_motion_boundaries() {
 
 #[test]
 fn hostile_fuzz_sequence_no_panic() {
+    enum Step {
+        Keys(&'static str),
+        Mx(&'static str),
+        MxCancel(&'static str),
+        Builtin(&'static str),
+    }
+
     let mut ed = editor();
-    let hostile_inputs = [
-        "C-x", "C-g", "M-x", "C-g", "C-s", "C-g", "C-w", "M-w", "C-y", "M-y", "C-k", "C-/", "C-a",
-        "C-e", "C-n", "C-p", "DEL", "RET", "C-x b", "C-g", "C-x k", "C-g", "C-x 1", "C-x 2",
-        "C-x 3", "C-x o", "C-d", "C-x C-s",
+    // Only exercise survival bindings and real built-ins via M-x / run_command (never unbound keys).
+    let steps = [
+        Step::Keys("C-x"),
+        Step::Keys("C-g"),
+        Step::Keys("M-x"),
+        Step::Keys("C-g"),
+        Step::Keys("C-s"),
+        Step::Keys("C-g"),
+        Step::Mx("set-mark-command"),
+        Step::Keys("C-f"),
+        Step::Keys("C-w"),
+        Step::Mx("set-mark-command"),
+        Step::Keys("C-a"),
+        Step::Keys("M-w"),
+        Step::Keys("C-y"),
+        Step::Builtin("yank-pop"),
+        Step::Keys("C-/"),
+        Step::Builtin("redo"),
+        Step::Keys("C-_"),
+        Step::Keys("C-a"),
+        Step::Keys("C-e"),
+        Step::Keys("C-n"),
+        Step::Keys("C-p"),
+        Step::Keys("DEL"),
+        Step::Keys("RET"),
+        Step::Keys("C-d"),
+        Step::Keys("C-x C-s"),
+        Step::MxCancel("switch-to-buffer"),
+        Step::MxCancel("kill-buffer"),
+        Step::Mx("split-window-below"),
+        Step::Mx("split-window-right"),
+        Step::Mx("other-window"),
+        Step::Mx("delete-other-windows"),
+        Step::Mx("recenter"),
+        Step::Mx("toggle-eol"),
+        Step::Mx("view-mode"),
+        Step::Mx("view-mode"),
     ];
 
     // Execute arbitrary hostile interleavings
     for _ in 0..3 {
-        for &seq in &hostile_inputs {
-            ed = keys(ed, seq);
+        for step in &steps {
+            ed = match *step {
+                Step::Keys(seq) => keys(ed, seq),
+                Step::Mx(cmd) => keys(typ(keys(ed, "M-x"), cmd), "RET"),
+                Step::MxCancel(cmd) => keys(typ(keys(ed, "M-x"), cmd), "RET C-g"),
+                Step::Builtin(cmd) => {
+                    crate::dispatch::command(ed, Vec::new(), find(cmd).unwrap()).0
+                }
+            };
             ed = typ(ed, "가a ");
         }
     }
@@ -313,6 +397,8 @@ fn hostile_fuzz_sequence_no_panic() {
     // Must never panic, buffer must remain intact and valid UTF-8
     assert!(ed.buffers().len() >= 1);
     assert!(ed.window().point <= ed.buffer().text().total_bytes());
+    assert!(ed.buffer().text().is_boundary(ed.window().point));
+    assert!(ed.buffer().text().total_bytes() > 0);
 }
 
 #[test]

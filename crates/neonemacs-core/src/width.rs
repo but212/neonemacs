@@ -1,6 +1,7 @@
 //! Display width of a unit (§11, R2). Overrides `unicode-width` only for
 //! tabs, control characters, C1 controls and zero-width joiners and fillers.
 
+use core::num::NonZeroU8;
 use core::ops::ControlFlow;
 
 use crate::{Doc, Unit, line_end, line_start};
@@ -10,13 +11,18 @@ use unicode_width::UnicodeWidthChar;
 /// characters take two columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metrics {
-    pub tab: u8,
+    pub tab: NonZeroU8,
     pub cjk: bool,
 }
 
 const _: () = assert!(core::mem::size_of::<Metrics>() <= 2);
 
 impl Metrics {
+    #[must_use]
+    pub const fn new(tab: NonZeroU8, cjk: bool) -> Self {
+        Self { tab, cjk }
+    }
+
     /// Columns occupied by `c`.
     #[must_use]
     pub fn char(self, c: char) -> usize {
@@ -126,11 +132,17 @@ pub fn pos_and_column(text: &Doc, line: usize, col: usize, tab: Metrics) -> (usi
 pub fn unit_width(unit: Unit, col: usize, m: Metrics) -> usize {
     match unit {
         Unit::Char('\t') => {
-            let tab = usize::from(m.tab);
+            let tab = usize::from(m.tab.get());
             tab - col % tab
         }
         _ => m.char(crate::unit_char(unit)),
     }
+}
+
+/// Display columns occupied by raw `bytes` (decoded as `Unit`s), starting at column 0.
+#[must_use]
+pub fn bytes_width(bytes: &[u8], m: Metrics) -> usize {
+    advance_width(bytes, 0, m)
 }
 
 /// Display columns occupied by string `s`, starting at column 0.
@@ -150,7 +162,7 @@ mod tests {
 
     use super::*;
 
-    const M8: Metrics = Metrics { tab: 8, cjk: false };
+    const M8: Metrics = Metrics::new(NonZeroU8::new(8).unwrap(), false);
 
     #[test]
     fn rules() {
@@ -173,12 +185,14 @@ mod tests {
         assert_eq!(str_width("가나", M8), 4);
         assert_eq!(str_width("\t", M8), 8);
         assert_eq!(str_width("a\tb", M8), 9);
+        assert_eq!(bytes_width(&[0x85], M8), 3);
+        assert_eq!(bytes_width(&[0xF0, 0x9F], M8), 4);
     }
 
     #[test]
     fn ambiguous_width_follows_the_metrics() {
-        let narrow = Metrics { tab: 8, cjk: false };
-        let wide = Metrics { tab: 8, cjk: true };
+        let narrow = Metrics::new(NonZeroU8::new(8).unwrap(), false);
+        let wide = Metrics::new(NonZeroU8::new(8).unwrap(), true);
         assert_eq!(unit_width(Unit::Char('\u{203B}'), 0, narrow), 1);
         assert_eq!(unit_width(Unit::Char('\u{203B}'), 0, wide), 2);
         for m in [narrow, wide] {

@@ -33,8 +33,8 @@ use core::ops::Range;
 use triomphe::Arc;
 
 /// B-Tree 노드 팬아웃 및 슬라이스 크기 상수 (H2 벤치마크 스윕 대상)
-pub const MAX_FANOUT: usize = 32;
-pub const MIN_FANOUT: usize = MAX_FANOUT / 2;
+const MAX_FANOUT: usize = 32;
+const MIN_FANOUT: usize = MAX_FANOUT / 2;
 pub const CHUNK_CAP: usize = 4096;
 /// 단일 ByteSlice 최대 크기 (line_to_offset O(N) 스캔 및 백킹 버퍼 장기 점유 방지)
 pub const MAX_SLICE_BYTES: usize = 16 * 1024;
@@ -86,10 +86,10 @@ pub struct WeaveTree<S: Summary> {
 /// 코어 입력 및 Undo 역연산 공용 구조적 치환 연산
 /// (순수 삽입: delete_len == 0, 순수 삭제: insert.total_bytes() == 0)
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Replace {
+pub struct Replace<S: Summary> {
     pub offset: usize,
     pub delete_len: usize,
-    pub insert: Doc,
+    pub insert: WeaveTree<S>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,7 +127,7 @@ pub enum DocError {
 
 1. `offset.checked_add(delete_len)` 오버플로우 또는 `offset + delete_len > doc.total_bytes()`면 `(self, DocError::OutOfBounds)`, 유효 `Unit` 경계(`D-01`)가 아니면 `(self, DocError::InvalidBoundary)`로 원본 소유권을 반환한다.
 2. `delete_len == 0 && insert_total_bytes == 0`이면 조기 반환(`Replace { offset, delete_len: 0, insert: Doc::default() }`).
-3. **단위 경계 이음새 사전 검사 (`D-01`):** 트리 변형 전 좌측 꼬리 `[offset.saturating_sub(3)..offset)`, 삽입 양단(최대 3B씩), 우측 머리 `[offset + delete_len..(offset + delete_len + 3).min(total)]`를 읽어 `Unit::Raw`의 UTF-8 재병합을 판별한다(모두 `>= 0x80`이므로 `line_breaks` 불변).
+3. **단위 경계 이음새 사전 검사 (`D-01`):** 트리 변형 전 좌측 꼬리 `[offset.saturating_sub(6)..offset)`, 삽입 양단(최대 3B씩), 우측 머리 `[offset + delete_len..(offset + delete_len).saturating_add(6).min(total)]` 6바이트 윈도우를 읽어 `Unit::Raw`(최대 3B)의 UTF-8 재병합을 판별한다(모두 `>= 0x80`이므로 `line_breaks` 불변).
    * *3단 결합(`좌 + insert + 우`):* `insert_total_bytes <= 2`이고 `좌측 꼬리(k_left: 1..=3) + insert + 우측 머리(k_right: 1..=3)`가 단일 유효 UTF-8(`<= 4B`, 순수 삭제 시 `k_left >= 1 && k_right >= 1`)을 형성하면 `insert` 전체를 흡수하고 `k_left`, `k_right`, 단일 문자를 확정한다.
    * *양단 독립 결합:* 그 외에는 좌측 `좌측 꼬리(<=3B) + insert 선두(<=3B)`에서 최우측 `k_left` 기준 최장 UTF-8(`<=4B`), 잔여 `insert`가 있으면 우측 `insert 말미(<=3B) + 우측 머리(<=3B)`에서 최좌측 `k_right` 기준 최장 UTF-8(`<=4B`)을 결합한다(예: `[0xC3, 0xC3] + [0xA9]` → `[0xC3, 0xA9]`만 결합).
    * `apply`에서 흡수된 `insert` 양단은 `split`으로 절단하고, 재병합 문자(경계당 최대 4B)는 5단계 조각으로 합류시킨다.
@@ -215,7 +215,7 @@ impl<S: Summary> WeaveTree<S> {
 
 ## 7. 가설 검증 결과 (Hypotheses & Benchmarks)
 
-* **`H1` (순수 CoW 기준선 vs `Arc::get_mut` 내부 최적화 — 검증 완료):** `Arc<Vec<u8>>` 전환 및 `strong_count == 1` 말단 정렬(`buf.truncate(range.end)` 후 `range.len() <= MAX_SLICE_BYTES`) 제자리 확장 + 스택 이음새 분석을 도입해 `criterion` 벤치마크([weave_tree_bench.rs](file:///c:/Users/redog/Desktop/SJI/project/neonemacs/crates/weave-tree/benches/weave_tree_bench.rs))로 실측 검증하였다.
+* **`H1` (순수 CoW 기준선 vs `Arc::get_mut` 내부 최적화 — 검증 완료):** `Arc<Vec<u8>>` 전환 및 `strong_count == 1` 말단 정렬(`buf.truncate(range.end)` 후 `range.len() <= MAX_SLICE_BYTES`) 제자리 확장 + 스택 이음새 분석을 도입해 `criterion` 벤치마크(`crates/weave-tree/benches/weave_tree_bench.rs`)로 실측 검증하였다.
   * *실측 결과:* 100 KiB 16연속 타이핑 **47.71 µs → 3.97 µs**(-92% 이상, 첫 분할 1.92 µs + 후속 제자리 확장 ~0.14 µs/자), 스크립트 3,000회 연속 삽입 **254.9 µs**(~85 ns/회), 삭제 후 재입력 **3.32 µs**, `Doc::clone()` 스냅샷 유지 중 편집 **1.83 µs**, 1 MiB 원거리 4점프 편집 **23.43 µs**, 64 KiB 붙여넣기 **11.99 µs**.
 * **`H2` (`CHUNK_CAP`, `MAX_SLICE_BYTES`, 팬아웃 — 검증 완료):** `MAX_SLICE_BYTES = 16` KiB, `CHUNK_CAP = 4` KiB, `MIN_FANOUT = 16`, `MAX_FANOUT = 32`에서 1 MiB `line_to_offset` **8.82 ns**, `offset_to_line` **29.52 ns**. 최악 조건(`memchr` 슬라이스 말단 스캔) 스윕: 4 KiB **213 ns**, 16 KiB **811 ns**, 64 KiB **3.27 µs**(`16 KiB`가 1 µs 미만 상한과 트리 깊이 균형을 만족). `CHUNK_CAP` CoW 이음새 병합 할당·복사 비용 스윕: 256 B **136.5 ns**, 1 KiB **3.11 µs**, 4 KiB **190.5 ns**로, 단편화 억제와 병합 비용 측면에서 `4 KiB`를 채택했다.
 
@@ -223,7 +223,7 @@ impl<S: Summary> WeaveTree<S> {
 
 ## 8. 구현 현황 (Implementation Status)
 
-* **구현 위치:** `crates/weave-tree/src/` (`lib.rs`, `summary.rs`, `utf8.rs`, `tree.rs`), `crates/neonemacs-core/src/lib.rs`에서 `Doc`, `DocBuilder`, `Replace`, `Unit`, `DocError` 및 자유 함수(`total_lines`, `line_to_offset`, `offset_to_line`, `line_start`, `line_end`, `goto_line_offset`, `compact_small`) 노출.
-* **통합 상태:** 기존 갭버퍼(`text.rs`) 및 호환 심(`len`, `is_empty`, `snap_point`, `bytes`, `to_bytes`, `line_start`, `line_end`, `nth_line_start`, `count_lines`, `Editor::delete_range`, `Eol::encode`) 완전 제거. `Buffer`, `UndoLog`(`Edit::Replace(Replace)` 역패치 CoW 저장), `KillRing`(`Vec<Doc>` + `Doc::slice`), `Editor::apply`, `syntax::highlight_line(&Doc, Range)`(단일 슬라이스 무복사), `render`, `commands`, `search`, `width`, 및 `src/shell/`(`file::save_doc`, `registore::persist_with`)이 모두 네이티브 `weave_tree::WeaveTree` 기반 `Doc`·`Replace` 및 `try_for_each_slice` 스트리밍으로 전환됨(`assert_invariants()`는 핫패스 `O(N)` 방지를 위해 `weave_tree_proptest.rs`에서 명시 호출).
+* **구현 위치:** `crates/weave-tree/src/` (`lib.rs`, `summary.rs`, `utf8.rs`, `tree.rs`), `crates/neonemacs-core/src/lib.rs`에서 `Doc`, `DocBuilder`, `Replace`, `Unit`, `DocError` 및 공개 자유 함수(`total_lines`, `line_to_offset`, `offset_to_line`, `line_start`, `line_end`)와 크레이트 내부 헬퍼(`pub(crate)`: `goto_line_offset`, `compact_small`) 제공.
+* **통합 상태:** 기존 갭버퍼(`text.rs`), 호환 심(`len`, `is_empty`, `snap_point`, `bytes`, `to_bytes`, `line_start`, `line_end`, `nth_line_start`, `count_lines`, `Editor::delete_range`, `Eol::encode`) 및 `WeaveTree::is_empty` 완전 제거. `Buffer`, `UndoLog`(`Edit::Replace(Replace)` 역패치 CoW 저장), `KillRing`(`Vec<Doc>` + `Doc::slice`), `Editor::apply`, `syntax::highlight_line(&Doc, Range)`(단일 슬라이스 무복사), `render`, `commands`, `search`, `width`, 및 `src/shell/`(`file::save_doc`, `registore::persist_with`)이 모두 네이티브 `weave_tree::WeaveTree` 기반 `Doc`·`Replace` 및 `try_for_each_slice` 스트리밍으로 전환됨(`assert_invariants()`는 핫패스 `O(N)` 방지를 위해 `weave_tree_proptest.rs`에서 명시 호출).
 * **구현 상태:** 순수 CoW 기준선 위에 단일 패스 $O(\log P)$ `split_at`, `H1` `Arc<Vec<u8>>` 기반 `Arc::get_mut` 제자리 확장(`<= CHUNK_CAP.min(1024)` 무이음새 순수 삽입), 스택 기반 이음새 검사가 적용됨(`criterion` 벤치마크 스위트 `crates/weave-tree/benches/weave_tree_bench.rs` 포함). `MAX_SLICE_BYTES = 16 KiB` + SIMD `memchr` 기반 `line_to_offset`/`offset_to_line`은 실측 수십 ns 수준이므로 별도 라인 인덱스 테이블 없이 유지(`H2`).
-* **검증:** `#![forbid(unsafe_code)]`, `I-14`·`I-18`(`crates/neonemacs-core/tests/purity.rs`), `D-01`~`D-05` 단위·`proptest` 스위트(`crates/neonemacs-core/tests/weave_tree_proptest.rs`), 워크스페이스 전체 테스트(`cargo test --workspace`) 및 `cargo clippy --workspace --all-targets -- -D warnings` 통과.
+* **검증:** `#![forbid(unsafe_code)]`, `I-14`·`I-18`·`I-59`(두 크레이트를 검사하는 `crates/neonemacs-core/tests/purity.rs`), `D-01`~`D-05` 단위·`proptest` 스위트(`crates/neonemacs-core/tests/weave_tree_proptest.rs`), 워크스페이스 전체 테스트(`cargo test --workspace`) 및 `cargo clippy --workspace --all-targets -- -D warnings` 통과.

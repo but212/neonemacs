@@ -4,6 +4,8 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::num::NonZeroUsize;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TokenKind {
     #[default]
@@ -20,34 +22,46 @@ pub enum TokenKind {
 pub enum LexState {
     #[default]
     Normal,
-    BlockComment,
+    BlockComment {
+        depth: NonZeroUsize,
+    },
     RawString {
         hashes: u8,
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BlockComment {
+    open: String,
+    close: String,
+    nested: bool,
+}
+
 /// Definition of syntax highlighting rules for a language (I-27, I-49).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxDef {
-    pub name: String,
-    pub extensions: Vec<String>,
-    pub filenames: Vec<String>,
-    pub line_comment: Option<String>,
-    pub block_comment: Option<(String, String)>,
-    pub keywords: Vec<String>,
-    pub types: Vec<String>,
-    pub case_insensitive: bool,
+    name: String,
+    extensions: Vec<String>,
+    filenames: Vec<String>,
+    line_comment: Option<String>,
+    block_comment: Option<BlockComment>,
+    keywords: Vec<String>,
+    types: Vec<String>,
+    case_insensitive: bool,
     /// A line starting with this prefix is a heading, drawn whole as a keyword. A definition with
     /// a heading prefix does no other highlighting (I-49).
-    pub heading_prefix: Option<String>,
+    heading_prefix: Option<String>,
     /// When true, `'` only highlights single-character literals (`'a'`, `'\n'`) as strings so
     /// lifetimes and labels (`'a`, `'static`) are not tokenized as strings.
-    pub single_quote_char_only: bool,
+    single_quote_char_only: bool,
     /// When true, `r#"..."#` raw strings are tokenized across lines.
-    pub raw_strings: bool,
+    raw_strings: bool,
 }
 
 impl SyntaxDef {
+    /// Longest accepted raw-string opener: `r`, up to 255 hashes, then `"`.
+    const MAX_RAW_STRING_OPENER_BYTES: usize = u8::MAX as usize + 2;
+
     /// Creates a validated and normalized `SyntaxDef` (I-49, I-50).
     ///
     /// # Panics
@@ -97,9 +111,91 @@ impl SyntaxDef {
     }
 
     #[must_use]
-    pub fn with_block_comment(mut self, open: impl Into<String>, close: impl Into<String>) -> Self {
-        self.block_comment = Some((open.into(), close.into()));
-        self
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn line_comment(&self) -> Option<&str> {
+        self.line_comment.as_deref()
+    }
+
+    pub(crate) const fn has_multiline_state(&self) -> bool {
+        self.heading_prefix.is_none() && (self.block_comment.is_some() || self.raw_strings)
+    }
+
+    /// Extends a visible line prefix to finish a keyword or disambiguate an opener.
+    /// Returns `None` if that requires reaching the scan limit before the physical line end.
+    #[must_use]
+    pub fn highlight_preview_end(
+        &self,
+        text: &Doc,
+        visible_end: usize,
+        limit: usize,
+        line_end: usize,
+    ) -> Option<usize> {
+        let max_word = self
+            .keywords
+            .iter()
+            .chain(&self.types)
+            .map(String::len)
+            .max()
+            .unwrap_or(0);
+        let word_limit = visible_end.saturating_add(max_word).min(limit);
+        let mut end = visible_end;
+        while end < word_limit && text.byte_at(end).is_some_and(is_ident_byte) {
+            end += 1;
+        }
+        let raw_opener = if self.raw_strings {
+            Self::MAX_RAW_STRING_OPENER_BYTES
+        } else {
+            0
+        };
+        let opener = raw_opener.max(self.line_comment().map_or(0, str::len)).max(
+            self.block_comment
+                .as_ref()
+                .map_or(0, |rule| rule.open.len()),
+        );
+        let lookahead = end.saturating_add(opener.saturating_sub(1)).min(line_end);
+        (lookahead < limit || (lookahead == limit && limit == line_end)).then_some(lookahead)
+    }
+
+    #[must_use]
+    pub fn heading_prefix(&self) -> Option<&str> {
+        self.heading_prefix.as_deref()
+    }
+
+    #[must_use]
+    pub const fn single_quote_char_only(&self) -> bool {
+        self.single_quote_char_only
+    }
+
+    /// Sets the block-comment delimiters, optionally allowing nested comments.
+    ///
+    /// # Errors
+    /// Returns an error if either delimiter is empty or, with nesting enabled, the closer
+    /// prefixes the opener.
+    pub fn with_block_comment(
+        mut self,
+        open: impl Into<String>,
+        close: impl Into<String>,
+        nested: bool,
+    ) -> Result<Self, String> {
+        let (open, close) = (open.into(), close.into());
+        if open.is_empty() || close.is_empty() {
+            return Err(String::from("block_comment delimiters must not be empty"));
+        }
+        if nested && open.starts_with(&close) {
+            return Err(String::from(
+                "nested_block_comments requires that the closer not prefix the opener",
+            ));
+        }
+        self.block_comment = Some(BlockComment {
+            open,
+            close,
+            nested,
+        });
+        Ok(self)
     }
 
     #[must_use]
@@ -313,8 +409,8 @@ impl<'a> LineLexer<'a> {
         let n = self.bytes.len();
         while self.pos < n {
             match self.state {
-                LexState::BlockComment => {
-                    self = self.continue_block_comment();
+                LexState::BlockComment { depth } => {
+                    self = self.continue_block_comment(depth);
                     continue;
                 }
                 LexState::RawString { hashes } => {
@@ -359,45 +455,46 @@ impl<'a> LineLexer<'a> {
     }
 
     fn start_block_comment(mut self) -> (Self, bool) {
-        let Some((open, _)) = &self.syntax.block_comment else {
+        let Some(rule) = &self.syntax.block_comment else {
             return (self, false);
         };
-        if !open.is_empty() && self.bytes[self.pos..].starts_with(open.as_bytes()) {
+        let open = rule.open.as_bytes();
+        if self.bytes[self.pos..].starts_with(open) {
             let end = self.pos + open.len();
             self.out[self.pos..end].fill(TokenKind::Comment);
             self.pos = end;
-            self.state = LexState::BlockComment;
+            self.state = LexState::BlockComment {
+                depth: NonZeroUsize::MIN,
+            };
             (self, true)
         } else {
             (self, false)
         }
     }
 
-    fn continue_block_comment(mut self) -> Self {
-        let close = self
-            .syntax
-            .block_comment
-            .as_ref()
-            .map(|(_, c)| c.as_bytes())
-            .unwrap_or(b"*/");
-        if close.is_empty() {
-            self.out[self.pos..].fill(TokenKind::Comment);
-            self.pos = self.bytes.len();
+    fn continue_block_comment(mut self, depth: NonZeroUsize) -> Self {
+        let Some(rule) = &self.syntax.block_comment else {
             self.state = LexState::Normal;
             return self;
+        };
+        let (open, close) = (rule.open.as_bytes(), rule.close.as_bytes());
+        let start = self.pos;
+        let mut depth = depth.get();
+        while self.pos < self.bytes.len() && depth > 0 {
+            let rest = &self.bytes[self.pos..];
+            if rest.starts_with(close) {
+                self.pos += close.len();
+                depth -= 1;
+            } else if rule.nested && rest.starts_with(open) {
+                self.pos += open.len();
+                depth = depth.saturating_add(1);
+            } else {
+                self.pos += 1;
+            }
         }
-        if let Some(rel) = self.bytes[self.pos..]
-            .windows(close.len())
-            .position(|w| w == close)
-        {
-            let end = self.pos + rel + close.len();
-            self.out[self.pos..end].fill(TokenKind::Comment);
-            self.pos = end;
-            self.state = LexState::Normal;
-        } else {
-            self.out[self.pos..].fill(TokenKind::Comment);
-            self.pos = self.bytes.len();
-        }
+        self.out[start..self.pos].fill(TokenKind::Comment);
+        self.state = NonZeroUsize::new(depth)
+            .map_or(LexState::Normal, |depth| LexState::BlockComment { depth });
         self
     }
 
@@ -412,13 +509,14 @@ impl<'a> LineLexer<'a> {
             hashes += 1;
             j += 1;
         }
-        if j < n && self.bytes[j] == b'"' && hashes <= usize::from(u8::MAX) {
+        if j < n
+            && self.bytes[j] == b'"'
+            && let Ok(hashes) = u8::try_from(hashes)
+        {
             let end = j + 1;
             self.out[self.pos..end].fill(TokenKind::String);
             self.pos = end;
-            self.state = LexState::RawString {
-                hashes: hashes as u8,
-            };
+            self.state = LexState::RawString { hashes };
             (self, true)
         } else {
             (self, false)
@@ -967,7 +1065,8 @@ mod tests {
             Vec::new(),
             false,
         )
-        .with_block_comment("/*", "*/")
+        .with_block_comment("/*", "*/", false)
+        .unwrap()
         .with_raw_strings(true);
 
         let l1 = "let /* open";
@@ -979,7 +1078,12 @@ mod tests {
         );
         assert_eq!(t1[0], TokenKind::Keyword);
         assert_eq!(t1[4], TokenKind::Comment);
-        assert_eq!(s1, LexState::BlockComment);
+        assert_eq!(
+            s1,
+            LexState::BlockComment {
+                depth: NonZeroUsize::MIN
+            }
+        );
 
         let l2 = "still comment */ let x";
         let (t2, s2) =
@@ -1010,5 +1114,52 @@ mod tests {
         assert_eq!(tr2[6], TokenKind::String); // '#' of '"#'
         assert_eq!(tr2[9], TokenKind::Keyword); // 'let'
         assert_eq!(sr2, LexState::Normal);
+    }
+
+    #[test]
+    fn block_comment_rejects_empty_delimiters_and_unreachable_nesting() {
+        let def = SyntaxDef::new(
+            "demo",
+            vec!["demo".to_string()],
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        for nested in [false, true] {
+            for (open, close) in [("", "!"), ("!", "")] {
+                assert!(def.clone().with_block_comment(open, close, nested).is_err());
+            }
+        }
+        for (open, close) in [("!", "!"), ("/*", "/")] {
+            assert!(def.clone().with_block_comment(open, close, true).is_err());
+        }
+        assert!(def.clone().with_block_comment("!", "!", false).is_ok());
+        assert!(def.with_block_comment("/*", "*/", true).is_ok());
+    }
+
+    #[test]
+    fn continue_block_comment_without_spec_resets_to_normal() {
+        let def = SyntaxDef::new(
+            "plain",
+            vec!["txt".to_string()],
+            Vec::new(),
+            None,
+            vec!["let".to_string()],
+            Vec::new(),
+            false,
+        );
+        let line = "let x = 1; */";
+        let (tokens, state) = highlight_line_with_state(
+            Some(&def),
+            &Doc::from_bytes(line.as_bytes()),
+            0..line.len(),
+            LexState::BlockComment {
+                depth: NonZeroUsize::MIN,
+            },
+        );
+        assert_eq!(state, LexState::Normal);
+        assert_eq!(tokens[0], TokenKind::Keyword);
     }
 }

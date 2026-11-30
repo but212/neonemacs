@@ -3,7 +3,7 @@
 
 use crate::commands::load::{name_of, revert_now};
 use crate::editor::{Buffer, BufferId, Confirm, Editor};
-use crate::effect::{Effect, Effects, StatTarget};
+use crate::effect::{Effect, Effects, RecoveredFile, StatTarget};
 use crate::file::{Backing, DiskState};
 use crate::undo::Edit;
 use alloc::borrow::ToOwned;
@@ -120,12 +120,10 @@ pub fn confirmed(ed: Editor, question: Confirm, fx: Effects) -> (Editor, Effects
         Confirm::RevertModified(id) => revert_now(ed, id, fx),
         Confirm::RecoverFile {
             id,
-            doc,
-            eol,
-            rec_paths,
+            recovered: RecoveredFile { doc, eol, cleanup },
         } => {
             let mut fx = fx;
-            fx.push(Effect::DeleteRecovery { rec_paths });
+            fx.push(Effect::DeleteRecovery(cleanup));
             let ed = ed
                 .with_buffer(id, |b| b.with_text(doc).set_eol(eol).mark_modified())
                 .snap_windows_for_buffer(id)
@@ -138,8 +136,8 @@ pub fn confirmed(ed: Editor, question: Confirm, fx: Effects) -> (Editor, Effects
 /// Runs the cleanup action when a `n` answer declines `question`.
 #[must_use]
 pub fn declined(ed: Editor, question: Confirm, mut fx: Effects) -> (Editor, Effects) {
-    if let Confirm::RecoverFile { rec_paths, .. } = question {
-        fx.push(Effect::DeleteRecovery { rec_paths });
+    if let Confirm::RecoverFile { recovered, .. } = question {
+        fx.push(Effect::DeleteRecovery(recovered.cleanup));
     }
     (ed, fx)
 }
@@ -174,7 +172,8 @@ pub fn written(
                     b.set_name(name).set_backing(Backing::file(file, new_disk))
                 });
             }
-            ed = ed.with_buffer(id, |b| b.record_saved(new_disk));
+            let undo_limit = ed.config().undo_limit();
+            ed = ed.with_buffer(id, |b| b.record_saved(new_disk, undo_limit));
             format!("Wrote {path}")
         }
         Err(e) => format!("Save failed: {e}"),

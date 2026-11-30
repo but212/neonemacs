@@ -15,12 +15,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 crossterm = "0.29"
 mlua = { version = "0.12", features = ["lua54", "vendored"] }
 neonemacs-core = { path = "crates/neonemacs-core" }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", default-features = false, features = ["signal"] }
+nix = { version = "0.32", default-features = false, features = ["signal", "user"] }
 
 [features]
 # Exposes `test_support` to integration tests. Off by default, so release builds do not carry it.

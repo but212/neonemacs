@@ -5,7 +5,7 @@ use neonemacs::core::Config;
 use neonemacs::core::Doc;
 use neonemacs::core::Edit;
 use neonemacs::core::Editor;
-use neonemacs_core::{line_to_offset, offset_to_line};
+use neonemacs_core::{Setting, Value, line_to_offset, offset_to_line};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -126,10 +126,9 @@ fn lua_comment_dwim_100_lines_on_32mb_buffer_is_fast() {
 
 #[test]
 fn oversized_closed_undo_group_is_evicted_on_boundary() {
-    let config = Config {
-        undo_limit: 4096,
-        ..Config::default()
-    };
+    let config = Config::default()
+        .set(Setting::UndoLimit, Value::Int(4096))
+        .unwrap();
     let ed = Editor::new(config);
     let large = vec![b'a'; 16 * 1024];
     let (ed, id) = ed.add_buffer("undo-limit", Doc::from_bytes(&large), Backing::None);

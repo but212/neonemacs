@@ -113,7 +113,7 @@ pub(super) fn print_styled_row(
                 TokenKind::String => queue!(out, SetForegroundColor(Color::Green))?,
                 TokenKind::Comment => queue!(out, SetForegroundColor(Color::DarkGrey))?,
                 TokenKind::Number => queue!(out, SetForegroundColor(Color::Yellow))?,
-                TokenKind::Normal => queue!(out, ResetColor)?,
+                TokenKind::Normal => queue!(out, SetForegroundColor(Color::Reset))?,
             }
         }
         span.push_str(&cell.glyph);

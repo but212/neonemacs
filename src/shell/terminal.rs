@@ -11,7 +11,10 @@ use std::sync::Once;
 /// Enters raw mode and the alternate screen.
 fn enter_terminal() -> io::Result<()> {
     terminal::enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen)?;
+    if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
+        let _ = terminal::disable_raw_mode();
+        return Err(err);
+    }
     Ok(())
 }
 

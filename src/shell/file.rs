@@ -78,16 +78,6 @@ fn read_streamed(file: &mut File, n: u64) -> io::Result<(Doc, Option<Eol>)> {
     .map_err(|_| io::ErrorKind::OutOfMemory.into())
 }
 
-/// Writes `bytes` to a temporary file beside the target, then renames it over
-/// the target. Symlinks are followed; permissions are kept (A2).
-///
-/// # Errors
-/// Returns `io::Error` if canonicalization or atomic file writing fails.
-#[cfg(any(test, feature = "test-support"))]
-pub fn save(path: &Path, bytes: &[u8]) -> io::Result<DiskState> {
-    save_doc(path, Eol::Lf, &crate::core::Doc::from_bytes(bytes))
-}
-
 /// Streams `doc` slices to `path` atomically, encoding line endings according to `eol`.
 /// Symlinks are followed; permissions are kept (A2).
 ///
@@ -147,7 +137,7 @@ mod tests {
     fn save_leaves_no_temp_file_and_reports_disk_state() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.txt");
-        let state = save(&path, b"hi").unwrap();
+        let state = save_doc(&path, Eol::Lf, &crate::core::Doc::from_bytes(b"hi")).unwrap();
         assert!(matches!(state, DiskState::Known { size: 2, .. }));
         let names: Vec<_> = fs::read_dir(dir.path())
             .unwrap()

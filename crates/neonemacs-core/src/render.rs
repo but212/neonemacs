@@ -71,7 +71,7 @@ pub fn areas(ed: &Editor, cols: usize, rows: usize) -> Vec<Rect> {
 #[must_use]
 pub fn scroll(ed: Editor, cols: usize, rows: usize) -> Editor {
     let m = ed.config().metrics();
-    let highlight_on = ed.config().toggles.contains(Toggles::SYNTAX_HIGHLIGHT);
+    let highlight_on = ed.config().toggles().contains(Toggles::SYNTAX_HIGHLIGHT);
     let win_areas: Vec<(Window, Rect)> = ed
         .windows()
         .windows()
@@ -101,8 +101,7 @@ pub fn scroll(ed: Editor, cols: usize, rows: usize) -> Editor {
             let syntax = ed.syntax_registry().find_by_filename(buf.name()).cloned();
             if !huge
                 && let Some(def) = syntax
-                && def.heading_prefix.is_none()
-                && (def.block_comment.is_some() || def.raw_strings)
+                && def.has_multiline_state()
             {
                 let first_line = crate::line_at(buf.text(), w.top);
                 let through = first_line.saturating_add(area.h.saturating_sub(1));

@@ -4,8 +4,6 @@
 #![no_std]
 
 extern crate alloc;
-#[cfg(test)]
-extern crate std;
 
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
@@ -20,6 +18,7 @@ pub mod effect;
 mod eol;
 mod file;
 mod keymap;
+pub mod recovery;
 pub mod render;
 #[cfg(test)]
 mod scenarios;
@@ -44,7 +43,8 @@ pub use syntax::{
     is_ident_byte,
 };
 pub use undo::Edit;
-pub use weave_tree::{CHUNK_CAP, DocError, MAX_SLICE_BYTES, Unit};
+pub(crate) use weave_tree::CHUNK_CAP;
+pub use weave_tree::{DocError, MAX_SLICE_BYTES, Unit};
 pub use width::str_width;
 
 pub type Doc = weave_tree::WeaveTree<LineBreaks>;
@@ -108,7 +108,7 @@ pub fn line_end(doc: &Doc, pos: usize) -> usize {
 
 /// Starting byte offset of 1-based `one_based_line`, clamped to `[1, total_lines(doc)]`.
 #[must_use]
-pub fn goto_line_offset(doc: &Doc, one_based_line: usize) -> usize {
+pub(crate) fn goto_line_offset(doc: &Doc, one_based_line: usize) -> usize {
     let line_idx = one_based_line.saturating_sub(1).min(total_lines(doc) - 1);
     line_to_offset(doc, line_idx).expect("line < total_lines")
 }
@@ -136,7 +136,7 @@ pub fn doc_range_bytes(doc: &Doc, range: core::ops::Range<usize>) -> Vec<u8> {
 
 /// Copies at most one small chunk rather than pinning larger backing allocations.
 #[must_use]
-pub fn compact_small(doc: Doc) -> Doc {
+pub(crate) fn compact_small(doc: Doc) -> Doc {
     let len = doc.total_bytes();
     if len > CHUNK_CAP || doc.backing_bytes() <= CHUNK_CAP {
         return doc;
@@ -165,7 +165,8 @@ pub fn step(ed: Editor, event: Event) -> (Editor, Effects) {
             path,
             result,
         } => commands::file_read(ed, target, path, result, fx),
-        Event::RecoveryProbed { id, rec } => (commands::recovery_probed(ed, id, rec), fx),
+        Event::RecoveryProbed { id, result } => (commands::recovery_probed(ed, id, result), fx),
+        Event::RecoveryCleanupFailed(error) => (ed.append_message(error), fx),
         Event::ShellDone(result) => (commands::shell_done(ed, result), fx),
         Event::LuaDone(result) => (commands::lua_done(ed, result), fx),
         Event::InitLoaded(load) => (commands::init_loaded(ed, load), fx),
@@ -174,6 +175,7 @@ pub fn step(ed: Editor, event: Event) -> (Editor, Effects) {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use crate::config::Config;
     use crate::effect::{Effect, Event};

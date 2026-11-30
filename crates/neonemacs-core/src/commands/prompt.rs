@@ -198,12 +198,11 @@ fn switch_to_named(ed: Editor, name: &str) -> Editor {
     if let Some(id) = found {
         switch_to(ed, id)
     } else {
-        let backing = if name == SCRATCH_NAME {
-            Backing::scratch()
+        let (ed, id) = if name == SCRATCH_NAME {
+            ed.add_scratch()
         } else {
-            Backing::None
+            ed.add_buffer(name, Doc::default(), Backing::None)
         };
-        let (ed, id) = ed.add_buffer(name, Doc::default(), backing);
         switch_to(ed, id)
     }
 }
@@ -383,7 +382,10 @@ mod tests {
         let ed = keys(ed, "right right C-d");
         assert_eq!(prompt_of(&ed).input(), "가나");
         assert_eq!(
-            prompt_of(&ed).cursor_width(crate::width::Metrics { tab: 8, cjk: false }),
+            prompt_of(&ed).cursor_width(crate::width::Metrics::new(
+                core::num::NonZeroU8::new(8).unwrap(),
+                false
+            )),
             8
         );
     }

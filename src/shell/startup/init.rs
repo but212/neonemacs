@@ -48,7 +48,9 @@ fn read_init_path(path: Option<&Path>) -> InitSource {
 /// Reads `init.lua` from the path that the environment gives.
 #[must_use]
 pub fn init_source() -> InitSource {
-    read_init_path(crate::shell::xdg_env_path("XDG_CONFIG_HOME", &[".config"], "init.lua").as_deref())
+    read_init_path(
+        crate::shell::xdg_env_path("XDG_CONFIG_HOME", &[".config"], "init.lua").as_deref(),
+    )
 }
 
 /// The editor and Lua state with only the bundled scripts applied.
@@ -90,7 +92,7 @@ fn located(e: &mlua::Error) -> String {
 /// Gives the scratch buffer the configured `default-eol`. It exists before `init.lua` runs.
 /// A scratch buffer that `init.lua` edited keeps the line ending the edits left.
 fn scratch_takes_default_eol(ed: Editor) -> Editor {
-    let eol = ed.config().default_eol;
+    let eol = ed.config().default_eol();
     let scratch = ed
         .buffers()
         .iter()
@@ -199,7 +201,7 @@ mod tests {
     fn a_source_applies_whole() {
         let (ed, _, load) = loaded("set(\"fill-column\", 85)\nbind(\"C-x 9\", \"forward-char\")");
         assert_eq!(load, InitLoad::Applied);
-        assert_eq!(ed.config().fill_column, 85);
+        assert_eq!(ed.config().fill_column(), 85);
         assert_eq!(bound(&ed, "C-x 9").as_deref(), Some("forward-char"));
         assert_eq!(ed.message(), "");
     }
@@ -241,7 +243,7 @@ mod tests {
         };
         assert!(text.contains("init.lua:4:"), "{text}");
         assert!(text.contains("boom"), "{text}");
-        assert_eq!(ed.config().fill_column, 70);
+        assert_eq!(ed.config().fill_column(), 70);
         assert_eq!(bound(&ed, "C-x 9"), None);
         assert!(lua::call_lua(&lua, "mine").is_err());
         // The bundled scripts are still there.
@@ -249,7 +251,7 @@ mod tests {
 
         let (ed, _, load) = loaded("set(\"fill-column\", 85)\nfunction bad_syntax(");
         assert!(matches!(load, InitLoad::Rejected(text) if text.contains("init.lua:2:")));
-        assert_eq!(ed.config().fill_column, 70);
+        assert_eq!(ed.config().fill_column(), 70);
     }
 
     #[test]

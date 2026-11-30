@@ -1,7 +1,8 @@
 use core::ops::ControlFlow;
 use proptest::prelude::*;
 use weave_tree::{
-    DocError, LineBreaks, MAX_SLICE_BYTES, Replace, Summary, WeaveTree, WeaveTreeBuilder,
+    CHUNK_CAP, DocError, LineBreaks, MAX_SLICE_BYTES, Replace, Summary, Unit, WeaveTree,
+    WeaveTreeBuilder,
 };
 
 fn collect_range(tree: &WeaveTree<LineBreaks>, range: core::ops::Range<usize>) -> Vec<u8> {
@@ -139,4 +140,65 @@ fn interleaved_front_delete_and_tail_insert_bounds_backing_and_u16_end() {
         assert!(tree.backing_bytes() <= weave_tree::MAX_SLICE_BYTES);
     }
     assert_eq!(tree.total_bytes(), 1024);
+}
+
+#[test]
+fn leading_raw_bytes3_near_usize_max_does_not_overflow_and_merges_utf8_seam() {
+    let target = usize::MAX - 5;
+    let mut acc = WeaveTree::<LineBreaks>::default();
+    let mut pow = WeaveTree::from_bytes(&[b'a'; CHUNK_CAP]);
+    let mut rem_blocks = target / CHUNK_CAP;
+    while rem_blocks > 0 {
+        if rem_blocks & 1 == 1 {
+            let off = acc.total_bytes();
+            (acc, _) = acc
+                .apply(Replace {
+                    offset: off,
+                    delete_len: 0,
+                    insert: pow.clone(),
+                })
+                .unwrap();
+        }
+        rem_blocks >>= 1;
+        if rem_blocks > 0 {
+            let off = pow.total_bytes();
+            let rhs = pow.clone();
+            (pow, _) = pow
+                .apply(Replace {
+                    offset: off,
+                    delete_len: 0,
+                    insert: rhs,
+                })
+                .unwrap();
+        }
+    }
+    let rem_tail = target % CHUNK_CAP;
+    if rem_tail > 0 {
+        let tail_bytes = vec![b'a'; rem_tail];
+        let off = acc.total_bytes();
+        (acc, _) = acc.replace(off, 0, &tail_bytes).unwrap();
+    }
+
+    // Append trailing UTF-8 continuation byte 0xA9 so total_bytes == usize::MAX - 4.
+    let (tree, _) = acc.replace(target, 0, &[0xA9]).unwrap();
+    assert_eq!(tree.total_bytes(), usize::MAX - 4);
+    assert_eq!(tree.decode_at(target), Some((Unit::Raw(0xA9), 1)));
+
+    // Insert leading 0xC3 at offset == usize::MAX - 5; end + 6 would overflow without saturating_add.
+    let (merged, inv) = tree.replace(target, 0, &[0xC3]).unwrap();
+    assert_eq!(merged.total_bytes(), usize::MAX - 3);
+    assert_eq!(merged.decode_at(target), Some((Unit::Char('é'), 2)));
+    assert_eq!(
+        collect_range(&merged, (target - 3)..merged.total_bytes()),
+        b"aaa\xC3\xA9"
+    );
+
+    // Undo also exercises leading_raw_bytes3 near usize::MAX - 3.
+    let (restored, _) = merged.apply(inv).unwrap();
+    assert_eq!(restored.total_bytes(), usize::MAX - 4);
+    assert_eq!(restored.decode_at(target), Some((Unit::Raw(0xA9), 1)));
+    assert_eq!(
+        collect_range(&restored, (target - 3)..restored.total_bytes()),
+        b"aaa\xA9"
+    );
 }

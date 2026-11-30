@@ -6,7 +6,7 @@ use neonemacs::core::BufferId;
 use neonemacs::core::Config;
 use neonemacs::core::Doc;
 use neonemacs::core::{Code, Key};
-use neonemacs::core::{Confirm, Editor, LastCommand, Mode, Prefix, Window};
+use neonemacs::core::{Confirm, Editor, LastCommand, Mode, Prefix, Setting, Value, Window};
 use neonemacs::test_support::{editor, keys, press, run_command, text, typ};
 
 #[derive(Debug, PartialEq)]
@@ -119,12 +119,11 @@ fn settings_round_trip() {
     // C-05: settings and command registration change only their own state.
     let ed = editor();
     let before = snapshot(&ed);
-    let config = Config {
-        fill_column: 99,
-        ..Config::default()
-    };
+    let config = Config::default()
+        .set(Setting::FillColumn, Value::Int(99))
+        .unwrap();
     let ed = ed.set_config(config.clone()).register_command("my-cmd");
-    assert_eq!(ed.config().fill_column, 99);
+    assert_eq!(ed.config().fill_column(), 99);
     assert!(ed.commands().contains("my-cmd"));
     assert_eq!(snapshot(&ed), Snapshot { config, ..before });
 }

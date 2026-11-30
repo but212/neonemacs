@@ -2,8 +2,6 @@
 
 use crate::Doc;
 use crate::eol::Eol;
-#[cfg(test)]
-use crate::eol::EolStreamDecoder;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -79,19 +77,21 @@ impl FilePath {
         let (in_prefix, in_root, in_rest) = split_prefix(input);
 
         let (prefix, has_root, combined_first, combined_second) = if !in_prefix.is_empty() {
-            (in_prefix, in_root, in_rest, "")
+            if !in_root && in_prefix.eq_ignore_ascii_case(cwd_prefix) {
+                (cwd_prefix, cwd_root, cwd_rest, in_rest)
+            } else {
+                (in_prefix, in_root, in_rest, "")
+            }
         } else if in_root {
             (cwd_prefix, true, in_rest, "")
         } else {
             (cwd_prefix, cwd_root, cwd_rest, in_rest)
         };
 
-        let anchored = has_root || !prefix.is_empty();
-        let segments = push_segments(Vec::new(), combined_first, anchored);
-        let segments = push_segments(segments, combined_second, anchored);
+        let segments = push_segments(Vec::new(), combined_first, has_root);
+        let segments = push_segments(segments, combined_second, has_root);
 
-        let mut out = String::new();
-        out.push_str(prefix);
+        let mut out = prefix.replace('\\', "/");
         if has_root {
             out.push('/');
         }
@@ -125,25 +125,12 @@ pub struct RawFile {
     pub eol: Option<Eol>,
 }
 
-impl RawFile {
-    #[cfg(test)]
-    #[must_use]
-    pub fn from_bytes(len: u64, disk: DiskState, raw: &[u8]) -> Self {
-        let (doc, eol) = EolStreamDecoder::new().push_chunk(raw).finish();
-        Self {
-            len,
-            disk,
-            doc,
-            eol,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backing {
     None,
-    /// The `*scratch*` buffer (I-42).
-    Scratch,
+    /// The `*scratch*` buffer (I-42). Only the core can construct this variant directly.
+    #[non_exhaustive]
+    Scratch {},
     File {
         path: FilePath,
         disk: DiskState,
@@ -160,19 +147,19 @@ impl Backing {
     /// and only for a buffer named `*scratch*` (I-42).
     #[must_use]
     pub(crate) const fn scratch() -> Self {
-        Self::Scratch
+        Self::Scratch {}
     }
 
     #[must_use]
     pub const fn is_scratch(&self) -> bool {
-        matches!(self, Self::Scratch)
+        matches!(self, Self::Scratch { .. })
     }
 
     #[must_use]
     pub fn path(&self) -> Option<&str> {
         match self {
             Self::File { path, .. } => Some(path.as_str()),
-            Self::None | Self::Scratch => None,
+            Self::None | Self::Scratch { .. } => None,
         }
     }
 
@@ -180,7 +167,7 @@ impl Backing {
     pub const fn disk(&self) -> DiskState {
         match self {
             Self::File { disk, .. } => *disk,
-            Self::None | Self::Scratch => DiskState::Unknown,
+            Self::None | Self::Scratch { .. } => DiskState::Unknown,
         }
     }
 
@@ -188,7 +175,7 @@ impl Backing {
     pub fn with_disk(self, disk: DiskState) -> Self {
         match self {
             Self::File { path, .. } => Self::File { path, disk },
-            other @ (Self::None | Self::Scratch) => other,
+            other @ (Self::None | Self::Scratch { .. }) => other,
         }
     }
 }
@@ -235,9 +222,22 @@ pub fn loaded_from(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::eol::EolStreamDecoder;
     use memchr::memchr_iter;
 
-    use super::*;
+    impl RawFile {
+        #[must_use]
+        pub fn from_bytes(len: u64, disk: DiskState, raw: &[u8]) -> Self {
+            let (doc, eol) = EolStreamDecoder::new().push_chunk(raw).finish();
+            Self {
+                len,
+                disk,
+                doc,
+                eol,
+            }
+        }
+    }
 
     fn found(len: u64, bytes: &[u8]) -> Option<RawFile> {
         Some(RawFile::from_bytes(len, DiskState::Unknown, bytes))
@@ -273,9 +273,19 @@ mod tests {
             (
                 r"\\server\share\dir",
                 r"..\file.txt",
-                r"\\server\share/file.txt",
+                "//server/share/file.txt",
             ),
-            (r"\\server\share", "file.txt", r"\\server\share/file.txt"),
+            (r"\\server\share", "file.txt", "//server/share/file.txt"),
+            (
+                "//server/share/dir",
+                "../file.txt",
+                "//server/share/file.txt",
+            ),
+            (r"C:\work\proj", "C:a.txt", "C:/work/proj/a.txt"),
+            (r"C:\work\proj", r"c:..\a.txt", "C:/work/a.txt"),
+            (r"D:\other", "C:a.txt", "C:a.txt"),
+            (r"D:\other", r"C:..\a.txt", "C:../a.txt"),
+            ("", r"C:..\a.txt", "C:../a.txt"),
             ("/w", "///w/a.txt", "/w/a.txt"),
             ("", "///a/b/../..", "/"),
         ];
@@ -289,6 +299,10 @@ mod tests {
         assert_eq!(
             FilePath::resolve("", r"\\server\share"),
             FilePath::resolve("", r"\\server\share\a\..")
+        );
+        assert_eq!(
+            FilePath::resolve("", r"\\server\share\a.txt"),
+            FilePath::resolve("", "//server/share/a.txt")
         );
         assert_eq!(file_name(FilePath::resolve("", "/").as_str()), None);
         assert_eq!(file_name(r"\\server\share"), None);

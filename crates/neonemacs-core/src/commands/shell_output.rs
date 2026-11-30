@@ -4,7 +4,7 @@
 //! Also the outcome of loading `init.lua`, whose errors go to `*init-log*` (§12).
 
 use crate::Doc;
-use crate::commands::basic::{split, switch_to};
+use crate::commands::basic::split;
 use crate::editor::{Buffer, BufferId, Dir, Editor};
 use crate::effect::{Effect, Effects, InitLoad};
 use crate::file::Backing;
@@ -19,7 +19,7 @@ pub(crate) fn run_shell(ed: &Editor, command: &str, mut fx: Effects) -> Effects 
     }
     fx.push(Effect::RunShell {
         command: command.to_owned(),
-        shell: ed.config().shell_spec(),
+        shell: ed.config().shell_spec().clone(),
     });
     fx
 }
@@ -73,8 +73,7 @@ fn show_output(ed: Editor, text: &str) -> Editor {
     } else {
         orig - 1
     };
-    let ed = switch_to(ed.with_windows(|wm| wm.set_selected(other)), id);
-    ed.with_windows(|wm| wm.set_selected(orig))
+    ed.show_buffer_in_window(other, id)
 }
 
 /// Ends a Lua command: shows the first line of its error, then closes its undo group like any command.
@@ -130,23 +129,23 @@ mod tests {
 
     #[test]
     fn the_effect_carries_the_configured_shell() {
-        use crate::config::{Config, ShellSpec};
-        let ed = crate::editor::Editor::new(Config {
-            shell: ShellSpec {
-                program: "pwsh".to_owned(),
-                switch: "-Command".to_owned(),
-            },
-            ..Config::default()
-        });
+        use crate::config::{Config, Setting, ShellSpec, Value};
+        let shell = ShellSpec::new("pwsh", "-Command").unwrap();
+        let config = Config::default()
+            .set(Setting::ShellFileName, Value::Str("pwsh".to_owned()))
+            .unwrap()
+            .set(
+                Setting::ShellCommandSwitch,
+                Value::Str("-Command".to_owned()),
+            )
+            .unwrap();
+        let ed = crate::editor::Editor::new(config);
         let fx = run_shell(&ed, "echo hi", Vec::new());
         assert_eq!(
             fx,
             [Effect::RunShell {
                 command: "echo hi".to_owned(),
-                shell: ShellSpec {
-                    program: "pwsh".to_owned(),
-                    switch: "-Command".to_owned()
-                },
+                shell,
             }]
         );
     }
@@ -195,7 +194,7 @@ b
             .to_owned()),
         );
         let out = output_id(&ed);
-        let ed = switch_to(ed, out);
+        let ed = crate::commands::switch_to(ed, out);
         let ed = typ(ed, "X");
 
         let ed = shell_done(
@@ -223,7 +222,7 @@ b
             .to_owned()),
         );
         let out = output_id(&ed);
-        let ed = switch_to(ed, out);
+        let ed = crate::commands::switch_to(ed, out);
         let ed = ed.with_window(|w| Window {
             point: 12,
             top: 1,
@@ -388,5 +387,25 @@ more"
             Err("first error line\nsecond traceback line\nthird line".into()),
         );
         assert_eq!(ed_lua_err.message(), "first error line");
+    }
+
+    #[test]
+    fn multiline_shell_done_keeps_undo_chain_in_selected_buffer() {
+        use crate::test_support::{keys, typ};
+
+        let ed = keys(typ(editor(), "abc"), "C-/").set_message("Cannot save notes.txt");
+        assert_eq!(ed.buffer().text().total_bytes(), 0);
+        let selected = ed.window().buffer;
+        let ed = shell_done(ed, Ok("line 1\nline 2\n".to_owned()));
+        assert_eq!(ed.message(), "Cannot save notes.txt");
+        assert_eq!(ed.window().buffer, selected);
+        let other = ed.windows().layout().leaf(1);
+        assert_eq!(
+            ed.buffer_by_id(other.buffer).name(),
+            "*Shell Command Output*"
+        );
+        let ed = keys(ed, "C-/");
+        assert_eq!(ed.buffer().text().total_bytes(), 0);
+        assert_eq!(ed.message(), "No further undo information");
     }
 }

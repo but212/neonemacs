@@ -8,11 +8,14 @@ use crate::core::CANCEL_MESSAGE;
 use crate::core::effect::{Event as CoreEvent, InitLoad};
 use crate::core::step;
 use crate::core::{BufferId, Doc, Editor, Eol, Mode};
-use crate::shell::recovery::{RecoverySnapshot, RecoveryWorker, recovery_dir};
+use crate::shell::recovery::{RecoverySnapshot, RecoveryWorker};
 use crate::shell::render::{Cell, RenderScratch};
 use crate::shell::startup::{InitSource, configure, init_source};
 use crate::shell::terminal::{TerminalGuard, from_terminal};
-use crate::shell::{BUSY_NOTICE, RUNNING, ShellOutcome, handle, handle_interactive, perform_all};
+use crate::shell::{
+    BUSY_NOTICE, RUNNING, RecoveryPolicy, ShellOutcome, handle, handle_interactive_with_recovery,
+    perform_all_with_recovery,
+};
 use crossterm::event::{self, Event as TermEvent, KeyEventKind};
 use mlua::Lua;
 use std::collections::BTreeMap;
@@ -22,11 +25,20 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 const DEFAULT_IDLE_BACKUP_DELAY: Duration = Duration::from_secs(5);
+const MIN_BACKUP_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 struct TrackedBackup {
     doc: Doc,
     eol: Eol,
-    path: Option<String>,
+    path: String,
+    attempt: BackupAttempt,
+}
+
+#[derive(Clone, Copy)]
+enum BackupAttempt {
+    FirstWrite,
+    FailedAt(Instant),
+    Retry,
 }
 
 /// State of an active background shell command.
@@ -100,8 +112,10 @@ pub struct ShellSession {
     screen_size: (usize, usize),
     #[cfg(unix)]
     pending_suspend: bool,
+    recovery_probe: RecoveryPolicy,
     recovery: Option<RecoveryWorker>,
-    tracked_backups: BTreeMap<u32, TrackedBackup>,
+    tracked_backups: BTreeMap<BufferId, TrackedBackup>,
+    backup_notice: String,
     last_activity: Instant,
     idle_backup_delay: Duration,
 }
@@ -115,13 +129,35 @@ impl ShellSession {
     /// `ed` and `lua` are made together, by `startup::start` or by `lua::bootstrap`.
     #[must_use]
     pub fn new(ed: Editor, lua: Lua) -> Self {
-        Self::with_recovery_dir(ed, lua, recovery_dir())
+        Self::start(ed, lua, RecoveryPolicy::from_env())
     }
 
-    /// Creates a session using an explicit recovery directory (`None` disables background backup).
+    /// Creates a session using an explicit recovery directory (`None` disables backup and probing).
     #[must_use]
     pub fn with_recovery_dir(ed: Editor, lua: Lua, dir: Option<PathBuf>) -> Self {
-        let recovery = dir.and_then(|d| RecoveryWorker::spawn(d, std::process::id()).ok());
+        Self::start(
+            ed,
+            lua,
+            dir.map_or(RecoveryPolicy::Disabled, RecoveryPolicy::explicit),
+        )
+    }
+
+    fn start(mut ed: Editor, lua: Lua, recovery_probe: RecoveryPolicy) -> Self {
+        let recovery = match &recovery_probe {
+            RecoveryPolicy::Dir {
+                path,
+                migrate_legacy,
+            } => {
+                match RecoveryWorker::spawn_in(path.clone(), std::process::id(), *migrate_legacy) {
+                    Ok(worker) => Some(worker),
+                    Err(error) => {
+                        ed = ed.append_message(format!("Crash backups disabled: {error}"));
+                        None
+                    }
+                }
+            }
+            RecoveryPolicy::Disabled => None,
+        };
         Self {
             ed,
             lua,
@@ -132,8 +168,10 @@ impl ShellSession {
             screen_size: (0, 0),
             #[cfg(unix)]
             pending_suspend: false,
+            recovery_probe,
             recovery,
             tracked_backups: BTreeMap::new(),
+            backup_notice: String::new(),
             last_activity: Instant::now(),
             idle_backup_delay: DEFAULT_IDLE_BACKUP_DELAY,
         }
@@ -158,17 +196,23 @@ impl ShellSession {
             Err(e) => (ed, InitLoad::Rejected(e.to_string())),
         };
         let (ed, fx) = step(ed, CoreEvent::InitLoaded(load));
-        self.ed = perform_all(ed, Some(&self.lua), fx);
+        self.ed = perform_all_with_recovery(ed, Some(&self.lua), fx, &self.recovery_probe);
+    }
+
+    const fn should_stop_draining(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.is_quit() || self.pending_suspend
+        }
+        #[cfg(not(unix))]
+        {
+            self.is_quit()
+        }
     }
 
     #[must_use]
     pub const fn is_quit(&self) -> bool {
         self.ed.quit()
-    }
-
-    fn update_ed(&mut self, f: impl FnOnce(Editor, &Lua) -> Editor) {
-        let lua = &self.lua;
-        update_editor(&mut self.ed, |ed| f(ed, lua));
     }
 
     /// Handles a terminal event (e.g. key press).
@@ -179,13 +223,14 @@ impl ShellSession {
         {
             self.last_activity = Instant::now();
             let shell_busy = self.active_shell.is_some();
-            let mut outcome = ShellOutcome::None;
-            self.update_ed(|ed, lua| {
-                let (new_ed, out) =
-                    handle_interactive(ed, Some(lua), CoreEvent::Key(key), shell_busy);
-                outcome = out;
-                new_ed
-            });
+            let (ed, outcome) = handle_interactive_with_recovery(
+                std::mem::take(&mut self.ed),
+                Some(&self.lua),
+                CoreEvent::Key(key),
+                shell_busy,
+                &self.recovery_probe,
+            );
+            self.ed = ed;
             match outcome {
                 ShellOutcome::Spawned(task) => {
                     self.active_shell = Some(ActiveShell::new(task));
@@ -204,22 +249,15 @@ impl ShellSession {
     }
 
     fn sync_clean_and_killed_buffers(&mut self) {
-        let mut stale = Vec::new();
-        for (&id_raw, tracked) in &self.tracked_backups {
-            let live = self.ed.buffers().iter().find(|b| b.id().0 == id_raw);
+        self.tracked_backups.retain(|&id, tracked| {
+            let live = self.ed.buffers().iter().find(|b| b.id() == id);
             let keep =
-                live.is_some_and(|b| b.modified() && b.file_path() == tracked.path.as_deref());
-            if !keep {
-                stale.push(id_raw);
+                live.is_some_and(|b| b.modified() && b.file_path() == Some(tracked.path.as_str()));
+            if !keep && let Some(worker) = &self.recovery {
+                worker.enqueue_remove(id, Some(tracked.path.clone()));
             }
-        }
-        for id_raw in stale {
-            if let Some(tracked) = self.tracked_backups.remove(&id_raw)
-                && let Some(worker) = &self.recovery
-            {
-                worker.enqueue_remove(BufferId(id_raw), tracked.path);
-            }
-        }
+            keep
+        });
     }
 
     fn maybe_enqueue_idle_backups(&mut self) {
@@ -229,6 +267,7 @@ impl ShellSession {
         let Some(worker) = &self.recovery else {
             return;
         };
+        let retry_delay = self.idle_backup_delay.max(MIN_BACKUP_RETRY_DELAY);
         for buf in self.ed.buffers().iter() {
             if !buf.modified() {
                 continue;
@@ -236,32 +275,64 @@ impl ShellSession {
             let Some(path) = buf.file_path() else {
                 continue;
             };
-            let unchanged = self.tracked_backups.get(&buf.id().0).is_some_and(|prev| {
-                prev.eol == buf.eol()
-                    && prev.path.as_deref() == Some(path)
-                    && prev.doc == *buf.text()
+            let previous = self.tracked_backups.get(&buf.id()).filter(|prev| {
+                prev.eol == buf.eol() && prev.path == path && prev.doc == *buf.text()
             });
-            if unchanged {
-                continue;
-            }
+            let attempt = match previous.map(|prev| prev.attempt) {
+                None => BackupAttempt::FirstWrite,
+                Some(BackupAttempt::FailedAt(at)) if at.elapsed() >= retry_delay => {
+                    BackupAttempt::Retry
+                }
+                Some(_) => continue,
+            };
             let doc = buf.text().clone();
             let eol = buf.eol();
-            let owned_path = Some(path.to_owned());
             worker.enqueue_write(RecoverySnapshot {
                 buffer_id: buf.id(),
-                path: owned_path.clone(),
+                path: Some(path.to_owned()),
                 name: buf.name().to_owned(),
                 doc: doc.clone(),
                 eol,
             });
             self.tracked_backups.insert(
-                buf.id().0,
+                buf.id(),
                 TrackedBackup {
                     doc,
                     eol,
-                    path: owned_path,
+                    path: path.to_owned(),
+                    attempt,
                 },
             );
+        }
+    }
+
+    fn poll_backup_failures(&mut self) {
+        let Some(worker) = &self.recovery else { return };
+        for failure in worker.take_write_failures() {
+            let snap = failure.snapshot;
+            let Some(tracked) = self
+                .tracked_backups
+                .get_mut(&snap.buffer_id)
+                .filter(|prev| {
+                    snap.path.as_deref() == Some(prev.path.as_str())
+                        && prev.eol == snap.eol
+                        && prev.doc == snap.doc
+                })
+            else {
+                continue;
+            };
+            if matches!(tracked.attempt, BackupAttempt::FirstWrite) {
+                use std::fmt::Write as _;
+                if !self.backup_notice.is_empty() {
+                    self.backup_notice.push_str("; ");
+                }
+                let _ = write!(
+                    self.backup_notice,
+                    "Cannot back up {}: {}",
+                    snap.name, failure.error
+                );
+            }
+            tracked.attempt = BackupAttempt::FailedAt(Instant::now());
         }
     }
 
@@ -274,16 +345,26 @@ impl ShellSession {
         {
             match active.poll() {
                 Some(result) => {
+                    let owns_message = active.owns(self.ed.message());
                     self.active_shell = None;
-                    self.update_ed(|ed, lua| handle(ed, Some(lua), CoreEvent::ShellDone(result)));
+                    let lua = &self.lua;
+                    update_editor(&mut self.ed, |ed| {
+                        let ed = if owns_message { ed.clear_message() } else { ed };
+                        handle(ed, Some(lua), CoreEvent::ShellDone(result))
+                    });
                     self.sync_clean_and_killed_buffers();
                 }
                 None if active.owns(self.ed.message()) => {
                     let status = active.format_status();
-                    self.update_ed(|ed, _| ed.set_message(status));
+                    update_editor(&mut self.ed, |ed| ed.set_message(status));
                 }
                 None => {}
             }
+        }
+        self.poll_backup_failures();
+        if matches!(self.ed.mode(), Mode::Normal { .. }) && !self.backup_notice.is_empty() {
+            let notice = std::mem::take(&mut self.backup_notice);
+            update_editor(&mut self.ed, |ed| ed.append_message(notice));
         }
         self.maybe_enqueue_idle_backups();
     }
@@ -295,7 +376,9 @@ impl ShellSession {
         }
         #[cfg(not(unix))]
         {
-            self.update_ed(|ed, _| ed.set_message("Suspend is only supported on Unix"));
+            update_editor(&mut self.ed, |ed| {
+                ed.set_message("Suspend is only supported on Unix")
+            });
         }
     }
 
@@ -303,6 +386,30 @@ impl ShellSession {
     fn suspend(&mut self, guard: &mut TerminalGuard) -> io::Result<()> {
         guard.suspend()?;
         self.prev_cells.clear();
+        Ok(())
+    }
+
+    pub(super) fn drain_events_with(
+        &mut self,
+        mut read_ev: impl FnMut() -> io::Result<TermEvent>,
+        mut has_more: impl FnMut() -> io::Result<bool>,
+    ) -> io::Result<()> {
+        loop {
+            match read_ev() {
+                Ok(ev) => self.handle_event(&ev),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+                Err(e) => return Err(e),
+            }
+            if self.should_stop_draining() {
+                break;
+            }
+            match has_more() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+                Err(e) => return Err(e),
+            }
+        }
         Ok(())
     }
 
@@ -332,19 +439,9 @@ impl ShellSession {
             self.tick();
 
             match event::poll(Duration::from_millis(50)) {
-                Ok(true) => loop {
-                    match event::read() {
-                        Ok(ev) => self.handle_event(&ev),
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
-                        Err(e) => return Err(e),
-                    }
-                    match event::poll(Duration::ZERO) {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
-                        Err(e) => return Err(e),
-                    }
-                },
+                Ok(true) => {
+                    self.drain_events_with(event::read, || event::poll(Duration::ZERO))?;
+                }
                 Ok(false) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),

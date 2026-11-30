@@ -1,70 +1,72 @@
 //! Lua configuration, keymap, and key-alias API: `get`, `set`, `bind`, `unbind`, `key_alias`, `key_unalias`.
 
-use super::{editor_ref, mutate_editor};
+use super::{active_cell, editor_ref, mutate_editor};
 use crate::core::{AliasTarget, Setting, Value, parse_key_seq, parse_single_char};
-use mlua::{Lua, Scope, Table, Value as LuaValue};
-use std::cell::RefCell;
+use mlua::{Lua, Table, Value as LuaValue};
 
 fn single_char(s: &str) -> mlua::Result<char> {
     parse_single_char(s)
         .ok_or_else(|| mlua::Error::RuntimeError(format!("key alias must be one character: '{s}'")))
 }
 
-pub(super) fn install_settings_api<'lua, 'scope>(
-    scope: &'lua Scope<'lua, 'scope>,
-    g: &Table,
-    cell: &'scope RefCell<crate::shell::EditorSlot>,
-) -> mlua::Result<()> {
+pub(super) fn install_settings_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
     g.set(
         "get",
-        scope.create_function(|lua, name: String| {
+        lua.create_function(|lua, name: String| {
+            let cell = active_cell(lua)?;
             let setting = Setting::parse(&name).map_err(mlua::Error::RuntimeError)?;
-            to_lua(lua, editor_ref(cell).config().get(setting))
+            let val = editor_ref(&cell).config().get(setting);
+            to_lua(lua, val)
         })?,
     )?;
     g.set(
         "set",
-        scope.create_function(|_, (name, value): (String, LuaValue)| {
+        lua.create_function(|lua, (name, value): (String, LuaValue)| {
+            let cell = active_cell(lua)?;
             let setting = Setting::parse(&name).map_err(mlua::Error::RuntimeError)?;
             let value = from_lua(&value).map_err(mlua::Error::RuntimeError)?;
-            let new_config = editor_ref(cell)
+            let new_config = editor_ref(&cell)
                 .config()
                 .set(setting, value)
                 .map_err(mlua::Error::RuntimeError)?;
-            mutate_editor(cell, |ed| ed.set_config(new_config));
+            mutate_editor(&cell, |ed| ed.set_config(new_config));
             Ok(())
         })?,
     )?;
     g.set(
         "bind",
-        scope.create_function(|_, (keys, name): (String, String)| {
+        lua.create_function(|lua, (keys, name): (String, String)| {
+            let cell = active_cell(lua)?;
             let seq = parse_key_seq(&keys).map_err(mlua::Error::RuntimeError)?;
-            mutate_editor(cell, |ed| ed.with_keymap(|km| km.bind(seq, &name)));
+            mutate_editor(&cell, |ed| ed.with_keymap(|km| km.bind(seq, &name)));
             Ok(())
         })?,
     )?;
     g.set(
         "unbind",
-        scope.create_function(|_, keys: String| {
+        lua.create_function(|lua, keys: String| {
+            let cell = active_cell(lua)?;
             let seq = parse_key_seq(&keys).map_err(mlua::Error::RuntimeError)?;
-            mutate_editor(cell, |ed| ed.with_keymap(|km| km.unbind(&seq)));
+            mutate_editor(&cell, |ed| ed.with_keymap(|km| km.unbind(&seq)));
             Ok(())
         })?,
     )?;
     g.set(
         "key_alias",
-        scope.create_function(|_, (from, to): (String, String)| {
+        lua.create_function(|lua, (from, to): (String, String)| {
+            let cell = active_cell(lua)?;
             let from = single_char(&from)?;
             let to = AliasTarget::parse(&to).map_err(mlua::Error::RuntimeError)?;
-            mutate_editor(cell, |ed| ed.with_key_aliases(|a| a.alias(from, to)));
+            mutate_editor(&cell, |ed| ed.with_key_aliases(|a| a.alias(from, to)));
             Ok(())
         })?,
     )?;
     g.set(
         "key_unalias",
-        scope.create_function(|_, from: String| {
+        lua.create_function(|lua, from: String| {
+            let cell = active_cell(lua)?;
             let from = single_char(&from)?;
-            mutate_editor(cell, |ed| ed.with_key_aliases(|a| a.unalias(from)));
+            mutate_editor(&cell, |ed| ed.with_key_aliases(|a| a.unalias(from)));
             Ok(())
         })?,
     )?;
@@ -96,9 +98,8 @@ mod tests {
     use crate::core::{
         Code, Config, Confirm, Edit, Editor, Eol, Key, Mode, Toggles, is_builtin, parse_keys,
     };
-    use crate::shell::lua::{
-        BUNDLED_KEYMAP, COMMANDS, bootstrap, new_state, test_script as script,
-    };
+    use crate::shell::lua::tests::script;
+    use crate::shell::lua::{BUNDLED_KEYMAP, COMMANDS, bootstrap, new_state};
     use mlua::{Function, Table};
 
     #[test]
@@ -110,10 +111,10 @@ mod tests {
             r#"assert(get("default-eol") == "lf"); set("default-eol", "crlf"); assert(get("default-eol") == "crlf")"#,
         );
         result.unwrap();
-        assert_eq!(ed.config().default_eol, Eol::Crlf);
+        assert_eq!(ed.config().default_eol(), Eol::Crlf);
         let (ed, result) = script(&lua, ed, r#"set("default-eol", "cr")"#);
         assert!(result.is_err());
-        assert_eq!(ed.config().default_eol, Eol::Crlf);
+        assert_eq!(ed.config().default_eol(), Eol::Crlf);
         let (_, result) = script(&lua, ed, r#"set("default-eol", 1)"#);
         assert!(result.is_err());
     }
@@ -129,7 +130,7 @@ mod tests {
         result.unwrap();
         let (ed, result) = script(&lua, ed, r#"set("case-fold-search", false)"#);
         result.unwrap();
-        assert!(!ed.config().toggles.contains(Toggles::CASE_FOLD_SEARCH));
+        assert!(!ed.config().toggles().contains(Toggles::CASE_FOLD_SEARCH));
         let (ed, result) = script(&lua, ed, r#"set("tab-width", 0)"#);
         assert!(result.is_err());
         let (ed, result) = script(&lua, ed, r#"set("nope", 1)"#);
@@ -213,7 +214,7 @@ mod tests {
     fn bundled_keymap_commands_all_exist() {
         let lua = new_state().unwrap();
         let _ed = bootstrap(Editor::new(Config::default()), &lua);
-        let commands_table: Table = lua.globals().get(COMMANDS).unwrap();
+        let commands_table: Table = lua.named_registry_value(COMMANDS).unwrap();
 
         for line in BUNDLED_KEYMAP.lines() {
             let trimmed = line.trim();

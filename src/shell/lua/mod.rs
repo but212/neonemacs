@@ -1,7 +1,8 @@
-//! Lua extension API (§12, R4). Five functions: `bind`, `command`, `run`, `get`, `set`.
+//! Lua extension API (§12, R4). Exposes `bind`, `unbind`, `key_alias`, `key_unalias`,
+//! `command`, `message`, `run`, `get`, `set`, `syntax`, and `buffer`.
 //!
-//! They are installed only while Lua code runs, so each one
-//! reaches the editor through a `RefCell` that lasts for that call.
+//! API functions are created once in [`new_state`], republished before each invocation, and
+//! reach the active editor through [`LuaContext`] stored in Lua `app_data` during [`with_api`].
 //!
 //! Each submodule installs one group of functions into the Lua globals.
 
@@ -11,19 +12,40 @@ mod settings;
 mod syntax;
 #[cfg(test)]
 mod tests;
+mod text;
 
 use crate::core::Editor;
+use crate::shell::RecoveryPolicy;
 use buffer::install_buffer_api;
 use command::install_command_api;
-use mlua::{Lua, LuaOptions, StdLib};
+use mlua::{AppDataRef, HookTriggers, Lua, LuaOptions, StdLib, VmState};
 use settings::install_settings_api;
 use std::cell::{Cell, Ref, RefCell};
+use std::rc::Rc;
 use syntax::install_syntax_api;
 
 pub(crate) use command::call_lua;
 
-/// Global table holding the commands defined with `command`.
+/// Registry key holding the commands defined with `command`.
 const COMMANDS: &str = "neonemacs_commands";
+const EDITOR_API: &str = "neonemacs_api";
+
+/// Hard memory cap for the embedded Lua runtime (16 MiB).
+const LUA_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
+
+/// VM instruction interval for the execution budget hook.
+const HOOK_STEP_INTERVAL: u32 = 10_000;
+
+/// Maximum hook ticks allowed per [`with_api`] invocation (5,000,000 instructions).
+const MAX_HOOK_TICKS: usize = 500;
+
+/// Active editor state bound into Lua `app_data` during [`with_api`].
+pub(super) struct LuaContext {
+    pub(super) cell: Rc<RefCell<crate::shell::EditorSlot>>,
+    pub(super) depth: Cell<usize>,
+    pub(super) probe: RecoveryPolicy,
+    hook_ticks: Cell<usize>,
+}
 
 /// The default extended keymap bundled into the binary (§3, §12).
 pub const BUNDLED_KEYMAP: &str = include_str!("../keymap.lua");
@@ -51,23 +73,115 @@ pub fn bootstrap(mut ed: Editor, lua: &Lua) -> Editor {
     ed
 }
 
-/// A Lua state with the command table in place.
+/// A Lua state with sandboxed libraries and the command table and editor API in the registry.
+/// The editor API globals are published when an editor is bound for an invocation.
 ///
-/// Only `string`, `table`, `math`, and `utf8` are loaded next to the base functions, and the base
-/// functions that read files are removed, so Lua code reaches the file system and processes only
-/// through the editor API (I-57).
+/// Only `string`, `table`, `math`, and `utf8` are loaded next to the base functions; unsafe base
+/// globals (`dofile`, `loadfile`, `load`, `print`, `warn`) are removed and a memory limit is set
+/// so Lua code reaches the file system and processes only through the editor API (I-57).
 ///
 /// # Errors
-/// Returns `mlua::Error` if creating the state or its global tables fails.
+/// Returns `mlua::Error` if creating the state, setting its memory limit, or installing APIs fails.
 pub fn new_state() -> mlua::Result<Lua> {
     let libs = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8;
     let lua = Lua::new_with(libs, LuaOptions::default())?;
+    lua.set_memory_limit(LUA_MEMORY_LIMIT)?;
     let g = lua.globals();
-    for name in ["dofile", "loadfile"] {
+    for name in ["dofile", "loadfile", "load", "print", "warn"] {
         g.set(name, mlua::Value::Nil)?;
     }
-    g.set(COMMANDS, lua.create_table()?)?;
+    guard_protected_calls(&lua)?;
+    guard_metatables(&lua)?;
+    lua.set_named_registry_value(COMMANDS, lua.create_table()?)?;
+    let api = lua.create_table()?;
+    install_settings_api(&lua, &api)?;
+    install_command_api(&lua, &api)?;
+    install_syntax_api(&lua, &api)?;
+    install_buffer_api(&lua, &api)?;
+    lua.set_named_registry_value(EDITOR_API, api)?;
     Ok(lua)
+}
+
+/// Restore API names and table members without invalidating functions captured by scripts.
+fn publish_editor_api(lua: &Lua) -> mlua::Result<()> {
+    let globals = lua.globals();
+    let api: mlua::Table = lua.named_registry_value(EDITOR_API)?;
+    api.for_each(|key: mlua::Value, value: mlua::Value| {
+        if let mlua::Value::Table(original) = value {
+            let copy = lua.create_table()?;
+            original.for_each(|key: mlua::Value, value: mlua::Value| copy.raw_set(key, value))?;
+            globals.raw_set(key, copy)
+        } else {
+            globals.raw_set(key, value)
+        }
+    })
+}
+
+// Lua disables instruction hooks during GC finalizers, including when the VM closes.
+fn guard_metatables(lua: &Lua) -> mlua::Result<()> {
+    let guarded: mlua::Function = lua
+        .load(
+            r#"
+            local setmetatable, type, rawget, error = setmetatable, type, rawget, error
+            return function(value, mt)
+                if type(mt) == "table" and rawget(mt, "__gc") ~= nil then
+                    error("Lua GC finalizers are disabled", 2)
+                end
+                return setmetatable(value, mt)
+            end
+            "#,
+        )
+        .set_name("=metatable guard")
+        .eval()?;
+    lua.globals().set("setmetatable", guarded)
+}
+
+fn budget_exhausted(lua: &Lua) -> bool {
+    lua.app_data_ref::<LuaContext>()
+        .is_some_and(|ctx| ctx.hook_ticks.get() > MAX_HOOK_TICKS)
+}
+
+// Keep ordinary protected calls, but never let user code resume after a timeout.
+// The original functions are captured privately, before user code runs.
+fn guard_protected_calls(lua: &Lua) -> mlua::Result<()> {
+    let exhausted = lua.create_function(|lua, ()| Ok(budget_exhausted(lua)))?;
+    let install: mlua::Function = lua
+        .load(
+            r#"
+            local exhausted = ...
+            local pcall, xpcall, error, type = pcall, xpcall, error, type
+            local function finish(...)
+                if exhausted() then error("Lua instruction limit exceeded", 0) end
+                return ...
+            end
+            return function(...)
+                return finish(pcall(...))
+            end, function(f, handler, ...)
+                if type(handler) ~= "function" then
+                    return finish(xpcall(f, handler, ...))
+                end
+                return finish(xpcall(f, function(err)
+                    if exhausted() then return err end
+                    return handler(err)
+                end, ...))
+            end
+            "#,
+        )
+        .set_name("=protected calls")
+        .into_function()?;
+    let (pcall, xpcall): (mlua::Function, mlua::Function) = install.call(exhausted)?;
+    let globals = lua.globals();
+    globals.set("pcall", pcall)?;
+    globals.set("xpcall", xpcall)
+}
+
+pub(super) fn active_context(lua: &Lua) -> mlua::Result<AppDataRef<'_, LuaContext>> {
+    lua.app_data_ref::<LuaContext>()
+        .ok_or_else(|| mlua::Error::RuntimeError("editor API is not active".to_owned()))
+}
+
+pub(super) fn active_cell(lua: &Lua) -> mlua::Result<Rc<RefCell<crate::shell::EditorSlot>>> {
+    active_context(lua).map(|ctx| Rc::clone(&ctx.cell))
 }
 
 /// The editor in `cell`. The cell is full whenever Lua runs (I-21).
@@ -80,27 +194,46 @@ fn mutate_editor(cell: &RefCell<crate::shell::EditorSlot>, f: impl FnOnce(Editor
     crate::shell::with_editor_cell(cell, |ed| (f(ed), ()));
 }
 
-/// Runs `body` with the API bound to the editor in `cell`.
+/// Runs `body` with the editor `cell` and bounded execution hook bound for this invocation.
 ///
 /// # Errors
-/// Returns `mlua::Error` if binding any Lua API or executing `body` fails.
-pub fn with_api<R>(
+/// Returns `mlua::Error` if publishing the editor API, installing the hook, or executing `body` fails.
+pub(super) fn with_api<R>(
     lua: &Lua,
-    cell: &RefCell<crate::shell::EditorSlot>,
+    cell: Rc<RefCell<crate::shell::EditorSlot>>,
+    probe: RecoveryPolicy,
     body: impl FnOnce(&Lua) -> mlua::Result<R>,
 ) -> mlua::Result<R> {
-    let depth = Cell::new(0);
-    lua.scope(|scope| {
-        let g = lua.globals();
-        install_settings_api(scope, &g, cell)?;
-        install_command_api(scope, &g, cell, &depth)?;
-        install_syntax_api(lua, scope, &g, cell)?;
-        install_buffer_api(lua, scope, &g, cell)?;
-        body(lua)
-    })
-}
+    struct ApiGuard<'a>(&'a Lua);
+    impl Drop for ApiGuard<'_> {
+        fn drop(&mut self) {
+            self.0.remove_hook();
+            self.0.remove_app_data::<LuaContext>();
+        }
+    }
 
-#[cfg(test)]
-pub(crate) fn test_script(lua: &Lua, ed: Editor, src: &str) -> (Editor, mlua::Result<()>) {
-    crate::shell::run_source(ed, lua, "=test", src)
+    lua.set_app_data(LuaContext {
+        cell,
+        probe,
+        depth: Cell::new(0),
+        hook_ticks: Cell::new(0),
+    });
+    let _guard = ApiGuard(lua);
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(HOOK_STEP_INTERVAL),
+        |lua, _| {
+            let ctx = active_context(lua)?;
+            let next = ctx.hook_ticks.get().saturating_add(1);
+            ctx.hook_ticks.set(next);
+            if next > MAX_HOOK_TICKS {
+                Err(mlua::Error::RuntimeError(
+                    "Lua instruction limit exceeded".to_owned(),
+                ))
+            } else {
+                Ok(VmState::Continue)
+            }
+        },
+    )?;
+    publish_editor_api(lua)?;
+    body(lua)
 }

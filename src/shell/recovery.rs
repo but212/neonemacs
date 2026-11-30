@@ -1,158 +1,216 @@
 //! Crash-safe idle auto-backup persistence (`I-61` ~ `I-66`).
 
-use crate::core::{BufferId, Doc, Eol, EolStreamDecoder};
-use crate::shell::{registore, xdg_env_path};
+use crate::core::effect::{RecoveredFile, RecoveryCleanup, RecoverySnapshotRef};
+pub use crate::core::recovery::{RecoveryMeta, RecoverySnapshot, recovery_file_name};
+#[cfg(test)]
+use crate::core::recovery::{MAX_RECOVERY_HEADER_BYTES, REC_MAGIC, fnv1a_64};
+use crate::core::recovery::{
+    MAX_RECOVERY_BODY_BYTES, REC_HEADER_PREFIX_LEN, RecoveryError, check_body_size, encode_header,
+    encoded_body_len, parse_header_prefix, parse_recovery_header,
+};
+use crate::core::{BufferId, Doc, DocBuilder, Eol, EolStreamDecoder, FilePath};
+use crate::shell::{file, registore, xdg_env_path};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, DirBuilder, File, Metadata, OpenOptions};
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const REC_MAGIC: &[u8; 8] = b"NEONREC1";
-
-/// Snapshot of a single modified buffer sent to the background recovery worker (`I-64`).
-#[derive(Debug, Clone)]
-pub struct RecoverySnapshot {
-    pub buffer_id: BufferId,
-    pub path: Option<String>,
-    pub name: String,
-    pub doc: Doc,
-    pub eol: Eol,
+fn recovery_io_error(error: RecoveryError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.message())
 }
 
 #[derive(Debug, Clone)]
 enum BufferBackupOp {
-    Write(RecoverySnapshot),
-    Remove {
-        buffer_id: BufferId,
-        path: Option<String>,
-    },
+    Write { name: String, doc: Doc, eol: Eol },
+    Remove,
 }
 
-/// Parsed metadata from a `.rec` recovery file header.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryMeta {
-    pub pid: u32,
-    pub buffer_id: BufferId,
-    pub eol: Eol,
-    pub timestamp_secs: u64,
-    pub name: String,
-    pub path: Option<String>,
+pub(super) struct BackupFailure {
+    pub(super) snapshot: RecoverySnapshot,
+    pub(super) error: io::Error,
 }
+
+type BackupKey = (BufferId, Option<String>);
 
 #[derive(Default)]
 struct QueueState {
-    pending: BTreeMap<(u32, Option<String>), BufferBackupOp>,
+    pending: BTreeMap<BackupKey, BufferBackupOp>,
+    failed_writes: BTreeMap<BackupKey, BackupFailure>,
     shutdown: bool,
 }
 
 /// Single background worker that coalesces per-buffer backup operations (`I-64`, `I-66`).
 pub struct RecoveryWorker {
-    dir: PathBuf,
+    directory: Dir,
     pid: u32,
     shared: Arc<(Mutex<QueueState>, Condvar)>,
     handle: Option<JoinHandle<()>>,
+}
+
+fn open_recovery_directory(dir: &Path, migrate_legacy: bool) -> io::Result<Dir> {
+    // Strip trailing separators and `.` so the check applies to the directory entry itself.
+    let entry: PathBuf = dir.components().collect();
+    #[cfg(unix)]
+    {
+        use nix::libc::{O_DIRECTORY, O_NOFOLLOW};
+        use nix::unistd::geteuid;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+            .open(entry)?;
+        let meta = directory.metadata()?;
+        let mode = meta.permissions().mode();
+        let private = mode & 0o077 == 0;
+        if meta.uid() != geteuid().as_raw() || !(private || migrate_legacy && mode & 0o022 == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "recovery path must be a private, user-owned directory",
+            ));
+        }
+        if !private {
+            directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Dir::from_std_file(directory))
+    }
+    #[cfg(not(unix))]
+    {
+        use cap_std::ambient_authority;
+
+        let _ = migrate_legacy;
+        if let (Some(parent), Some(name)) = (entry.parent(), entry.file_name()) {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            Dir::open_ambient_dir(parent, ambient_authority())?.open_dir_nofollow(name)
+        } else {
+            Dir::open_ambient_dir(entry, ambient_authority())
+        }
+    }
 }
 
 impl RecoveryWorker {
     /// Creates `dir` if needed and spawns the background recovery worker.
     ///
     /// # Errors
-    /// Returns `io::Error` if creating `dir` or spawning the thread fails.
+    /// Returns `io::Error` if preparing `dir` or spawning the thread fails. On Unix,
+    /// the recovery directory must be private and cannot itself be a symlink.
     pub fn spawn(dir: PathBuf, pid: u32) -> io::Result<Self> {
-        fs::create_dir_all(&dir)?;
+        Self::spawn_in(dir, pid, false)
+    }
+
+    pub(super) fn spawn_in(dir: PathBuf, pid: u32, migrate_legacy: bool) -> io::Result<Self> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
+        let directory = open_recovery_directory(&dir, migrate_legacy)?;
+        let worker_dir = directory.try_clone()?;
+        let directory_id = file_id(&directory.dir_metadata()?);
         let shared = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
-        let worker_dir = dir.clone();
         let handle = thread::Builder::new()
             .name("neonemacs-recovery".to_owned())
-            .spawn(move || worker_loop(&worker_dir, pid, &worker_shared))?;
+            .spawn(move || worker_loop(&dir, &worker_dir, directory_id, pid, &worker_shared))?;
         Ok(Self {
-            dir,
+            directory,
             pid,
             shared,
             handle: Some(handle),
         })
     }
 
-    /// Returns the recovery directory path.
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// Returns the process ID associated with this worker's recovery files.
-    #[must_use]
-    pub const fn pid(&self) -> u32 {
-        self.pid
-    }
-
     /// Enqueues a non-blocking snapshot write, replacing any older pending op for `(buffer_id, path)`.
     pub fn enqueue_write(&self, snapshot: RecoverySnapshot) {
-        let (lock, cvar) = &*self.shared;
-        if let Ok(mut state) = lock.lock() {
-            if state.shutdown {
-                return;
-            }
-            let key = (snapshot.buffer_id.0, snapshot.path.clone());
-            state.pending.insert(key, BufferBackupOp::Write(snapshot));
-            cvar.notify_one();
-        }
+        let RecoverySnapshot {
+            buffer_id,
+            path,
+            name,
+            doc,
+            eol,
+        } = snapshot;
+        self.enqueue((buffer_id, path), BufferBackupOp::Write { name, doc, eol });
     }
 
     /// Enqueues a non-blocking removal of the recovery artifact for `(buffer_id, path)` (`I-65`).
     pub fn enqueue_remove(&self, buffer_id: BufferId, path: Option<String>) {
+        self.enqueue((buffer_id, path), BufferBackupOp::Remove);
+    }
+
+    fn enqueue(&self, key: BackupKey, op: BufferBackupOp) {
         let (lock, cvar) = &*self.shared;
-        if let Ok(mut state) = lock.lock() {
-            if state.shutdown {
-                return;
-            }
-            let key = (buffer_id.0, path.clone());
-            state
-                .pending
-                .insert(key, BufferBackupOp::Remove { buffer_id, path });
+        if let Ok(mut state) = lock.lock()
+            && !state.shutdown
+        {
+            state.pending.insert(key, op);
             cvar.notify_one();
         }
     }
 
+    /// Takes the latest failed write per backup key, without waiting for disk I/O.
+    pub(super) fn take_write_failures(&self) -> impl Iterator<Item = BackupFailure> {
+        self.shared
+            .0
+            .lock()
+            .map(|mut state| std::mem::take(&mut state.failed_writes))
+            .unwrap_or_default()
+            .into_values()
+    }
+
     /// Drains pending operations, stops the worker, and removes all recovery files for `self.pid` (`I-65`).
     pub fn drain_and_stop(mut self) {
+        self.stop_and_join();
+        cleanup_pid_files_in(&self.directory, self.pid);
+    }
+
+    fn stop_and_join(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
         let (lock, cvar) = &*self.shared;
         if let Ok(mut state) = lock.lock() {
             state.shutdown = true;
             cvar.notify_one();
         }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-        cleanup_pid_files(&self.dir, self.pid);
+        let _ = handle.join();
     }
 }
 
 impl Drop for RecoveryWorker {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.shared;
-        if let Ok(mut state) = lock.lock() {
-            state.shutdown = true;
-            cvar.notify_one();
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.stop_and_join();
     }
 }
 
-fn worker_loop(dir: &Path, pid: u32, shared: &(Mutex<QueueState>, Condvar)) {
+fn worker_loop(
+    dir_path: &Path,
+    dir: &Dir,
+    directory_id: [u64; 2],
+    pid: u32,
+    shared: &(Mutex<QueueState>, Condvar),
+) {
     let (lock, cvar) = shared;
     loop {
-        let op = {
+        let ((buffer_id, path), op) = {
             let Ok(mut state) = lock.lock() else {
                 return;
             };
             loop {
-                if let Some((_, op)) = state.pending.pop_first() {
+                if let Some(op) = state.pending.pop_first() {
                     break op;
                 }
                 if state.shutdown {
@@ -166,12 +224,40 @@ fn worker_loop(dir: &Path, pid: u32, shared: &(Mutex<QueueState>, Condvar)) {
         };
 
         match op {
-            BufferBackupOp::Write(snap) => {
-                let _ = write_recovery_file(dir, pid, &snap);
+            BufferBackupOp::Write { name, doc, eol } => {
+                let snap = RecoverySnapshot {
+                    buffer_id,
+                    path,
+                    name,
+                    doc,
+                    eol,
+                };
+                let result = reopen_same_directory(dir_path, directory_id)
+                    .and_then(|_| write_recovery_snapshot(dir, pid, &snap))
+                    .and_then(|_| reopen_same_directory(dir_path, directory_id));
+                if let Ok(mut state) = lock.lock() {
+                    let key = (buffer_id, snap.path.clone());
+                    match result {
+                        Ok(_) => {
+                            state.failed_writes.remove(&key);
+                        }
+                        Err(error) => {
+                            state.failed_writes.insert(
+                                key,
+                                BackupFailure {
+                                    snapshot: snap,
+                                    error,
+                                },
+                            );
+                        }
+                    }
+                }
             }
-            BufferBackupOp::Remove { buffer_id, path } => {
-                let target = dir.join(recovery_file_name(pid, buffer_id, path.as_deref()));
-                let _ = fs::remove_file(target);
+            BufferBackupOp::Remove => {
+                let _ = dir.remove_file(recovery_file_name(pid, buffer_id, path.as_deref()));
+                if let Ok(mut state) = lock.lock() {
+                    state.failed_writes.remove(&(buffer_id, path));
+                }
             }
         }
     }
@@ -183,86 +269,18 @@ pub fn recovery_dir() -> Option<PathBuf> {
     xdg_env_path("XDG_STATE_HOME", &[".local", "state"], "recovery")
 }
 
-/// Computes the per-instance, per-buffer recovery file name (`<pid>-<id>-<hash>.rec`).
-#[must_use]
-pub fn recovery_file_name(pid: u32, buffer_id: BufferId, path: Option<&str>) -> String {
-    format!("{pid}-{}-{:016x}.rec", buffer_id.0, fnv1a_64(path))
-}
-
-const fn fnv1a_64(path: Option<&str>) -> u64 {
-    let Some(s) = path else {
-        return 0;
-    };
-    let bytes = s.as_bytes();
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u64;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-        i += 1;
-    }
-    hash
-}
-
-fn escape_field(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn unescape_field(s: &str) -> io::Result<String> {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('\\') => out.push('\\'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid escape in recovery header",
-                ));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn encode_header(pid: u32, snap: &RecoverySnapshot, timestamp_secs: u64) -> Vec<u8> {
-    let eol = match snap.eol {
-        Eol::Lf => "lf",
-        Eol::Crlf => "crlf",
-    };
-    let mut meta = format!(
-        "pid={pid}\nbuffer_id={}\neol={eol}\ntimestamp={timestamp_secs}\nname={}\n",
-        snap.buffer_id.0,
-        escape_field(&snap.name)
-    );
-    if let Some(path) = &snap.path {
-        meta.push_str("path=");
-        meta.push_str(&escape_field(path));
-        meta.push('\n');
-    }
-
-    let meta_bytes = meta.as_bytes();
-    let len = u32::try_from(meta_bytes.len()).unwrap_or(u32::MAX);
-    let mut out = Vec::with_capacity(REC_MAGIC.len() + 4 + meta_bytes.len());
-    out.extend_from_slice(REC_MAGIC);
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&meta_bytes[..len as usize]);
-    out
+fn read_recovery_header(reader: &mut impl Read) -> io::Result<(RecoveryMeta, u64)> {
+    let mut prefix = [0; REC_HEADER_PREFIX_LEN];
+    reader.read_exact(&mut prefix)?;
+    let header_len = parse_header_prefix(&prefix).map_err(recovery_io_error)?;
+    let mut header_bytes = Vec::new();
+    header_bytes
+        .try_reserve_exact(header_len)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    header_bytes.resize(header_len, 0);
+    reader.read_exact(&mut header_bytes)?;
+    let meta = parse_recovery_header(&header_bytes).map_err(recovery_io_error)?;
+    Ok((meta, (REC_HEADER_PREFIX_LEN + header_len) as u64))
 }
 
 /// Parses a `.rec` recovery file into its metadata header and raw encoded body slice.
@@ -270,98 +288,48 @@ fn encode_header(pid: u32, snap: &RecoverySnapshot, timestamp_secs: u64) -> Vec<
 /// # Errors
 /// Returns `io::ErrorKind::InvalidData` if the magic, header length, or fields are malformed.
 pub fn parse_recovery_file(bytes: &[u8]) -> io::Result<(RecoveryMeta, &[u8])> {
-    if bytes.len() < REC_MAGIC.len() + 4 || &bytes[..REC_MAGIC.len()] != REC_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid recovery file magic",
-        ));
-    }
-    let len_bytes: [u8; 4] = bytes[REC_MAGIC.len()..REC_MAGIC.len() + 4]
-        .try_into()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "missing header length"))?;
-    let header_len = u32::from_le_bytes(len_bytes) as usize;
-    let header_start = REC_MAGIC.len() + 4;
-    let header_end = header_start
-        .checked_add(header_len)
-        .filter(|&end| end <= bytes.len())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated recovery header"))?;
-    let header_str = std::str::from_utf8(&bytes[header_start..header_end])
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 recovery header"))?;
-
-    let mut pid = None;
-    let mut buffer_id = None;
-    let mut eol = None;
-    let mut timestamp_secs = None;
-    let mut name = None;
-    let mut path = None;
-
-    for line in header_str.lines() {
-        let Some((k, v)) = line.split_once('=') else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "malformed recovery header line",
-            ));
-        };
-        match k {
-            "pid" => pid = v.parse::<u32>().ok(),
-            "buffer_id" => buffer_id = v.parse::<u32>().ok().map(BufferId),
-            "eol" => {
-                eol = match v {
-                    "lf" => Some(Eol::Lf),
-                    "crlf" => Some(Eol::Crlf),
-                    _ => None,
-                };
-            }
-            "timestamp" => timestamp_secs = v.parse::<u64>().ok(),
-            "name" => name = Some(unescape_field(v)?),
-            "path" => path = Some(unescape_field(v)?),
-            _ => {}
-        }
-    }
-
-    let meta = RecoveryMeta {
-        pid: pid.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing pid"))?,
-        buffer_id: buffer_id
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing buffer_id"))?,
-        eol: eol.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing eol"))?,
-        timestamp_secs: timestamp_secs
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing timestamp"))?,
-        name: name.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing name"))?,
-        path,
-    };
-    Ok((meta, &bytes[header_end..]))
+    crate::core::recovery::parse_recovery_file(bytes).map_err(recovery_io_error)
 }
 
 /// Writes one recovery snapshot atomically to `dir` via `registore` (`I-62`, `I-66`).
 ///
 /// # Errors
-/// Returns `io::Error` if creating the file or atomic rename fails.
+/// Returns `io::Error` if the snapshot exceeds recovery limits or cannot be persisted.
 pub fn write_recovery_file(dir: &Path, pid: u32, snap: &RecoverySnapshot) -> io::Result<PathBuf> {
+    let directory = open_recovery_directory(dir, false)?;
+    write_recovery_snapshot(&directory, pid, snap).map(|name| dir.join(name))
+}
+
+fn write_recovery_snapshot(dir: &Dir, pid: u32, snap: &RecoverySnapshot) -> io::Result<String> {
+    check_body_size(encoded_body_len(snap), MAX_RECOVERY_BODY_BYTES).map_err(recovery_io_error)?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let header = encode_header(pid, snap, ts);
-    let target = dir.join(recovery_file_name(
-        pid,
-        snap.buffer_id,
-        snap.path.as_deref(),
-    ));
-    registore::persist_with_header(&target, &header, &snap.doc, snap.eol, None)?;
-    Ok(target)
+    let header = encode_header(pid, snap, ts).map_err(recovery_io_error)?;
+    let name = recovery_file_name(pid, snap.buffer_id, snap.path.as_deref());
+    #[cfg(unix)]
+    let perms = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(fs::Permissions::from_mode(0o600))
+    };
+    #[cfg(not(unix))]
+    let perms = None;
+    registore::persist_with_header_in(dir, Path::new(&name), &header, &snap.doc, snap.eol, perms)?;
+    Ok(name)
 }
 
-/// Removes all `.rec` files belonging to `pid` in `dir` (`I-65`).
-pub fn cleanup_pid_files(dir: &Path, pid: u32) {
+/// Removes `.rec` files belonging to `pid` from a validated recovery directory (`I-65`).
+fn cleanup_pid_files_in(dir: &Dir, pid: u32) {
     let prefix = format!("{pid}-");
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = dir.entries() else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let lossy = name.to_string_lossy();
         if lossy.starts_with(&prefix) && lossy.ends_with(".rec") {
-            let _ = fs::remove_file(entry.path());
+            let _ = dir.remove_file(name);
         }
     }
 }
@@ -403,61 +371,295 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Finds the newest orphan `.rec` file in `dir` matching `path` (excluding `self_pid` and live PIDs),
-/// decoding its body back to `\n`-normalized `Doc` while preserving `meta.eol`,
-/// and returns all matching orphan `.rec` paths for cleanup.
-#[must_use]
-pub fn find_latest_recovery(
-    dir: &Path,
-    path: &str,
-    self_pid: u32,
-) -> Option<(Vec<PathBuf>, RecoveryMeta, Doc, Eol)> {
-    find_latest_recovery_with(dir, path, self_pid, is_pid_alive)
+fn decode_recovery_body(file: &mut impl Read, eol: Eol, body_len: u64) -> io::Result<Doc> {
+    let mut limited = file.take(body_len);
+    let doc = match eol {
+        Eol::Lf => file::read_doc_chunks(&mut limited, DocBuilder::new(), |b, chunk| {
+            b.try_push_bytes(chunk)
+        })?
+        .try_finish(),
+        Eol::Crlf => file::read_doc_chunks(&mut limited, EolStreamDecoder::new(), |d, chunk| {
+            d.try_push_chunk(chunk)
+        })?
+        .try_finish()
+        .map(|(doc, _)| doc),
+    }
+    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    if limited.limit() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "recovery body ended before its measured length",
+        ));
+    }
+    Ok(doc)
 }
 
-fn find_latest_recovery_with(
+/// Finds and decodes the newest matching orphan `.rec` in `dir`, excluding `self_pid` and live
+/// PIDs, and records the identities of matching snapshots for later cleanup.
+///
+/// # Errors
+/// Reports unsafe directories, scan errors and an unreadable or oversized body in the newest
+/// matching snapshot. A missing directory has no snapshots.
+pub(super) fn probe_directory(
     dir: &Path,
     path: &str,
     self_pid: u32,
-    is_alive: impl Fn(u32) -> bool,
-) -> Option<(Vec<PathBuf>, RecoveryMeta, Doc, Eol)> {
-    let entries = fs::read_dir(dir).ok()?;
-    let mut matching_paths = Vec::new();
-    let mut best: Option<(RecoveryMeta, Doc, Eol)> = None;
-    for entry in entries.flatten() {
-        let entry_path = entry.path();
-        if entry_path.extension().and_then(|e| e.to_str()) != Some("rec") {
-            continue;
+    migrate_legacy: bool,
+) -> io::Result<Option<RecoveredFile>> {
+    match open_recovery_directory(dir, migrate_legacy) {
+        Ok(directory) => find_latest_recovery_in(
+            &directory,
+            dir,
+            path,
+            self_pid,
+            MAX_RECOVERY_BODY_BYTES,
+            is_pid_alive,
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn file_id(metadata: &Metadata) -> [u64; 2] {
+    [metadata.dev(), metadata.ino()]
+}
+
+fn reopen_same_directory(path: &Path, expected: [u64; 2]) -> io::Result<Dir> {
+    let dir = open_recovery_directory(path, false)?;
+    if file_id(&dir.dir_metadata()?) != expected {
+        return Err(io::Error::other("recovery directory changed"));
+    }
+    Ok(dir)
+}
+
+// The core transports these bytes unchanged. Preserve native paths without a lossy UTF-8 round trip.
+fn encode_name(name: &OsStr) -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        name.encode_wide().flat_map(u16::to_le_bytes).collect()
+    }
+    #[cfg(not(windows))]
+    name.as_encoded_bytes().to_vec()
+}
+
+fn decode_name(bytes: Vec<u8>) -> io::Result<OsString> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let (chunks, remainder) = bytes.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let Ok(bytes) = fs::read(&entry_path) else {
-            continue;
-        };
-        let Ok((meta, body)) = parse_recovery_file(&bytes) else {
-            continue;
-        };
-        if meta.pid == self_pid || meta.path.as_deref() != Some(path) || is_alive(meta.pid) {
-            continue;
+        let wide: Vec<_> = chunks.iter().copied().map(u16::from_le_bytes).collect();
+        if wide.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        matching_paths.push(entry_path);
-        let replace = best
-            .as_ref()
-            .is_none_or(|(prev, _, _)| meta.timestamp_secs >= prev.timestamp_secs);
-        if replace {
-            let (doc, _) = EolStreamDecoder::new().push_chunk(body).finish();
-            let eol = meta.eol;
-            best = Some((meta, doc, eol));
+        Ok(OsString::from_wide(&wide))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        if bytes.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(OsString::from_vec(bytes))
+    }
+    #[cfg(not(any(unix, windows)))]
+    String::from_utf8(bytes)
+        .map(OsString::from)
+        .map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+/// Removes only snapshots whose directory and file identities still match the probe.
+pub(super) fn remove_recovery_snapshots(cleanup: RecoveryCleanup) -> io::Result<()> {
+    let directory = PathBuf::from(decode_name(cleanup.directory)?);
+    let dir = reopen_same_directory(&directory, cleanup.directory_id)?;
+    if cleanup.snapshots.is_empty() {
+        return Ok(());
+    }
+    let (stage_name, stage) = create_cleanup_stage(&dir)?;
+    let stage_path = directory.join(stage_name);
+    let mut first_error = None;
+    for snapshot in cleanup.snapshots {
+        let result = remove_matching_snapshot(&dir, &stage, &stage_path, snapshot);
+        if let Err(error) = result
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            first_error.get_or_insert(error);
         }
     }
-    best.map(|(meta, doc, eol)| (matching_paths, meta, doc, eol))
+    // Non-recursive: a mismatched entry kept in the stage must survive cleanup.
+    let cleanup_result = stage.remove_open_dir();
+    first_error.map_or(cleanup_result, Err)
+}
+
+fn remove_matching_snapshot(
+    dir: &Dir,
+    stage: &Dir,
+    stage_path: &Path,
+    snapshot: RecoverySnapshotRef,
+) -> io::Result<()> {
+    let name = decode_name(snapshot.name)?;
+    let path = Path::new(&name);
+    if path.file_name() != Some(name.as_os_str()) || path.extension() != Some(OsStr::new("rec")) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    verify_snapshot_id(dir, path, snapshot.file_id, || {
+        format!("{} changed since the probe", path.display())
+    })?;
+    dir.rename(path, stage, path)?;
+
+    // Only unlink the entry moved into our private directory. A replacement moved instead
+    // of the snapshot is preserved here, without overwriting anything at its original name.
+    delete_staged_snapshot(stage, path, snapshot.file_id)
+        .map_err(|error| io::Error::other(format!("{}: {error}", stage_path.join(path).display())))
+}
+
+fn create_cleanup_stage(dir: &Dir) -> io::Result<(String, Dir)> {
+    static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+    let builder = DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use cap_std::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".cleanup-{pid}-{seq}");
+        match dir.create_dir_with(&name, &builder) {
+            Ok(()) => return dir.open_dir_nofollow(&name).map(|stage| (name, stage)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(
+        "cannot allocate recovery cleanup directory",
+    ))
+}
+
+fn delete_staged_snapshot(stage: &Dir, path: &Path, expected: [u64; 2]) -> io::Result<()> {
+    verify_snapshot_id(stage, path, expected, || {
+        "snapshot changed; staged entry preserved".to_owned()
+    })?;
+    stage.remove_file(path)
+}
+
+fn verify_snapshot_id(
+    dir: &Dir,
+    path: &Path,
+    expected: [u64; 2],
+    mismatch_msg: impl FnOnce() -> String,
+) -> io::Result<()> {
+    let metadata = open_snapshot(dir, path)?.metadata()?;
+    if !metadata.is_file() || file_id(&metadata) != expected {
+        return Err(io::Error::other(mismatch_msg()));
+    }
+    Ok(())
+}
+
+fn open_snapshot(dir: &Dir, name: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    dir.open_with(name, &options)
+}
+
+fn find_latest_recovery_in(
+    dir: &Dir,
+    dir_path: &Path,
+    path: &str,
+    self_pid: u32,
+    max_body_bytes: u64,
+    is_alive: impl Fn(u32) -> bool,
+) -> io::Result<Option<RecoveredFile>> {
+    let entries = dir.entries()?;
+    let path = FilePath::resolve("", path);
+    let mut snapshots = Vec::new();
+    let mut best: Option<(u64, Eol, File, u64)> = None;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = Path::new(&name);
+        if name.extension() != Some(OsStr::new("rec"))
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
+        let Ok(mut file) = open_snapshot(dir, name) else {
+            continue;
+        };
+        let Ok(file_meta) = file.metadata() else {
+            continue;
+        };
+        if !file_meta.is_file() {
+            continue;
+        }
+        let Ok((meta, header_total_len)) = read_recovery_header(&mut file) else {
+            continue;
+        };
+        // NEONREC1 headers written before UNC normalization may contain backslashes.
+        if meta.pid == self_pid
+            || !meta
+                .path
+                .as_deref()
+                .is_some_and(|p| FilePath::resolve("", p) == path)
+            || is_alive(meta.pid)
+        {
+            continue;
+        }
+        let Some(body_len) = file_meta.len().checked_sub(header_total_len) else {
+            continue;
+        };
+        snapshots.push(RecoverySnapshotRef {
+            name: encode_name(name.as_os_str()),
+            file_id: file_id(&file_meta),
+        });
+        let replace = best
+            .as_ref()
+            .is_none_or(|(timestamp, ..)| meta.timestamp_secs >= *timestamp);
+        if replace {
+            best = Some((meta.timestamp_secs, meta.eol, file, body_len));
+        }
+    }
+    let Some((_, eol, mut file, body_len)) = best else {
+        return Ok(None);
+    };
+    check_body_size(body_len, max_body_bytes).map_err(recovery_io_error)?;
+    let doc = decode_recovery_body(&mut file, eol, body_len)?;
+    let cleanup = RecoveryCleanup {
+        directory: encode_name(dir_path.as_os_str()),
+        directory_id: file_id(&dir.dir_metadata()?),
+        snapshots,
+    };
+    Ok(Some(RecoveredFile { doc, eol, cleanup }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn find_latest_recovery_with(
+        dir: &Path,
+        path: &str,
+        self_pid: u32,
+        max_body_bytes: u64,
+        is_alive: impl Fn(u32) -> bool,
+    ) -> io::Result<Option<RecoveredFile>> {
+        let directory = open_recovery_directory(dir, false)?;
+        find_latest_recovery_in(&directory, dir, path, self_pid, max_body_bytes, is_alive)
+    }
+
     #[test]
     fn recovery_file_roundtrip_preserves_metadata_and_body() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let snap = RecoverySnapshot {
             buffer_id: BufferId(7),
             path: Some("/tmp/dir\nname\\file.txt".to_owned()),
@@ -478,9 +680,19 @@ mod tests {
         assert_eq!(body, b"hello\r\nworld");
     }
 
+    fn private_tempdir() -> tempfile::TempDir {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        builder.prefix("recovery-").tempdir().unwrap()
+    }
+
     #[test]
     fn worker_coalesces_writes_and_cleans_on_drain() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let worker = RecoveryWorker::spawn(dir.path().to_path_buf(), 9001).unwrap();
 
         worker.enqueue_write(RecoverySnapshot {
@@ -520,7 +732,7 @@ mod tests {
 
     #[test]
     fn worker_keeps_remove_for_old_path_when_write_for_new_path_is_pending() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let worker = RecoveryWorker::spawn(dir.path().to_path_buf(), 9002).unwrap();
 
         let old_file = write_recovery_file(
@@ -542,21 +754,16 @@ mod tests {
             let (lock, cvar) = &*worker.shared;
             let mut state = lock.lock().unwrap();
             state.pending.insert(
-                (1, Some("a.txt".to_owned())),
-                BufferBackupOp::Remove {
-                    buffer_id: BufferId(1),
-                    path: Some("a.txt".to_owned()),
-                },
+                (BufferId(1), Some("a.txt".to_owned())),
+                BufferBackupOp::Remove,
             );
             state.pending.insert(
-                (1, Some("b.txt".to_owned())),
-                BufferBackupOp::Write(RecoverySnapshot {
-                    buffer_id: BufferId(1),
-                    path: Some("b.txt".to_owned()),
+                (BufferId(1), Some("b.txt".to_owned())),
+                BufferBackupOp::Write {
                     name: "b.txt".to_owned(),
                     doc: Doc::from_bytes(b"new"),
                     eol: Eol::Lf,
-                }),
+                },
             );
             cvar.notify_one();
         }
@@ -579,7 +786,8 @@ mod tests {
 
     #[test]
     fn find_latest_recovery_filters_self_pid_scratch_and_picks_newest_crlf() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
+        let directory = open_recovery_directory(dir.path(), false).unwrap();
         let target_path = "/work/note.txt";
 
         // Same PID -> ignored.
@@ -624,9 +832,10 @@ mod tests {
         let older_file = dir
             .path()
             .join(recovery_file_name(101, BufferId(2), Some(target_path)));
-        registore::persist_with_header(
-            &older_file,
-            &encode_header(101, &older_snap, 10),
+        registore::persist_with_header_in(
+            &directory,
+            Path::new(older_file.file_name().unwrap()),
+            &encode_header(101, &older_snap, 10).unwrap(),
             &older_snap.doc,
             older_snap.eol,
             None,
@@ -644,22 +853,32 @@ mod tests {
         let newer_file = dir
             .path()
             .join(recovery_file_name(102, BufferId(3), Some(target_path)));
-        registore::persist_with_header(
-            &newer_file,
-            &encode_header(102, &newer_snap, 20),
+        registore::persist_with_header_in(
+            &directory,
+            Path::new(newer_file.file_name().unwrap()),
+            &encode_header(102, &newer_snap, 20).unwrap(),
             &newer_snap.doc,
             newer_snap.eol,
             None,
         )
         .unwrap();
 
-        let found = find_latest_recovery_with(dir.path(), target_path, 500, |_| false).unwrap();
-        assert_eq!(found.0.len(), 2);
-        assert!(found.0.contains(&older_file));
-        assert!(found.0.contains(&newer_file));
-        assert_eq!(found.1.pid, 102);
-        assert_eq!(found.2, Doc::from_bytes(b"line1\nline2"));
-        assert_eq!(found.3, Eol::Crlf);
+        let found = find_latest_recovery_with(dir.path(), target_path, 500, u64::MAX, |_| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.cleanup.snapshots.len(), 2);
+        for file in [older_file, newer_file] {
+            let name = encode_name(file.file_name().unwrap());
+            assert!(
+                found
+                    .cleanup
+                    .snapshots
+                    .iter()
+                    .any(|snapshot| snapshot.name == name)
+            );
+        }
+        assert_eq!(found.doc, Doc::from_bytes(b"line1\nline2"));
+        assert_eq!(found.eol, Eol::Crlf);
     }
 
     #[test]
@@ -679,7 +898,7 @@ mod tests {
         let _ = child.wait().unwrap();
         assert!(!is_pid_alive(dead_pid));
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let target_path = "/work/shared.txt";
 
         // Live foreign PID -> must be ignored even though pid != self_pid.
@@ -697,7 +916,9 @@ mod tests {
         .unwrap();
 
         assert!(
-            find_latest_recovery_with(dir.path(), target_path, 500, |pid| pid == 200).is_none()
+            find_latest_recovery_with(dir.path(), target_path, 500, u64::MAX, |pid| pid == 200)
+                .unwrap()
+                .is_none()
         );
 
         // Dead foreign PID -> recovered.
@@ -715,10 +936,11 @@ mod tests {
         .unwrap();
 
         let found =
-            find_latest_recovery_with(dir.path(), target_path, 500, |pid| pid == 200).unwrap();
-        assert_eq!(found.0.len(), 1);
-        assert_eq!(found.1.pid, dead_pid);
-        assert_eq!(found.2, Doc::from_bytes(b"crashed-instance"));
+            find_latest_recovery_with(dir.path(), target_path, 500, u64::MAX, |pid| pid == 200)
+                .unwrap()
+                .unwrap();
+        assert_eq!(found.cleanup.snapshots.len(), 1);
+        assert_eq!(found.doc, Doc::from_bytes(b"crashed-instance"));
     }
 
     #[test]
@@ -729,7 +951,7 @@ mod tests {
         assert_ne!(fnv1a_64(Some("ab")), fnv1a_64(Some("ba")));
 
         // `\r` in name and path round-trips through escape_field / unescape_field.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let snap = RecoverySnapshot {
             buffer_id: BufferId(9),
             path: Some("dir\rname\\file.txt".to_owned()),
@@ -750,20 +972,21 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
 
-        // cleanup_pid_files removes only `<pid>-*.rec` and preserves other extensions or PIDs.
+        // Cleanup removes only `<pid>-*.rec` and preserves other extensions or PIDs.
         let keep_non_rec = dir.path().join("777-1-00.txt");
         let keep_other_pid = dir.path().join("778-1-00.rec");
         fs::write(&keep_non_rec, b"keep").unwrap();
         fs::write(&keep_other_pid, b"keep").unwrap();
-        cleanup_pid_files(dir.path(), 777);
+        let directory = open_recovery_directory(dir.path(), false).unwrap();
+        cleanup_pid_files_in(&directory, 777);
         assert!(!rec_path.exists());
         assert!(keep_non_rec.exists());
         assert!(keep_other_pid.exists());
     }
 
     #[test]
-    fn worker_pid_and_drop_cleanup() {
-        let dir = tempfile::tempdir().unwrap();
+    fn worker_drain_cleans_existing_snapshot() {
+        let dir = private_tempdir();
         let rec_file = write_recovery_file(
             dir.path(),
             4321,
@@ -779,8 +1002,438 @@ mod tests {
         assert!(rec_file.exists());
 
         let worker = RecoveryWorker::spawn(dir.path().to_path_buf(), 4321).unwrap();
-        assert_eq!(worker.pid(), 4321);
         worker.drain_and_stop();
         assert!(!rec_file.exists());
+    }
+
+    #[test]
+    fn slice_parser_rejects_oversized_header() {
+        let mut bytes = REC_MAGIC.to_vec();
+        let len = u32::try_from(MAX_RECOVERY_HEADER_BYTES + 1).unwrap();
+        bytes.extend_from_slice(&len.to_le_bytes());
+        let error = parse_recovery_file(&bytes).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "recovery header exceeds size limit");
+    }
+
+    #[test]
+    fn write_rejects_oversized_header_without_creating_a_snapshot() {
+        let dir = private_tempdir();
+        let snap = RecoverySnapshot {
+            buffer_id: BufferId(1),
+            path: None,
+            name: "a".repeat(MAX_RECOVERY_HEADER_BYTES),
+            doc: Doc::default(),
+            eol: Eol::Lf,
+        };
+        let error = write_recovery_file(dir.path(), 1, &snap).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "recovery header exceeds size limit");
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn recovery_body_rejects_eof_before_measured_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.rec");
+        fs::write(&path, b"short\r\n").unwrap();
+        for eol in [Eol::Lf, Eol::Crlf] {
+            let mut file = fs::File::open(&path).unwrap();
+            let error = decode_recovery_body(&mut file, eol, 8).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn find_latest_recovery_preserves_cr_for_lf_buffers() {
+        let dir = private_tempdir();
+        let target_path = "/work/lf_with_cr.txt";
+        write_recovery_file(
+            dir.path(),
+            888,
+            &RecoverySnapshot {
+                buffer_id: BufferId(1),
+                path: Some(target_path.to_owned()),
+                name: "lf_with_cr.txt".to_owned(),
+                doc: Doc::from_bytes(b"a\r\nb"),
+                eol: Eol::Lf,
+            },
+        )
+        .unwrap();
+
+        let RecoveredFile { doc, eol, .. } =
+            find_latest_recovery_with(dir.path(), target_path, 500, u64::MAX, |_| false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(eol, Eol::Lf);
+        assert_eq!(doc, Doc::from_bytes(b"a\r\nb"));
+    }
+
+    #[test]
+    fn find_latest_recovery_reports_an_oversized_newest_match() {
+        let dir = private_tempdir();
+        let directory = open_recovery_directory(dir.path(), false).unwrap();
+        let target_path = "/work/note.txt";
+
+        // Unmatched path with a large body and an oversized header file must both be skipped cleanly.
+        let other_snap = RecoverySnapshot {
+            buffer_id: BufferId(1),
+            path: Some("/work/other.txt".to_owned()),
+            name: "other.txt".to_owned(),
+            doc: Doc::from_bytes(b"0123456789abcdef"),
+            eol: Eol::Lf,
+        };
+        write_recovery_file(dir.path(), 100, &other_snap).unwrap();
+
+        let mut bad_hdr = Vec::from(REC_MAGIC.as_slice());
+        bad_hdr.extend_from_slice(&(u32::MAX).to_le_bytes());
+        fs::write(dir.path().join("101-1-00.rec"), bad_hdr).unwrap();
+
+        // An oversized matching body must be reported without decoding it.
+        let big_snap = RecoverySnapshot {
+            buffer_id: BufferId(2),
+            path: Some(target_path.to_owned()),
+            name: "note.txt".to_owned(),
+            doc: Doc::from_bytes(b"0123456789"),
+            eol: Eol::Lf,
+        };
+        let big_file = dir
+            .path()
+            .join(recovery_file_name(102, BufferId(2), Some(target_path)));
+        registore::persist_with_header_in(
+            &directory,
+            Path::new(big_file.file_name().unwrap()),
+            &encode_header(102, &big_snap, 50).unwrap(),
+            &big_snap.doc,
+            big_snap.eol,
+            None,
+        )
+        .unwrap();
+
+        // An older valid snapshot must not hide the most recent backup's error.
+        let small_snap = RecoverySnapshot {
+            buffer_id: BufferId(3),
+            path: Some(target_path.to_owned()),
+            name: "note.txt".to_owned(),
+            doc: Doc::from_bytes(b"good"),
+            eol: Eol::Lf,
+        };
+        let small_file = dir
+            .path()
+            .join(recovery_file_name(103, BufferId(3), Some(target_path)));
+        registore::persist_with_header_in(
+            &directory,
+            Path::new(small_file.file_name().unwrap()),
+            &encode_header(103, &small_snap, 10).unwrap(),
+            &small_snap.doc,
+            small_snap.eol,
+            None,
+        )
+        .unwrap();
+
+        let error =
+            find_latest_recovery_with(dir.path(), target_path, 500, 5, |_| false).unwrap_err();
+        assert!(error.to_string().contains("recovery body exceeds 5 bytes"));
+        assert!(big_file.exists());
+
+        fs::remove_file(big_file).unwrap();
+        let RecoveredFile { cleanup, doc, .. } =
+            find_latest_recovery_with(dir.path(), target_path, 500, 5, |_| false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(cleanup.snapshots.len(), 1);
+        assert_eq!(
+            cleanup.snapshots[0].name,
+            encode_name(small_file.file_name().unwrap())
+        );
+        assert_eq!(doc, Doc::from_bytes(b"good"));
+    }
+
+    #[test]
+    fn legacy_unc_recovery_header_matches_normalized_path() {
+        let dir = private_tempdir();
+        let snap = RecoverySnapshot {
+            buffer_id: BufferId(1),
+            path: Some(r"\\server\share/note.txt".to_owned()),
+            name: "note.txt".to_owned(),
+            doc: Doc::from_bytes(b"edited\n"),
+            eol: Eol::Crlf,
+        };
+        let artifact = write_recovery_file(dir.path(), 100, &snap).unwrap();
+        let RecoveredFile { cleanup, doc, .. } =
+            find_latest_recovery_with(dir.path(), "//server/share/note.txt", 500, 8, |_| false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(cleanup.snapshots.len(), 1);
+        assert_eq!(
+            cleanup.snapshots[0].name,
+            encode_name(artifact.file_name().unwrap())
+        );
+        assert_eq!(doc, snap.doc);
+        assert_eq!(encoded_body_len(&snap), 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_recovery_dir_and_rec_files_have_restricted_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let rec_dir = base.path().join("recovery");
+        let worker = RecoveryWorker::spawn(rec_dir.clone(), 1234).unwrap();
+        let dir_mode = fs::metadata(&rec_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let rec_file = write_recovery_file(
+            &rec_dir,
+            1234,
+            &RecoverySnapshot {
+                buffer_id: BufferId(1),
+                path: Some("/secret/.env".to_owned()),
+                name: ".env".to_owned(),
+                doc: Doc::from_bytes(b"SECRET=1"),
+                eol: Eol::Lf,
+            },
+        )
+        .unwrap();
+        let file_mode = fs::metadata(&rec_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        worker.drain_and_stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_worker_migrates_legacy_directory_without_losing_orphan_backup() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("recovery");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let orphan = write_recovery_file(
+            &dir,
+            100,
+            &RecoverySnapshot {
+                buffer_id: BufferId(1),
+                path: Some("/work/note.txt".to_owned()),
+                name: "note.txt".to_owned(),
+                doc: Doc::from_bytes(b"unsaved"),
+                eol: Eol::Lf,
+            },
+        )
+        .unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = base.path().join("link");
+        symlink(&dir, &link).unwrap();
+        assert!(RecoveryWorker::spawn_in(link.join("."), 500, true).is_err());
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(RecoveryWorker::spawn_in(dir.clone(), 500, true).is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // A startup probe may run before the backup worker exists.
+        assert!(probe_directory(&dir, "/work/note.txt", 100, false).is_err());
+        assert!(probe_directory(&dir, "/work/note.txt", 100, true).is_ok());
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let worker = RecoveryWorker::spawn_in(dir.clone(), 500, true).unwrap();
+        worker.drain_and_stop();
+        let RecoveredFile { cleanup, doc, .. } =
+            find_latest_recovery_with(&dir, "/work/note.txt", 500, 100, |_| false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(cleanup.snapshots.len(), 1);
+        assert_eq!(
+            cleanup.snapshots[0].name,
+            encode_name(orphan.file_name().unwrap())
+        );
+        assert_eq!(doc, Doc::from_bytes(b"unsaved"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_rejects_shared_and_symlinked_recovery_directories_without_chmod() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = tempfile::tempdir().unwrap();
+        let shared = base.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o750)).unwrap();
+        let link = base.path().join("recovery");
+        symlink(&shared, &link).unwrap();
+
+        assert!(RecoveryWorker::spawn(shared.clone(), 1234).is_err());
+        assert!(RecoveryWorker::spawn(link.clone(), 1234).is_err());
+        assert!(probe_directory(&shared, "/work/note.txt", 1234, false).is_err());
+        assert!(probe_directory(&link.join("."), "/work/note.txt", 1234, true).is_err());
+        assert_eq!(
+            fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(RecoveryWorker::spawn(link.join("."), 1234).is_err());
+        assert!(RecoveryWorker::spawn(link, 1234).is_err());
+        RecoveryWorker::spawn(shared, 1234)
+            .unwrap()
+            .drain_and_stop();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_keeps_windows_recovery_directory_open_without_delete_sharing() {
+        let base = private_tempdir();
+        let path = base.path().join("recovery");
+        let moved = base.path().join("moved");
+        let worker = RecoveryWorker::spawn(path.clone(), 9003).unwrap();
+        assert!(fs::rename(&path, &moved).is_err());
+        worker.drain_and_stop();
+        fs::rename(path, moved).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_replacement_does_not_redirect_the_worker_or_probe() {
+        use std::os::unix::fs::symlink;
+        use std::time::{Duration, Instant};
+
+        let base = private_tempdir();
+        let path = base.path().join("recovery");
+        let moved = base.path().join("moved");
+        let other = private_tempdir();
+        let worker = RecoveryWorker::spawn(path.clone(), 9003).unwrap();
+        let target = "/work/note.txt";
+        let mut snap = RecoverySnapshot {
+            buffer_id: BufferId(1),
+            path: Some(target.to_owned()),
+            name: "note.txt".to_owned(),
+            doc: Doc::from_bytes(b"original"),
+            eol: Eol::Lf,
+        };
+        let original = write_recovery_file(&path, 9003, &snap).unwrap();
+        let orphan = write_recovery_file(&path, 9004, &snap).unwrap();
+        snap.doc = Doc::from_bytes(b"other directory");
+        let unrelated = write_recovery_file(other.path(), 9004, &snap).unwrap();
+        let unrelated_bytes = fs::read(&unrelated).unwrap();
+
+        let RecoveredFile { cleanup, doc, .. } =
+            find_latest_recovery_in(&worker.directory, &path, target, 9003, 100, |_| false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(doc, Doc::from_bytes(b"original"));
+
+        fs::rename(&path, &moved).unwrap();
+        symlink(other.path(), &path).unwrap();
+        assert!(probe_directory(&path, target, 9003, false).is_err());
+        assert!(remove_recovery_snapshots(cleanup.clone()).is_err());
+        // Another real, private directory at the path is also a replacement.
+        fs::remove_file(&path).unwrap();
+        fs::rename(other.path(), &path).unwrap();
+        let error = remove_recovery_snapshots(cleanup).unwrap_err();
+        assert!(error.to_string().contains("recovery directory changed"));
+
+        worker.enqueue_remove(snap.buffer_id, snap.path.clone());
+        snap.buffer_id = BufferId(2);
+        let new_name = recovery_file_name(9003, snap.buffer_id, Some(target));
+        worker.enqueue_write(snap);
+        let old_file = moved.join(original.file_name().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let error = loop {
+            if let Some(failure) = worker.take_write_failures().next() {
+                assert_eq!(failure.snapshot.buffer_id, BufferId(2));
+                break failure.error;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker did not report a detached directory"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(error.to_string().contains("recovery directory changed"));
+        worker.drain_and_stop();
+        assert!(!old_file.exists());
+        assert!(!moved.join(&new_name).exists());
+        assert!(moved.join(orphan.file_name().unwrap()).exists());
+        assert_eq!(
+            fs::read(path.join(unrelated.file_name().unwrap())).unwrap(),
+            unrelated_bytes
+        );
+        assert!(!path.join(new_name).exists());
+    }
+
+    #[test]
+    fn cleanup_skips_replaced_snapshot_and_removes_unchanged_snapshot() {
+        let dir = private_tempdir();
+        let target = "/work/note.txt";
+        let mut snap = RecoverySnapshot {
+            buffer_id: BufferId(1),
+            path: Some(target.to_owned()),
+            name: "note.txt".to_owned(),
+            doc: Doc::from_bytes(b"original"),
+            eol: Eol::Lf,
+        };
+        let replaced = write_recovery_file(dir.path(), 101, &snap).unwrap();
+        let unchanged = write_recovery_file(dir.path(), 102, &snap).unwrap();
+        let cleanup = find_latest_recovery_with(dir.path(), target, 500, 100, |_| false)
+            .unwrap()
+            .unwrap()
+            .cleanup;
+        snap.doc = Doc::from_bytes(b"replacement");
+        write_recovery_file(dir.path(), 101, &snap).unwrap();
+        let replacement_bytes = fs::read(&replaced).unwrap();
+
+        let error = remove_recovery_snapshots(cleanup).unwrap_err();
+        assert!(error.to_string().contains("changed since the probe"));
+        assert_eq!(fs::read(replaced).unwrap(), replacement_bytes);
+        assert!(!unchanged.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn staged_cleanup_preserves_an_entry_that_does_not_match() {
+        let directory = private_tempdir();
+        let dir = open_recovery_directory(directory.path(), false).unwrap();
+        let (_, stage) = create_cleanup_stage(&dir).unwrap();
+        let name = Path::new("staged.rec");
+        stage.write(name, b"keep this").unwrap();
+        let id = file_id(&open_snapshot(&stage, name).unwrap().metadata().unwrap());
+        let other_id = [id[0], id[1] ^ 1];
+        assert!(delete_staged_snapshot(&stage, name, other_id).is_err());
+        assert_eq!(stage.read(name).unwrap(), b"keep this");
+        delete_staged_snapshot(&stage, name, id).unwrap();
+        stage.remove_open_dir().unwrap();
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_skips_non_regular_snapshots() {
+        use std::os::unix::fs::symlink;
+
+        let dir = private_tempdir();
+        let other_dir = private_tempdir();
+        let target = "/work/note.txt";
+        let snapshot = write_recovery_file(
+            other_dir.path(),
+            100,
+            &RecoverySnapshot {
+                buffer_id: BufferId(1),
+                path: Some(target.to_owned()),
+                name: "note.txt".to_owned(),
+                doc: Doc::from_bytes(b"outside of recovery directory"),
+                eol: Eol::Lf,
+            },
+        )
+        .unwrap();
+        symlink(snapshot, dir.path().join("link.rec")).unwrap();
+        fs::create_dir(dir.path().join("directory.rec")).unwrap();
+        let found = find_latest_recovery_with(dir.path(), target, 500, 100, |_| false).unwrap();
+        assert!(found.is_none());
     }
 }

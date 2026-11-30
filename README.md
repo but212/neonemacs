@@ -44,6 +44,27 @@ cargo test --locked -- --skip performance::
 cargo test --locked --release --test core_suite performance::
 ```
 
+### Windows에서 Docker로 Linux 테스트 실행
+
+Docker Desktop을 Linux 컨테이너 모드로 켠 뒤, 저장소 루트에서 **Git Bash**로 실행합니다. 아래 명령은 디렉터리 교체 시 복구 백업을 보호하는 Unix 전용 회귀 테스트를 실행합니다.
+
+```bash
+MSYS_NO_PATHCONV=1 docker run --rm \
+  --user 65534:65534 \
+  --mount "type=bind,source=$(pwd -W),target=/src,readonly" \
+  --workdir /src \
+  -e CARGO_HOME=/tmp/cargo \
+  -e CARGO_TARGET_DIR=/tmp/target \
+  rust:1-bookworm \
+  cargo test --locked --lib \
+  shell::recovery::tests::directory_replacement_does_not_redirect_the_worker_or_probe \
+  -- --exact
+```
+
+`MSYS_NO_PATHCONV=1`은 Git Bash가 컨테이너 경로를 Windows 경로로 변환하지 않게 합니다. 권한 검사가 루트 권한의 영향을 받지 않도록 일반 사용자로 실행하며, 소스는 읽기 전용으로 연결합니다.
+
+Linux에서 전체 워크스페이스 테스트를 실행하려면 위 명령의 `cargo test`부터 끝까지를 `cargo test --workspace --all-features --locked`로 바꿉니다.
+
 ## 문서
 
 - [도메인 컨텍스트 및 아키텍처](docs/context.md)

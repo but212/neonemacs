@@ -3,6 +3,7 @@
 syntax.register("rust", {
     extensions = { "rs" },
     line_comment = "//",
+    -- Defer multiline strings and comments until the lexer can distinguish their delimiters.
     single_quote_char_only = true,
     keywords = {
         "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
@@ -20,6 +21,7 @@ syntax.register("rust", {
 syntax.register("c", {
     extensions = { "c", "h", "cpp", "hpp", "cc", "cxx" },
     line_comment = "//",
+    -- Defer block comments until C++ multiline raw strings are recognized.
     keywords = {
         "auto", "break", "case", "catch", "class", "const", "constexpr", "continue", "default",
         "delete", "do", "else", "enum", "explicit", "export", "extern", "false", "for", "goto",
@@ -51,6 +53,7 @@ syntax.register("python", {
 syntax.register("javascript", {
     extensions = { "js", "ts", "jsx", "tsx" },
     line_comment = "//",
+    -- The lexer cannot yet distinguish /* inside a regex literal from a comment.
     keywords = {
         "as", "async", "await", "break", "case", "catch", "class", "const", "continue",
         "debugger", "declare", "default", "delete", "do", "else", "enum", "export", "extends",
@@ -78,6 +81,7 @@ syntax.register("lua", {
 syntax.register("go", {
     extensions = { "go" },
     line_comment = "//",
+    -- Defer block comments until multiline backtick strings are recognized.
     keywords = {
         "break", "case", "chan", "const", "continue", "default", "defer", "else",
         "fallthrough", "for", "func", "go", "goto", "if", "import", "interface",
@@ -113,6 +117,7 @@ syntax.register("makefile", {
 syntax.register("sql", {
     extensions = { "sql" },
     line_comment = "--",
+    -- Defer block comments until multiline strings are recognized.
     case_insensitive = true,
     keywords = {
         "add", "all", "alter", "and", "as", "by", "case", "check", "column", "create",

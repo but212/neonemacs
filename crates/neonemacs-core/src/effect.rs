@@ -1,6 +1,6 @@
 //! What the core asks the shell to do (`Effect`) and what the shell reports back (`Event`).
-//! The core performs no I/O. Each `Effect` is answered by at most one `Event` (I-15): `DeleteRecovery` yields no `Event`,
-//! and an interactive session answers `RunShell`, `ReloadInit`, and `Suspend` itself (a refused `RunShell` gets no `Event`).
+//! The core performs no I/O. Each `Effect` is answered by at most one `Event` (I-15).
+//! An interactive session handles `RunShell`, `ReloadInit`, and `Suspend` itself.
 
 use crate::Doc;
 use crate::buffer::BufferId;
@@ -37,9 +37,7 @@ pub enum Effect {
         path: String,
     },
     /// Removes `.rec` crash recovery files after user confirmation or explicit decline.
-    DeleteRecovery {
-        rec_paths: Vec<String>,
-    },
+    DeleteRecovery(RecoveryCleanup),
     RunShell {
         command: String,
         shell: ShellSpec,
@@ -93,12 +91,26 @@ pub enum InitLoad {
     Rejected(String),
 }
 
+/// Shell-issued cleanup token. The core only passes it back on a `y` or `n` answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryCleanup {
+    pub directory: Vec<u8>,
+    pub directory_id: [u64; 2],
+    pub snapshots: Vec<RecoverySnapshotRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverySnapshotRef {
+    pub name: Vec<u8>,
+    pub file_id: [u64; 2],
+}
+
 /// Decoded crash recovery snapshot returned by `Event::RecoveryProbed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveredFile {
     pub doc: Doc,
     pub eol: Eol,
-    pub rec_paths: Vec<String>,
+    pub cleanup: RecoveryCleanup,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,8 +135,10 @@ pub enum Event {
     },
     RecoveryProbed {
         id: BufferId,
-        rec: Option<RecoveredFile>,
+        result: Result<Option<RecoveredFile>, String>,
     },
+    /// Reports a cleanup failure; successful cleanup does not change the editor.
+    RecoveryCleanupFailed(String),
     /// Raw stdout and stderr of a shell command, or the reason it did not start.
     ShellDone(Result<String, String>),
     /// Error text when the Lua command failed. The core shows its first line.

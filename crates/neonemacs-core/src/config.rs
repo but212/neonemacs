@@ -6,6 +6,7 @@ use crate::width::Metrics;
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
+use core::num::NonZeroU8;
 use neobit::neobit;
 
 neobit! {
@@ -33,25 +34,47 @@ impl Toggles {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    pub fill_column: u16,
-    pub tab_width: u8,
-    pub toggles: Toggles,
-    pub max_file_size: u64,
-    pub undo_limit: usize,
-    pub kill_ring_max: usize,
+    fill_column: u16,
+    tab_width: NonZeroU8,
+    toggles: Toggles,
+    max_file_size: u64,
+    undo_limit: usize,
+    kill_ring_max: usize,
     /// Typed characters that share one undo group.
-    pub amalgamating_undo_limit: usize,
+    amalgamating_undo_limit: usize,
     /// Line ending of a new buffer, a missing file, and a file without any line break.
-    pub default_eol: Eol,
+    default_eol: Eol,
     /// Program that runs `shell-command`, called as `program switch command`.
-    pub shell: ShellSpec,
+    shell: ShellSpec,
 }
 
 /// The shell that runs a `shell-command`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellSpec {
-    pub program: String,
-    pub switch: String,
+    program: String,
+    switch: String,
+}
+
+impl ShellSpec {
+    /// Creates a validated `ShellSpec`.
+    ///
+    /// # Errors
+    /// Returns an error if `program` or `switch` is empty.
+    pub fn new(program: impl Into<String>, switch: impl Into<String>) -> Result<Self, String> {
+        let program = non_empty("shell-file-name", program.into())?;
+        let switch = non_empty("shell-command-switch", switch.into())?;
+        Ok(Self { program, switch })
+    }
+
+    #[must_use]
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    #[must_use]
+    pub fn switch(&self) -> &str {
+        &self.switch
+    }
 }
 
 impl Default for ShellSpec {
@@ -73,7 +96,7 @@ impl Config {
     pub fn new() -> Self {
         Self {
             fill_column: 70,
-            tab_width: 8,
+            tab_width: NonZeroU8::new(8).expect("8 is non-zero"),
             toggles: Toggles::DEFAULT,
             max_file_size: 512 << 20,
             undo_limit: 4 << 20,
@@ -185,18 +208,53 @@ impl Setting {
 }
 
 impl Config {
-    /// Tab stops and character widths for laying out text.
     #[must_use]
-    pub fn metrics(&self) -> Metrics {
-        Metrics {
-            tab: self.tab_width,
-            cjk: self.toggles.contains(Toggles::CJK_AMBIGUOUS),
-        }
+    pub const fn fill_column(&self) -> u16 {
+        self.fill_column
     }
 
     #[must_use]
-    pub fn shell_spec(&self) -> ShellSpec {
-        self.shell.clone()
+    pub const fn toggles(&self) -> Toggles {
+        self.toggles
+    }
+
+    #[must_use]
+    pub const fn max_file_size(&self) -> u64 {
+        self.max_file_size
+    }
+
+    #[must_use]
+    pub const fn undo_limit(&self) -> usize {
+        self.undo_limit
+    }
+
+    #[must_use]
+    pub const fn kill_ring_max(&self) -> usize {
+        self.kill_ring_max
+    }
+
+    #[must_use]
+    pub const fn amalgamating_undo_limit(&self) -> usize {
+        self.amalgamating_undo_limit
+    }
+
+    #[must_use]
+    pub const fn default_eol(&self) -> Eol {
+        self.default_eol
+    }
+
+    #[must_use]
+    pub const fn shell_spec(&self) -> &ShellSpec {
+        &self.shell
+    }
+
+    /// Tab stops and character widths for laying out text.
+    #[must_use]
+    pub fn metrics(&self) -> Metrics {
+        Metrics::new(
+            self.tab_width,
+            self.toggles.contains(Toggles::CJK_AMBIGUOUS),
+        )
     }
 
     /// Returns the current value of `setting`.
@@ -207,7 +265,7 @@ impl Config {
         }
         match setting {
             Setting::FillColumn => Value::Int(i64::from(self.fill_column)),
-            Setting::TabWidth => Value::Int(i64::from(self.tab_width)),
+            Setting::TabWidth => Value::Int(i64::from(self.tab_width.get())),
             Setting::MaxFileSize => {
                 Value::Int(i64::try_from(self.max_file_size).unwrap_or(i64::MAX))
             }
@@ -256,7 +314,10 @@ impl Config {
             (Setting::FillColumn, Value::Int(n)) => {
                 next.fill_column = bounded(name, n, 1, i64::from(u16::MAX))?;
             }
-            (Setting::TabWidth, Value::Int(n)) => next.tab_width = bounded(name, n, 1, 16)?,
+            (Setting::TabWidth, Value::Int(n)) => {
+                let width: u8 = bounded(name, n, 1, 16)?;
+                next.tab_width = NonZeroU8::new(width).expect("1..=16 is non-zero");
+            }
             (Setting::MaxFileSize, Value::Int(n)) => {
                 next.max_file_size = bounded(name, n, 1, i64::MAX)?;
             }
@@ -319,16 +380,16 @@ mod tests {
         assert_eq!(c.get(Setting::FillColumn), Value::Int(70));
         assert_eq!(c.get(Setting::CaseFoldSearch), Value::Bool(true));
         let c = c.set(Setting::FillColumn, Value::Int(33)).unwrap();
-        assert_eq!(c.fill_column, 33);
+        assert_eq!(c.fill_column(), 33);
         assert!(c.set(Setting::TabWidth, Value::Int(0)).is_err());
         assert!(c.set(Setting::FillColumn, Value::Bool(true)).is_err());
-        assert_eq!(c.tab_width, 8);
+        assert_eq!(c.get(Setting::TabWidth), Value::Int(8));
 
         assert_eq!(c.get(Setting::DefaultEol), Value::Str("lf".to_owned()));
         let c = c
             .set(Setting::DefaultEol, Value::Str("crlf".to_owned()))
             .unwrap();
-        assert_eq!(c.default_eol, Eol::Crlf);
+        assert_eq!(c.default_eol(), Eol::Crlf);
         assert!(
             c.set(Setting::DefaultEol, Value::Str("cr".to_owned()))
                 .is_err()
@@ -338,7 +399,7 @@ mod tests {
             Err("default-eol takes a string".to_owned())
         );
 
-        assert_eq!(c.shell_spec(), ShellSpec::default());
+        assert_eq!(c.shell_spec(), &ShellSpec::default());
         let c = c
             .set(Setting::ShellFileName, Value::Str("pwsh".to_owned()))
             .unwrap()
@@ -347,13 +408,11 @@ mod tests {
                 Value::Str("-Command".to_owned()),
             )
             .unwrap();
-        assert_eq!(
-            c.shell_spec(),
-            ShellSpec {
-                program: "pwsh".to_owned(),
-                switch: "-Command".to_owned()
-            }
-        );
+        assert_eq!(c.shell_spec(), &ShellSpec::new("pwsh", "-Command").unwrap());
+        assert_eq!(c.shell_spec().program(), "pwsh");
+        assert_eq!(c.shell_spec().switch(), "-Command");
+        assert!(ShellSpec::new("", "-c").is_err());
+        assert!(ShellSpec::new("sh", "").is_err());
         assert_eq!(
             c.set(Setting::ShellFileName, Value::Str(String::new())),
             Err("shell-file-name must not be empty".to_owned())
@@ -367,7 +426,7 @@ mod tests {
         assert!(!c.metrics().cjk);
         let c = c.set(Setting::AmbiguousWidth, Value::Int(2)).unwrap();
         assert!(c.metrics().cjk);
-        assert_eq!(c.metrics().tab, 8);
+        assert_eq!(c.metrics().tab.get(), 8);
         assert_eq!(
             c.set(Setting::AmbiguousWidth, Value::Int(3)),
             Err("ambiguous-width must be between 1 and 2".to_owned())
@@ -375,11 +434,20 @@ mod tests {
 
         assert_eq!(c.get(Setting::ExpandTabs), Value::Bool(false));
         let c = c.set(Setting::ExpandTabs, Value::Bool(true)).unwrap();
-        assert!(c.toggles.contains(Toggles::EXPAND_TABS));
+        assert!(c.toggles().contains(Toggles::EXPAND_TABS));
         assert_eq!(
             c.set(Setting::ExpandTabs, Value::Int(1)),
             Err("expand-tabs takes a boolean".to_owned())
         );
+        for (setting, n) in [
+            (Setting::FillColumn, 0),
+            (Setting::TabWidth, 17),
+            (Setting::MaxFileSize, 0),
+            (Setting::KillRingMax, 0),
+            (Setting::AmalgamatingUndoLimit, 0),
+        ] {
+            assert!(c.set(setting, Value::Int(n)).is_err());
+        }
     }
 
     #[test]

@@ -129,6 +129,9 @@ pub(crate) fn kill_region(ed: Editor, fx: Effects) -> (Editor, Effects) {
         if start >= end {
             return (ed, fx);
         }
+        if ed.buffer().view_only() {
+            return (ed.set_message("Buffer is read-only"), fx);
+        }
         let ed = ed.kill_range(start, end);
         let ed = ed.with_current_buffer(|b| b.set_mark(None));
         (ed, fx)
@@ -141,7 +144,7 @@ pub(crate) fn kill_ring_save(ed: Editor, fx: Effects) -> (Editor, Effects) {
         let start = text.floor_boundary(start);
         let end = text.floor_boundary(end);
         let doc = text.slice(start..end).unwrap_or_default();
-        let max = ed.config().kill_ring_max;
+        let max = ed.config().kill_ring_max();
         let ed = ed
             .with_kill_ring(|kr| kr.push(doc, max))
             .with_current_buffer(Buffer::deactivate_mark);
@@ -223,19 +226,8 @@ pub(crate) fn delete_other_windows(ed: Editor, fx: Effects) -> (Editor, Effects)
 /// Shows buffer `id` in the selected window. The old buffer keeps its point.
 #[must_use]
 pub fn switch_to(ed: Editor, id: BufferId) -> Editor {
-    let old = ed.window().buffer;
-    if old == id {
-        return ed;
-    }
-    let point = ed.window().point;
-    let ed = ed.with_buffer(old, |b| b.set_saved_point(point));
-    let target = ed.buffer_by_id(id).saved_point();
-    ed.with_window(|w| Window {
-        buffer: id,
-        point: target,
-        top: 0,
-        ..w
-    })
+    let index = ed.windows().selected();
+    ed.show_buffer_in_window(index, id)
 }
 
 pub(crate) fn kill_buffer_now(ed: Editor, id: BufferId, fx: Effects) -> (Editor, Effects) {
@@ -403,7 +395,9 @@ mod tests {
     #[test]
     fn kill_ring_yank_pop_cycles() {
         let ed = editor().with_kill_ring(|_| {
-            KillRing::from_entries(vec![Doc::from_bytes(b"A"), Doc::from_bytes(b"B")])
+            KillRing::new()
+                .push(Doc::from_bytes(b"A"), 10)
+                .push(Doc::from_bytes(b"B"), 10)
         });
         let ed = keys(ed, "C-y");
         assert_eq!(text(&ed), "B");
@@ -420,7 +414,12 @@ mod tests {
             let ed = editor()
                 .with_current_buffer(|b| b.with_text(Doc::from_bytes(original)))
                 .move_point(pos)
-                .with_kill_ring(|_| KillRing::from_entries(entries.clone()));
+                .with_kill_ring(|_| {
+                    entries
+                        .iter()
+                        .cloned()
+                        .fold(KillRing::new(), |kr, d| kr.push(d, 10))
+                });
             let ed = run_command(ed, yank);
             assert_eq!(text(&ed), "é");
             let yank_point = point(&ed);
@@ -437,7 +436,12 @@ mod tests {
         let initial_ring = [Doc::from_bytes(b"A"), Doc::from_bytes(b"B")];
         let ed = editor()
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc")).set_view_only(true))
-            .with_kill_ring(|_| KillRing::from_entries(initial_ring.to_vec()));
+            .with_kill_ring(|_| {
+                initial_ring
+                    .iter()
+                    .cloned()
+                    .fold(KillRing::new(), |kr, d| kr.push(d, 10))
+            });
 
         let ed = run_command(ed, yank);
         assert_eq!(text(&ed), "abc");
@@ -455,7 +459,12 @@ mod tests {
         // Even if buffer becomes read-only right after a successful yank, yank-pop must not rotate.
         let ed = editor()
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc")))
-            .with_kill_ring(|_| KillRing::from_entries(initial_ring.to_vec()));
+            .with_kill_ring(|_| {
+                initial_ring
+                    .iter()
+                    .cloned()
+                    .fold(KillRing::new(), |kr, d| kr.push(d, 10))
+            });
         let ed = run_command(ed, yank).with_current_buffer(|b| b.set_view_only(true));
         assert_eq!(text(&ed), "Babc");
         let ed = run_command(ed, yank_pop);
@@ -526,5 +535,29 @@ mod tests {
         let (ed, _) = kill_buffer(ed, other, Vec::new());
         let ed = keys(ed, "y");
         assert_eq!(ed.buffers().len(), 1);
+    }
+
+    #[test]
+    fn kill_region_on_view_only_keeps_mark() {
+        let ed = typ(editor(), "abcdef");
+        let ed = set_mark(keys(ed, "C-a"));
+        let ed = keys(ed, "C-f C-f");
+        let ed = ed.with_current_buffer(|b| b.set_view_only(true));
+        let ed = keys(ed, "C-w");
+        assert_eq!(text(&ed), "abcdef");
+        assert_eq!(ed.message(), "Buffer is read-only");
+        assert_eq!(ed.buffer().mark(), Some(0));
+        assert!(ed.kill_ring().is_empty());
+    }
+
+    #[test]
+    fn switch_to_resets_last_command() {
+        let ed = typ(editor(), "abc");
+        let ed = set_mark(keys(ed, "C-a"));
+        let ed = keys(ed, "C-f C-w C-y");
+        assert!(matches!(ed.last(), LastCommand::Yank { .. }));
+        let (ed, other) = ed.add_buffer("other", Doc::default(), Backing::None);
+        let ed = switch_to(ed, other);
+        assert_eq!(ed.last(), LastCommand::Other);
     }
 }
