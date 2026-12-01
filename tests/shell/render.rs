@@ -1,6 +1,6 @@
 //! C-07, C-08, I-22: Syntax highlighting and styled render without character width or cursor distortion.
 
-use crate::common::{bootstrap, frame};
+use crate::common::bootstrap;
 use crossterm::queue;
 use crossterm::style::{Color, Print, SetForegroundColor};
 use neonemacs::core::Backing;
@@ -11,6 +11,7 @@ use neonemacs::core::{Editor, Window};
 use neonemacs::core::{TokenKind, highlight_line};
 use neonemacs::shell::SessionConfig;
 use neonemacs::shell::lua;
+use neonemacs::shell::render::render_windows_into;
 use neonemacs::shell::session::ShellSession;
 
 #[test]
@@ -87,31 +88,36 @@ fn styled_render_preserves_column_and_cursor_positions() {
     });
 
     let (cols, rows) = (40, 10);
-    let (ed, _) = render::scroll_with_areas(ed, cols, rows);
-    let frame = frame(&ed, cols, rows);
+    let (ed, windows) = render::scroll_with_areas(ed, cols, rows);
+    let mut cells = Vec::new();
+    let cursor = render_windows_into(&ed, cols, rows, windows, &mut cells);
+    assert_eq!(cells.len(), cols * rows);
+    let mut rendered = cells.chunks_exact(cols);
+    let first = rendered.next().unwrap();
+    let second = rendered.next().unwrap();
 
     // Rows must be exactly formatted text without ANSI codes embedded
-    assert_eq!(frame.row_count(), rows);
-    let row_texts = frame.row_strings();
-    assert!(row_texts[0].starts_with("fn main() {"));
-    assert!(row_texts[1].starts_with("    let x = 42;"));
+    let first_text: String = first.iter().map(|c| c.glyph.as_str()).collect();
+    let second_text: String = second.iter().map(|c| c.glyph.as_str()).collect();
+    assert!(first_text.starts_with("fn main() {"));
+    assert!(second_text.starts_with("    let x = 42;"));
 
     // Style in Cell grid must be populated with 1:1 cell alignment
-    assert_eq!(frame.row(0)[0].style, TokenKind::Keyword); // "f"
-    assert_eq!(frame.row(0)[1].style, TokenKind::Keyword); // "n"
-    assert_eq!(frame.row(0)[2].style, TokenKind::Normal); // " "
-    assert_eq!(frame.row(0)[3].style, TokenKind::Normal); // "m"
+    assert_eq!(first[0].style, TokenKind::Keyword); // "f"
+    assert_eq!(first[1].style, TokenKind::Keyword); // "n"
+    assert_eq!(first[2].style, TokenKind::Normal); // " "
+    assert_eq!(first[3].style, TokenKind::Normal); // "m"
 
     // "    let"
-    assert_eq!(frame.row(1)[4].style, TokenKind::Keyword); // "l"
-    assert_eq!(frame.row(1)[5].style, TokenKind::Keyword); // "e"
-    assert_eq!(frame.row(1)[6].style, TokenKind::Keyword); // "t"
-    let pos_42 = row_texts[1].find("42").unwrap();
-    assert_eq!(frame.row(1)[pos_42].style, TokenKind::Number);
-    assert_eq!(frame.row(1)[pos_42 + 1].style, TokenKind::Number);
+    assert_eq!(second[4].style, TokenKind::Keyword); // "l"
+    assert_eq!(second[5].style, TokenKind::Keyword); // "e"
+    assert_eq!(second[6].style, TokenKind::Keyword); // "t"
+    let pos_42 = second_text.find("42").unwrap();
+    assert_eq!(second[pos_42].style, TokenKind::Number);
+    assert_eq!(second[pos_42 + 1].style, TokenKind::Number);
 
     // Cursor position remains unaffected (I-22)
-    assert_eq!(frame.cursor, (0, 0));
+    assert_eq!(cursor, (0, 0));
 }
 
 #[test]
@@ -183,11 +189,12 @@ fn raw_non_utf8_bytes_do_not_shift_syntax_highlighting() {
     });
 
     let (cols, rows) = (40, 5);
-    let frame = frame(&ed, cols, rows);
-    let first_row = frame.row(0);
+    let windows = render::windows_with_areas(&ed, cols, rows);
+    let mut cells = Vec::new();
+    render_windows_into(&ed, cols, rows, windows, &mut cells);
+    let first_row = cells.chunks_exact(cols).next().unwrap();
 
     // Find "let x = 7;" in first_row
-    let _row_str: String = first_row.iter().map(|c| c.glyph.as_str()).collect();
     // 'l', 'e', 't' of second let are at cells 14, 15, 16
     assert_eq!(first_row[14].glyph, "l");
     assert_eq!(

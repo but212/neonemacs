@@ -464,13 +464,8 @@ mod tests {
     use super::*;
     use crate::Eol;
     use crate::keymap::Key;
-    use crate::test_support::{press, text};
+    use crate::test_support::{editor_with, press, text};
     use alloc::borrow::ToOwned;
-
-    fn editor_with(s: &str) -> Editor {
-        Editor::new(Config::default())
-            .with_current_buffer(|b| b.with_text(Doc::from_bytes(s.as_bytes())))
-    }
 
     #[test]
     fn keys_route_through_prefixes() {

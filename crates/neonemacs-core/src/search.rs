@@ -741,6 +741,32 @@ mod tests {
         Doc::from_bytes(s.as_bytes())
     }
 
+    fn slice_lengths(doc: &Doc, range: Range<usize>) -> Vec<usize> {
+        let mut lengths = Vec::new();
+        let _ = doc
+            .try_for_each_slice(range, |s| {
+                lengths.push(s.len());
+                ControlFlow::<()>::Continue(())
+            })
+            .unwrap();
+        lengths
+    }
+
+    fn text_with_seam(bytes: &[u8], seam: usize) -> Doc {
+        // Pad to place the seam at a physical slice boundary, then trim the padding.
+        let padding = MAX_SLICE_BYTES - seam;
+        let mut padded = alloc::vec![b' '; padding];
+        padded.extend_from_slice(bytes);
+        let doc = Doc::from_bytes(&padded)
+            .slice(padding..padded.len())
+            .unwrap();
+        assert_eq!(
+            slice_lengths(&doc, 0..bytes.len()),
+            [seam, bytes.len() - seam]
+        );
+        doc
+    }
+
     #[test]
     fn literal_fold() {
         let t = text("Hello hello");
@@ -755,13 +781,9 @@ mod tests {
 
     #[test]
     fn streamed_unit_candidates_match_reference_across_slices() {
-        use crate::DocBuilder;
-
-        let doc = DocBuilder::new()
-            .push_bytes(b"B\n\xC9")
-            .push_bytes("É".as_bytes())
-            .push_bytes(b"Ba\n")
-            .finish();
+        let doc = text_with_seam(b"B\n\xC9\xC3\x89Ba\n", 5);
+        let across = Pattern::regex("éB").unwrap();
+        assert_eq!(find_forward(&doc, &across, 0, true), Some((3, 6)));
         let total = doc.total_bytes();
         for query in ["", "éé", "éB", "[^a]a", "b*", "^b", "$", ".$"] {
             let pat = Pattern::regex(query).unwrap();
@@ -941,33 +963,54 @@ mod tests {
     }
 
     #[test]
-    fn backward_literal_carries_overlap_across_tiny_slices() {
-        use crate::DocBuilder;
-
+    fn backward_literal_matches_at_each_two_slice_seam() {
         let bytes = "zabcdefabcdef!";
-        let doc = [&b"za"[..], b"b", b"cde", b"fa", b"bc", b"d", b"ef!"]
-            .into_iter()
-            .fold(DocBuilder::new(), DocBuilder::push_bytes)
-            .finish();
         let needle = "abcdef";
         let pattern = Pattern::literal(needle);
-        for from in 0..=bytes.len() {
-            let expected = bytes
-                .match_indices(needle)
-                .filter(|&(start, _)| start < from)
-                .last()
-                .map(|(start, hit)| (start, start + hit.len()));
-            assert_eq!(find_backward(&doc, &pattern, from, false), expected);
+        for seam in 1..bytes.len() {
+            let doc = text_with_seam(bytes.as_bytes(), seam);
+            for from in 0..=bytes.len() {
+                let expected = bytes
+                    .match_indices(needle)
+                    .filter(|&(start, _)| start < from)
+                    .last()
+                    .map(|(start, hit)| (start, start + hit.len()));
+                assert_eq!(
+                    find_backward(&doc, &pattern, from, false),
+                    expected,
+                    "seam={seam}, from={from}"
+                );
+            }
         }
     }
 
     #[test]
-    fn medium_literal_search_on_fragmented_text() {
-        use crate::DocBuilder;
+    fn backward_literal_carries_overlap_across_three_slices() {
+        let start = MAX_SLICE_BYTES - 2;
+        let end = start + "abcdef".len();
+        let mut left = alloc::vec![b' '; MAX_SLICE_BYTES + 1];
+        left[start..].copy_from_slice(b"abc");
+        let mut right = alloc::vec![b' '; MAX_SLICE_BYTES];
+        right[..3].copy_from_slice(b"def");
+        let doc = crate::DocBuilder::new()
+            .push_bytes(&left)
+            .push_bytes(&right)
+            .finish();
+        assert_eq!(slice_lengths(&doc, start..end), [2, 1, 3]);
 
-        let block = [b'a'; 64];
-        let builder = (0..1024).fold(DocBuilder::new(), |b, _| b.push_bytes(&block));
-        let doc = builder.push_bytes(b"b").finish();
+        let pattern = Pattern::literal("abcdef");
+        assert_eq!(
+            find_backward(&doc, &pattern, start + 1, false),
+            Some((start, end))
+        );
+        assert_eq!(find_backward(&doc, &pattern, start, false), None);
+    }
+
+    #[test]
+    fn medium_literal_search_across_a_slice_boundary() {
+        let mut bytes = alloc::vec![b'a'; 4 * MAX_SLICE_BYTES];
+        bytes.push(b'b');
+        let doc = Doc::from_bytes(&bytes);
         let total = doc.total_bytes();
         let run = "a".repeat(MAX_LITERAL_OVERLAP_NEEDLE);
         let absent = Pattern::literal(&format!("{run}c"));
@@ -976,6 +1019,7 @@ mod tests {
 
         let present = Pattern::literal(&format!("{run}b"));
         let start = total - run.len() - 1;
+        assert_eq!(slice_lengths(&doc, start..total), [run.len(), 1]);
         assert_eq!(find_forward(&doc, &present, 0, false), Some((start, total)));
         assert_eq!(
             find_backward(&doc, &present, start + 1, false),

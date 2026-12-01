@@ -9,7 +9,44 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+static UNIQUE_NAME_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn non_empty_parent(path: &Path) -> Option<&Path> {
+    path.parent().map(|p| {
+        if p.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p
+        }
+    })
+}
+
+pub(crate) fn meta_id(metadata: &cap_std::fs::Metadata) -> [u64; 2] {
+    [metadata.dev(), metadata.ino()]
+}
+
+pub(crate) fn dir_id(dir: &Dir) -> io::Result<[u64; 2]> {
+    Ok(meta_id(&dir.dir_metadata()?))
+}
+
+pub(crate) fn retry_unique_name<T>(
+    mut make_name: impl FnMut(u32, u64) -> String,
+    mut try_create: impl FnMut(&str) -> io::Result<T>,
+) -> io::Result<(String, T)> {
+    let pid = std::process::id();
+    let mut attempts = 0usize;
+    loop {
+        let seq = UNIQUE_NAME_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = make_name(pid, seq);
+        match try_create(&candidate) {
+            Ok(val) => return Ok((candidate, val)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
+                attempts += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 /// Single-pass atomic persistence with explicit line-ending encoding and optional permissions.
 pub(crate) fn persist_with(
@@ -18,16 +55,8 @@ pub(crate) fn persist_with(
     eol: Eol,
     permissions: Option<Permissions>,
 ) -> io::Result<()> {
-    let parent = match path.parent() {
-        Some(p) if p.as_os_str().is_empty() => Path::new("."),
-        Some(p) => p,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "target directory is missing",
-            ));
-        }
-    };
+    let parent = non_empty_parent(path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target directory is missing"))?;
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target directory is missing"))?;
@@ -43,9 +72,9 @@ pub(crate) fn persist_with(
     )
 }
 
-fn check_visited_parent(path: &Path, expected: (u64, u64)) -> io::Result<()> {
-    let actual = Dir::open_ambient_dir(path, ambient_authority())?.dir_metadata()?;
-    if (actual.dev(), actual.ino()) != expected {
+fn check_visited_parent(path: &Path, expected: [u64; 2]) -> io::Result<()> {
+    let dir = Dir::open_ambient_dir(path, ambient_authority())?;
+    if dir_id(&dir)? != expected {
         return Err(io::Error::other("save directory changed"));
     }
     Ok(())
@@ -88,21 +117,10 @@ pub(crate) fn persist(
     visited_parent: Option<&Path>,
 ) -> io::Result<()> {
     debug_assert_eq!(name.file_name().map(Path::new), Some(name));
-    let pid = std::process::id();
-    let (tmp_path, file) = {
-        let mut attempts = 0usize;
-        loop {
-            let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = format!(".{}.{pid}_{seq}.tmp", name.to_string_lossy());
-            match create_temp(parent, &candidate, permissions.as_ref()) {
-                Ok(f) => break (candidate, f),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
-                    attempts += 1;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    };
+    let (tmp_path, file) = retry_unique_name(
+        |pid, seq| format!(".{}.{pid}_{seq}.tmp", name.to_string_lossy()),
+        |candidate| create_temp(parent, candidate, permissions.as_ref()),
+    )?;
     let mut w = BufWriter::with_capacity(64 * 1024, file);
 
     let result = (|| -> io::Result<()> {
@@ -119,8 +137,7 @@ pub(crate) fn persist(
         drop(w);
 
         let visited = if let Some(path) = visited_parent {
-            let meta = parent.dir_metadata()?;
-            let expected = (meta.dev(), meta.ino());
+            let expected = dir_id(parent)?;
             check_visited_parent(path, expected)?;
             Some((path, expected))
         } else {
@@ -243,7 +260,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("note.txt");
         let pid = std::process::id();
-        let base_seq = ATOMIC_WRITE_SEQ.load(Ordering::Relaxed);
+        let base_seq = UNIQUE_NAME_SEQ.load(Ordering::Relaxed);
         for seq in base_seq..base_seq + 8 {
             let stale_tmp = dir.path().join(format!(".note.txt.{pid}_{seq}.tmp"));
             fs::write(&stale_tmp, b"stale orphan bytes").unwrap();

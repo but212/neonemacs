@@ -1,6 +1,6 @@
 //! Lua configuration, keymap, and key-alias API: `get`, `set`, `bind`, `unbind`, `key_alias`, `key_unalias`.
 
-use super::{active_cell, editor_ref, mutate_editor};
+use super::{active_context, editor_ref, mutate_editor};
 use crate::core::{AliasTarget, Setting, Value, parse_key_seq, parse_single_char};
 use mlua::{Lua, Table, Value as LuaValue};
 
@@ -13,60 +13,63 @@ pub(super) fn install_settings_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
     g.set(
         "get",
         lua.create_function(|lua, name: String| {
-            let cell = active_cell(lua)?;
-            let setting = Setting::parse(&name).map_err(mlua::Error::RuntimeError)?;
-            let val = editor_ref(&cell).config().get(setting);
+            // Lua string allocation can run GC callbacks that need app-data access.
+            let val = {
+                let ctx = active_context(lua)?;
+                let setting = Setting::parse(&name).map_err(mlua::Error::RuntimeError)?;
+                editor_ref(&ctx.cell).config().get(setting)
+            };
             to_lua(lua, val)
         })?,
     )?;
     g.set(
         "set",
         lua.create_function(|lua, (name, value): (String, LuaValue)| {
-            let cell = active_cell(lua)?;
+            let ctx = active_context(lua)?;
             let setting = Setting::parse(&name).map_err(mlua::Error::RuntimeError)?;
             let value = from_lua(&value).map_err(mlua::Error::RuntimeError)?;
-            let new_config = editor_ref(&cell)
+            let new_config = editor_ref(&ctx.cell)
                 .config()
                 .set(setting, value)
                 .map_err(mlua::Error::RuntimeError)?;
-            mutate_editor(&cell, |ed| ed.set_config(new_config));
+            mutate_editor(&ctx.cell, |ed| ed.set_config(new_config));
             Ok(())
         })?,
     )?;
     g.set(
         "bind",
         lua.create_function(|lua, (keys, name): (String, String)| {
-            let cell = active_cell(lua)?;
+            let ctx = active_context(lua)?;
             let seq = parse_key_seq(&keys).map_err(mlua::Error::RuntimeError)?;
-            mutate_editor(&cell, |ed| ed.with_keymap(|km| km.bind(seq, &name)));
+            mutate_editor(&ctx.cell, |ed| ed.with_keymap(|km| km.bind(seq, &name)));
             Ok(())
         })?,
     )?;
     g.set(
         "unbind",
         lua.create_function(|lua, keys: String| {
-            let cell = active_cell(lua)?;
+            let ctx = active_context(lua)?;
             let seq = parse_key_seq(&keys).map_err(mlua::Error::RuntimeError)?;
-            mutate_editor(&cell, |ed| ed.with_keymap(|km| km.unbind(&seq)));
+            mutate_editor(&ctx.cell, |ed| ed.with_keymap(|km| km.unbind(&seq)));
             Ok(())
         })?,
     )?;
     g.set(
         "key_alias",
         lua.create_function(|lua, (from, to): (String, String)| {
-            let cell = active_cell(lua)?;
+            let ctx = active_context(lua)?;
             let from = single_char(&from)?;
             let to = AliasTarget::parse(&to).map_err(mlua::Error::RuntimeError)?;
-            mutate_editor(&cell, |ed| ed.with_key_aliases(|a| a.alias(from, to)));
+            mutate_editor(&ctx.cell, |ed| ed.with_key_aliases(|a| a.alias(from, to)));
             Ok(())
         })?,
     )?;
     g.set(
         "key_unalias",
         lua.create_function(|lua, from: String| {
-            let cell = active_cell(lua)?;
+            let ctx = active_context(lua)?;
             let from = single_char(&from)?;
-            mutate_editor(&cell, |ed| ed.with_key_aliases(|a| a.unalias(from)));
+            mutate_editor(&ctx.cell, |ed| ed.with_key_aliases(|a| a.unalias(from)));
             Ok(())
         })?,
     )?;
@@ -96,7 +99,7 @@ fn from_lua(value: &LuaValue) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use crate::core::{
-        Code, Config, Confirm, Edit, Editor, Eol, Key, Mode, Toggles, is_builtin, parse_key_seq,
+        Code, Config, Confirm, Edit, Editor, Eol, Key, Mode, is_builtin, parse_key_seq,
     };
     use crate::shell::lua::tests::script;
     use crate::shell::lua::{BUNDLED_KEYMAP, COMMANDS, new_state};
@@ -131,7 +134,7 @@ mod tests {
         result.unwrap();
         let (ed, result) = script(&lua, ed, r#"set("case-fold-search", false)"#);
         result.unwrap();
-        assert!(!ed.config().toggles().contains(Toggles::CASE_FOLD_SEARCH));
+        assert!(!ed.config().case_fold_search());
         let (ed, result) = script(&lua, ed, r#"set("tab-width", 0)"#);
         assert!(result.is_err());
         let (ed, result) = script(&lua, ed, r#"set("nope", 1)"#);

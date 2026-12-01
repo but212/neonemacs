@@ -21,7 +21,7 @@ The system partitions strictly into a pure functional core and an imperative she
   - Built-in command dispatch: `BUILTINS` function-pointer table `fn(Editor, Effects) -> (Editor, Effects)`.
   - Module privacy: `lib.rs` curates the re-export surface (`effect`, `render`, and `width` are `pub mod`); internal modules (`editor/`, `commands/`, `dispatch.rs`) remain private.
 - **Shell (`src/shell`)**:
-  - Owns `Editor` within `RefCell<EditorSlot>` (`Ready(Box<Editor>) | InUse | Poisoned`) and extracts it during `step` (I-21).
+  - Holds `Editor` in `RefCell<Option<Editor>>` during effect execution and Lua API calls. A transition takes the editor out and puts the returned editor back before running any effects (I-21).
   - Terminal I/O: raw mode, alternate screen buffer, differential ANSI rendering (`session/screen.rs`).
   - Storage I/O: single-pass atomic temp-file saves (`registore.rs`), lexical path resolution, external modification detection (`file.rs`).
   - Process execution: background worker threads for non-blocking shell commands (`src/shell/mod.rs`).
@@ -151,7 +151,7 @@ The system partitions strictly into a pure functional core and an imperative she
 
 ### 4.1 Core, Shell, and Output
 
-- **Pure state machine with value semantics**: Core state has zero `&mut` signatures (I-18); transitions move ownership via `step(Editor, Event) -> (Editor, Effects)`. The shell owns `Editor` in `RefCell<EditorSlot>` and extracts it during steps (I-21). Eliminates mutable borrow conflicts across Lua re-entrancy and workers; enables 100% in-memory deterministic testing of file saves and conflicts. *Rejected*: In-place interior mutability; persistent undo files (`.<name>.undo`).
+- **Pure state machine with value semantics**: Core state has zero `&mut` signatures (I-18); transitions move ownership via `step(Editor, Event) -> (Editor, Effects)`. When a shell callback needs to run a transition, it takes `Editor` from the optional slot and restores it without holding the slot borrow across `step` (I-21). Eliminates mutable borrow conflicts across Lua re-entrancy and workers; enables 100% in-memory deterministic testing of file saves and conflicts. *Rejected*: In-place interior mutability; persistent undo files (`.<name>.undo`).
 - **Crate isolation**: Core is isolated in `crates/neonemacs-core`. Purity test (`tests/purity.rs`) forbids dependencies on I/O crates (`crossterm`, `mlua`) and std I/O (`std::fs`, `std::process`) (I-14). Prevents side-effect leakage into domain logic at compile time.
 - **Terminal escape isolation**: `Frame` cells store pure characters and stylistic token tags. ANSI escape generation is deferred entirely to terminal rendering (`session/screen.rs`) (I-22), preventing escapes from corrupting width calculations, cursor placement, and differential diffs.
 - **Synchronous background threads over async runtimes**: Background tasks use dedicated OS threads with standard channels (`mpsc`) polled at 50ms (I-24). Avoids async runtime bloat (Tokio/async-std) to meet the <= 5MB binary budget while keeping zero-latency UI.

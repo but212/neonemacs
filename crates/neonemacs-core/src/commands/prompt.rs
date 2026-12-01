@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn prompt_cursor_stops_at_both_ends_and_handles_hangul() {
         let ed = keys(Editor::default(), "M-x");
-        let ed = typ_prompt(ed, "가나");
+        let ed = typ(ed, "가나");
         let ed = keys(ed, "left left left right");
         let p = prompt_of(&ed);
         assert_eq!((p.before.as_str(), p.after.as_str()), ("가", "나"));
@@ -425,15 +425,9 @@ mod tests {
         assert!(ed.buffers().iter().any(|b| b.id() == file));
     }
 
-    fn typ_prompt(ed: Editor, s: &str) -> Editor {
-        s.chars().fold(ed, |ed, c| {
-            prompt_key(ed, Key::plain(Code::Char(c)), Vec::new()).0
-        })
-    }
-
     #[test]
     fn prompt_completion_replaces_whole_input_and_moves_cursor_to_end() {
-        let ed = typ_prompt(keys(Editor::default(), "M-x"), "kill-reg");
+        let ed = typ(keys(Editor::default(), "M-x"), "kill-reg");
         let ed = keys(ed, "C-b");
         let ed = keys(ed, "TAB");
         let p = prompt_of(&ed);

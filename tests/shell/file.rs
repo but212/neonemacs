@@ -1,14 +1,14 @@
 //! Commands that touch files: saving, reverting, opening, and quitting with unsaved changes.
 //! They run against real files in a temporary directory.
 
-use crate::common::{keys, parse_keys, perform_all, text, typ};
+use crate::common::{keys, text, typ};
 use neonemacs::core::Config;
 use neonemacs::core::effect::{Effect, Event, StatTarget};
 use neonemacs::core::request_open;
 use neonemacs::core::step;
 use neonemacs::core::{Backing, FilePath, Setting, Value};
 use neonemacs::core::{Code, Confirm, Editor, Key, Mode, Prefix, Window};
-use neonemacs::shell::file;
+use neonemacs::shell::{RecoveryPolicy, file, perform_all};
 use std::fs;
 use std::path::Path;
 
@@ -19,7 +19,7 @@ fn core_path(path: &Path) -> FilePath {
 fn visit(ed: Editor, path: &Path) -> Editor {
     let path = ed.resolve_path(path.to_str().unwrap());
     let (ed, fx) = request_open(ed, path, None, true, Vec::new());
-    let ed = perform_all(ed, None, fx);
+    let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
     ed.with_window(|w| Window { point: 0, ..w })
 }
 
@@ -251,7 +251,7 @@ fn save_requests_disk_stat_first() {
     let mut ed = typ(ed, "x");
 
     let mut fx: Vec<Effect> = Vec::new();
-    for k in parse_keys("C-x C-s").unwrap() {
+    for k in [Key::ctrl('x'), Key::ctrl('s')] {
         let (next, effects) = step(ed, Event::Key(k));
         ed = next;
         fx.extend(effects);

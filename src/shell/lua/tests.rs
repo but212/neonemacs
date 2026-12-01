@@ -14,12 +14,8 @@ pub(super) fn script(
 use super::*;
 use crate::core::Config;
 use crate::core::effect::Event;
-use crate::shell::test_helpers::handle;
+use crate::shell::test_helpers::{bootstrap, handle};
 use mlua::Table;
-
-fn bootstrap(ed: Editor, lua: &mlua::Lua) -> Editor {
-    crate::shell::lua::bootstrap(ed, lua, &crate::shell::RecoveryPolicy::Disabled)
-}
 
 fn run_source(ed: Editor, lua: &mlua::Lua, name: &str, src: &str) -> (Editor, mlua::Result<()>) {
     crate::shell::run_source(ed, lua, name, src, &crate::shell::RecoveryPolicy::Disabled)
@@ -32,6 +28,56 @@ fn mutate_editor_preserves_cell_on_error() {
     let (ed, res) = script(&lua, ed, r#"bind("C-", "invalid-key")"#);
     assert!(res.is_err());
     assert_eq!(ed.config().metrics().tab.get(), 8);
+}
+
+#[test]
+fn string_reads_release_app_data_before_lua_gc() {
+    use crate::core::{Doc, Setting, Value};
+    use std::{cell::Cell, rc::Rc};
+
+    let payload = "a".repeat(1 << 20);
+    let config = Config::default()
+        .set(Setting::ShellFileName, Value::Str(payload.clone()))
+        .unwrap();
+    let ed = Editor::new(config)
+        .with_current_buffer(|b| b.with_text(Doc::from_bytes(payload.as_bytes())));
+
+    for read in ["buffer.get_text()", r#"get("shell-file-name")"#] {
+        let lua = new_state().unwrap();
+        let attempts = Rc::new(Cell::new(0));
+        let rejected = Rc::new(Cell::new(0));
+        let (calls, failures) = (Rc::clone(&attempts), Rc::clone(&rejected));
+        let mt = lua.create_table().unwrap();
+        mt.set(
+            "__gc",
+            lua.create_function(move |lua, _: Table| {
+                calls.set(calls.get() + 1);
+                if lua.try_set_app_data(true).is_err() {
+                    failures.set(failures.get() + 1);
+                }
+                Ok(())
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        // Only the host installs finalizers. Queue them before the string allocations.
+        let prepare = lua
+            .create_function(move |lua, ()| {
+                lua.gc_collect()?;
+                lua.gc_stop();
+                for _ in 0..5000 {
+                    lua.create_table()?.set_metatable(Some(mt.clone()))?;
+                }
+                lua.gc_restart();
+                Ok(())
+            })
+            .unwrap();
+        lua.globals().set("prepare_gc", prepare).unwrap();
+        let source = format!("prepare_gc(); for i = 1, 10 do assert(#{read} == 2^20) end");
+        script(&lua, ed.clone(), &source).1.unwrap();
+        assert!(attempts.get() > 0, "no finalizers ran for {read}");
+        assert_eq!(rejected.get(), 0, "borrow held during {read}");
+    }
 }
 
 #[test]

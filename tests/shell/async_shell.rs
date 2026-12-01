@@ -1,6 +1,6 @@
 //! C-02, C-03, I-24: Async shell task queue execution without blocking.
 
-use crate::common::{bootstrap, handle_interactive};
+use crate::common::bootstrap;
 use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
 };
@@ -11,7 +11,9 @@ use neonemacs::core::effect::Event;
 use neonemacs::core::parse_key;
 use neonemacs::shell::lua;
 use neonemacs::shell::session::ShellSession;
-use neonemacs::shell::{SessionConfig, ShellOutcome, spawn_shell};
+use neonemacs::shell::{
+    RecoveryPolicy, SessionConfig, ShellOutcome, handle_interactive, spawn_shell,
+};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -41,7 +43,8 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
     let ed = Editor::new(Config::default());
     // Type M-x shell-command RET echo hello RET
     let mx = parse_key("M-x").unwrap();
-    let (mut ed, _) = handle_interactive(ed, None, Event::Key(mx), false);
+    let (mut ed, _) =
+        handle_interactive(ed, None, Event::Key(mx), false, &RecoveryPolicy::Disabled);
 
     for c in "shell-command\n".chars() {
         let code = if c == '\n' {
@@ -54,6 +57,7 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
             None,
             Event::Key(neonemacs::core::Key::plain(code)),
             false,
+            &RecoveryPolicy::Disabled,
         );
         ed = e;
     }
@@ -64,6 +68,7 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
             None,
             Event::Key(neonemacs::core::Key::plain(neonemacs::core::Code::Char(c))),
             false,
+            &RecoveryPolicy::Disabled,
         );
         ed = e;
     }
@@ -74,6 +79,7 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
         None,
         Event::Key(neonemacs::core::Key::plain(neonemacs::core::Code::Enter)),
         false,
+        &RecoveryPolicy::Disabled,
     );
 
     let ShellOutcome::Spawned(task) = outcome else {
@@ -91,7 +97,8 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
 fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
     let ed = Editor::new(Config::default());
     let mx = parse_key("M-x").unwrap();
-    let (mut ed, _) = handle_interactive(ed, None, Event::Key(mx), false);
+    let (mut ed, _) =
+        handle_interactive(ed, None, Event::Key(mx), false, &RecoveryPolicy::Disabled);
 
     for c in "shell-command\n".chars() {
         let code = if c == '\n' {
@@ -104,6 +111,7 @@ fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
             None,
             Event::Key(neonemacs::core::Key::plain(code)),
             false,
+            &RecoveryPolicy::Disabled,
         );
         ed = e;
     }
@@ -114,6 +122,7 @@ fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
             None,
             Event::Key(neonemacs::core::Key::plain(neonemacs::core::Code::Char(c))),
             false,
+            &RecoveryPolicy::Disabled,
         );
         ed = e;
     }
@@ -124,6 +133,7 @@ fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
         None,
         Event::Key(neonemacs::core::Key::plain(neonemacs::core::Code::Enter)),
         true,
+        &RecoveryPolicy::Disabled,
     );
 
     // Must NOT spawn a new task, must return BusyRejected, and format message

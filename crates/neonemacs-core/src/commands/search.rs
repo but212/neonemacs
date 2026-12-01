@@ -1,6 +1,5 @@
 //! Incremental search and interactive query-replace commands (§9).
 
-use crate::config::Toggles;
 use crate::dispatch::answer_char;
 use crate::editor::{
     CANCEL_MESSAGE, Direction, Editor, Isearch, MatchKind, Mode, Prefix, QueryReplace,
@@ -98,7 +97,7 @@ fn isearch_step(ed: Editor, mut s: Isearch, from: usize, wrap: bool) -> (Editor,
         Ok(p) => p,
         Err(e) => return (ed.set_message(format!("Invalid regexp: {e}")), s),
     };
-    let fold = ed.config().toggles().contains(Toggles::CASE_FOLD_SEARCH);
+    let fold = ed.config().case_fold_search();
     let mut wrapped = false;
     let text = ed.buffer().text();
     let mut found = if !wrap && s.direction == Direction::Backward && from <= text.total_bytes() {
@@ -109,7 +108,7 @@ fn isearch_step(ed: Editor, mut s: Isearch, from: usize, wrap: bool) -> (Editor,
     } else {
         find_in_direction(&ed, &pattern, s.direction, from, fold)
     };
-    if found.is_none() && wrap && ed.config().toggles().contains(Toggles::ISEARCH_WRAP) {
+    if found.is_none() && wrap && ed.config().isearch_wrap() {
         let other_end = if s.direction == Direction::Forward {
             0
         } else {
@@ -167,7 +166,7 @@ pub fn start_query_replace(
         Ok(p) => p,
         Err(e) => return (ed, Err(e)),
     };
-    let fold = ed.config().toggles().contains(Toggles::CASE_FOLD_SEARCH);
+    let fold = ed.config().case_fold_search();
     let from = ed.window().point;
     let Some(current) = search::find_forward(ed.buffer().text(), &pattern, from, fold) else {
         return (ed.set_message("No match"), Ok(()));

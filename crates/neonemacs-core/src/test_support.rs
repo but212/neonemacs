@@ -3,6 +3,7 @@
 //! where the shell performs the effects (I-14, I-15).
 
 use crate::Doc;
+use crate::config::Config;
 use crate::dispatch;
 use crate::editor::{BufferId, Editor};
 use crate::effect::{Effect, Effects, Event};
@@ -82,6 +83,13 @@ pub fn text(ed: &Editor) -> String {
     let doc = ed.buffer().text();
     let bytes = crate::doc_range_bytes(doc, 0..doc.total_bytes());
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Creates a default editor whose current buffer holds `s`.
+#[must_use]
+pub fn editor_with(s: &str) -> Editor {
+    Editor::new(Config::default())
+        .with_current_buffer(|b| b.with_text(Doc::from_bytes(s.as_bytes())))
 }
 
 /// Replaces the selected buffer with an unmodified file-backed buffer holding `bytes`.

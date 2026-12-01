@@ -132,8 +132,7 @@ impl InsertSource<'_> {
 #[derive(Debug, Default)]
 pub struct WeaveTreeBuilder {
     slices: Vec<ByteSlice>,
-    pending: [u8; 3],
-    pending_len: usize,
+    pending: Vec<u8>,
 }
 
 impl WeaveTreeBuilder {
@@ -148,37 +147,48 @@ impl WeaveTreeBuilder {
             .expect("cannot allocate document slices")
     }
 
-    fn try_emit_and_buffer_tail(mut self, bytes: &[u8]) -> Result<Self, AllocError> {
-        let keep = trailing_utf8_prefix_len(bytes);
-        let emit_len = bytes.len() - keep;
-        self.slices = try_append_slices(self.slices, &bytes[..emit_len])?;
-        self.pending_len = keep;
-        self.pending[..keep].copy_from_slice(&bytes[emit_len..]);
+    fn try_flush_pending(mut self, keep: usize) -> Result<Self, AllocError> {
+        let emit_len = self.pending.len() - keep;
+        self.slices = try_append_slices(self.slices, &self.pending[..emit_len])?;
+        self.pending.copy_within(emit_len.., 0);
+        self.pending.truncate(keep);
         Ok(self)
     }
 
-    pub fn try_push_bytes(mut self, bytes: &[u8]) -> Result<Self, AllocError> {
-        if bytes.is_empty() {
-            return Ok(self);
-        }
-        let mut rest = bytes;
-        if self.pending_len > 0 {
-            let cont = rest
-                .iter()
-                .take(3)
-                .take_while(|&&b| utf8::is_utf8_cont(b))
-                .count();
-            let mut bridge = [0u8; 6];
-            bridge[..self.pending_len].copy_from_slice(&self.pending[..self.pending_len]);
-            bridge[self.pending_len..self.pending_len + cont].copy_from_slice(&rest[..cont]);
-            let bridge_len = self.pending_len + cont;
-            rest = &rest[cont..];
-            if rest.is_empty() {
-                return self.try_emit_and_buffer_tail(&bridge[..bridge_len]);
+    pub fn try_push_bytes(mut self, mut bytes: &[u8]) -> Result<Self, AllocError> {
+        while !bytes.is_empty() {
+            if self.pending.is_empty() && bytes.len() >= MAX_SLICE_BYTES {
+                let keep = trailing_utf8_prefix_len(bytes);
+                let emit_len = bytes.len() - keep;
+                self.slices = try_append_slices(self.slices, &bytes[..emit_len])?;
+                bytes = &bytes[emit_len..];
+                if bytes.is_empty() {
+                    break;
+                }
             }
-            self.slices = try_append_slices(self.slices, &bridge[..bridge_len])?;
+            let space = MAX_SLICE_BYTES - self.pending.len();
+            let take = bytes.len().min(space);
+            let flush = take == space;
+            // With four input bytes, any incomplete suffix starts in `bytes`. Leave it
+            // there so a flush can empty `pending` and resume direct slicing.
+            let cut = if flush && take >= 4 {
+                take - trailing_utf8_prefix_len(&bytes[..take])
+            } else {
+                take
+            };
+            self.pending.try_reserve(cut).map_err(|_| AllocError)?;
+            self.pending.extend_from_slice(&bytes[..cut]);
+            bytes = &bytes[cut..];
+            if flush {
+                let keep = if take < 4 {
+                    trailing_utf8_prefix_len(&self.pending)
+                } else {
+                    0
+                };
+                self = self.try_flush_pending(keep)?;
+            }
         }
-        self.try_emit_and_buffer_tail(rest)
+        Ok(self)
     }
 
     #[must_use]
@@ -187,7 +197,11 @@ impl WeaveTreeBuilder {
     }
 
     pub fn try_finish(self) -> Result<WeaveTree, AllocError> {
-        let slices = try_append_slices(self.slices, &self.pending[..self.pending_len])?;
+        let slices = if self.pending.is_empty() {
+            self.slices
+        } else {
+            try_append_slices(self.slices, &self.pending)?
+        };
         Ok(WeaveTree {
             root: try_from_slices(slices)?,
         })
@@ -730,3 +744,23 @@ impl PartialEq for WeaveTree {
 }
 
 impl Eq for WeaveTree {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_resumes_direct_slicing_after_a_split_utf8_unit() {
+        let read_size = 4 * MAX_SLICE_BYTES;
+        let text = "가".repeat((2 * read_size + 1) / 3);
+        let (first, second) = text.as_bytes().split_at(read_size);
+        let builder = WeaveTreeBuilder::new().push_bytes(first);
+        assert_eq!(builder.pending.len(), 1);
+
+        let builder = builder.push_bytes(second);
+        assert_eq!(builder.pending, [] as [u8; 0]);
+        let tree = builder.finish();
+        tree.assert_invariants();
+        assert_eq!(tree, WeaveTree::from_bytes(text.as_bytes()));
+    }
+}

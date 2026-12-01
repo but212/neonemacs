@@ -3,7 +3,6 @@
 
 use super::{Buffer, Editor, LastCommand, Window};
 use crate::Unit;
-use crate::config::Toggles;
 use crate::effect::Effects;
 use crate::undo::{Edit, RecordedEdit};
 use crate::width::{column, unit_width};
@@ -157,13 +156,7 @@ impl Editor {
             }
         };
         let at = self.buffer().text().floor_boundary(self.window().point);
-        let (ed, applied, len) = if c == '\t'
-            && self
-                .settings
-                .config
-                .toggles()
-                .contains(Toggles::EXPAND_TABS)
-        {
+        let (ed, applied, len) = if c == '\t' && self.settings.config.expand_tabs() {
             let m = self.settings.config.metrics();
             let col = column(self.buffer().text(), at, m);
             let spaces = unit_width(Unit::Char('\t'), col, m);
@@ -301,12 +294,7 @@ mod tests {
     use crate::Doc;
     use crate::config::Config;
     use crate::keymap::{Code, Key};
-    use crate::test_support::{press, run_command, text};
-
-    fn editor_with(s: &str) -> Editor {
-        Editor::new(Config::default())
-            .with_current_buffer(|b| b.with_text(Doc::from_bytes(s.as_bytes())))
-    }
+    use crate::test_support::{editor_with, press, run_command, text};
 
     fn type_char(ed: Editor, c: char) -> Editor {
         run_command(ed, |e, fx| (e.self_insert(c), fx))

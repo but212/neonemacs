@@ -3,7 +3,6 @@
 //! multi-line syntax state caches for the visible viewport.
 
 use crate::Doc;
-use crate::config::Toggles;
 use crate::editor::{Dir, Editor, Layout, Window};
 use crate::width::{Metrics, column};
 use alloc::vec::Vec;
@@ -75,7 +74,7 @@ pub fn windows_with_areas(ed: &Editor, cols: usize, rows: usize) -> Vec<(Window,
 #[must_use]
 pub fn scroll_with_areas(ed: Editor, cols: usize, rows: usize) -> (Editor, Vec<(Window, Rect)>) {
     let m = ed.config().metrics();
-    let highlight_on = ed.config().toggles().contains(Toggles::SYNTAX_HIGHLIGHT);
+    let highlight_on = ed.config().syntax_highlight();
     let mut scrolled = windows_with_areas(&ed, cols, rows);
     for (window, area) in &mut scrolled {
         *window = scroll_window(ed.buffer_by_id(window.buffer).text(), *window, *area, m);

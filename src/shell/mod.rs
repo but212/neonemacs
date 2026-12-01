@@ -182,44 +182,6 @@ pub fn handle_interactive(
     (ed, outcome)
 }
 
-/// Explicit state machine for the shell's borrowed `Editor` slot (I-21).
-pub(crate) enum EditorSlot {
-    Ready(Box<Editor>),
-    InUse,
-    Poisoned,
-}
-
-impl EditorSlot {
-    #[must_use]
-    pub(crate) fn new(ed: Editor) -> Self {
-        Self::Ready(Box::new(ed))
-    }
-
-    pub(crate) fn take(&mut self) -> Editor {
-        match std::mem::replace(self, Self::InUse) {
-            Self::Ready(ed) => *ed,
-            Self::InUse => panic!("editor is not in the cell (re-entrant borrow, I-21)"),
-            Self::Poisoned => panic!("editor slot poisoned by prior panic"),
-        }
-    }
-
-    pub(crate) fn as_ref(&self) -> &Editor {
-        match self {
-            Self::Ready(ed) => ed,
-            Self::InUse => panic!("editor is not in the cell (I-21)"),
-            Self::Poisoned => panic!("editor slot poisoned by prior panic"),
-        }
-    }
-
-    pub(crate) fn into_editor(self) -> Editor {
-        match self {
-            Self::Ready(ed) => *ed,
-            Self::InUse => panic!("editor is not in the cell (I-21)"),
-            Self::Poisoned => panic!("editor slot poisoned by prior panic"),
-        }
-    }
-}
-
 /// Performs `effects` in order with an explicit recovery probe policy.
 #[must_use]
 pub fn perform_all(
@@ -236,54 +198,39 @@ pub fn perform_all(
 
 fn with_owned_editor<R>(
     ed: Editor,
-    run: impl FnOnce(&Rc<RefCell<EditorSlot>>) -> R,
+    run: impl FnOnce(&Rc<RefCell<Option<Editor>>>) -> R,
 ) -> (Editor, R) {
-    let cell = Rc::new(RefCell::new(EditorSlot::new(ed)));
+    let cell = Rc::new(RefCell::new(Some(ed)));
     let result = run(&cell);
     let ed = Rc::try_unwrap(cell)
         .unwrap_or_else(|_| panic!("editor cell still borrowed after Lua call"))
         .into_inner()
-        .into_editor();
+        .expect("editor is not in the cell (I-21)");
     (ed, result)
 }
 
-/// Runs `f` against the editor in `cell`, putting the returned editor back. The cell is `InUse`
-/// only during this call (I-21), and transitions to `Poisoned` if `f` unwinds.
+/// Runs `f` against the editor in `cell`, putting the returned editor back. The cell is `None`
+/// only during this call (I-21).
 ///
 /// # Panics
-/// Panics if `cell` is `InUse` (violating I-21) or `Poisoned` from a prior panic.
+/// Panics if `cell` is `None` (violating I-21).
 pub(crate) fn with_editor_cell<R>(
-    cell: &RefCell<EditorSlot>,
+    cell: &RefCell<Option<Editor>>,
     f: impl FnOnce(Editor) -> (Editor, R),
 ) -> R {
-    struct PoisonGuard<'a> {
-        cell: &'a RefCell<EditorSlot>,
-        restored: bool,
-    }
-
-    impl Drop for PoisonGuard<'_> {
-        fn drop(&mut self) {
-            if !self.restored {
-                *self.cell.borrow_mut() = EditorSlot::Poisoned;
-            }
-        }
-    }
-
-    let ed = cell.borrow_mut().take();
-    let mut guard = PoisonGuard {
-        cell,
-        restored: false,
-    };
+    let ed = cell
+        .borrow_mut()
+        .take()
+        .expect("editor is not in the cell (re-entrant borrow, I-21)");
     let (ed, out) = f(ed);
-    *cell.borrow_mut() = EditorSlot::Ready(Box::new(ed));
-    guard.restored = true;
+    *cell.borrow_mut() = Some(ed);
     out
 }
 
 /// Performs `effects` against the editor in `cell`. Each event goes back to the core.
 /// No `RefCell` borrow is held while an effect runs (I-21).
 fn perform_effects(
-    cell: &Rc<RefCell<EditorSlot>>,
+    cell: &Rc<RefCell<Option<Editor>>>,
     lua: Option<&Lua>,
     effects: Effects,
     probe: &RecoveryPolicy,
@@ -306,7 +253,7 @@ pub(crate) fn run_source(
     probe: &RecoveryPolicy,
 ) -> (Editor, mlua::Result<()>) {
     with_owned_editor(ed, |cell| {
-        lua::with_api(lua, Rc::clone(cell), probe.clone(), |lua| {
+        lua::with_api(lua, Rc::clone(cell), Rc::new(probe.clone()), |lua| {
             lua.load(source).set_name(name).exec()
         })
     })
@@ -314,7 +261,7 @@ pub(crate) fn run_source(
 
 /// Performs one effect and returns the event that answers it, if any.
 fn perform(
-    cell: &Rc<RefCell<EditorSlot>>,
+    cell: &Rc<RefCell<Option<Editor>>>,
     effect: Effect,
     lua: Option<&Lua>,
     probe: &RecoveryPolicy,
@@ -328,7 +275,7 @@ fn perform(
         Effect::WriteFile { id, path } => {
             let result = {
                 let guard = cell.borrow();
-                let ed = guard.as_ref();
+                let ed = guard.as_ref().expect("editor is not in the cell (I-21)");
                 let buf = ed.buffer_by_id(id);
                 file::save_doc(Path::new(path.as_str()), buf.eol(), buf.text())
                     .map_err(|e| e.to_string())
@@ -375,7 +322,7 @@ fn perform(
         Effect::RunLua { name } => Event::LuaDone(match lua {
             None => Err(format!("No command named {name}")),
             // Nested Lua commands call `call_lua` directly; only dispatch from the core binds the API here.
-            Some(lua) => lua::with_api(lua, Rc::clone(cell), probe.clone(), |lua| {
+            Some(lua) => lua::with_api(lua, Rc::clone(cell), Rc::new(probe.clone()), |lua| {
                 lua::call_lua(lua, &name)
             })
             .map_err(|e| e.to_string()),
@@ -463,7 +410,7 @@ mod tests {
         let ed = Editor::new(Config::default())
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"hi")));
         let id = ed.buffer().id();
-        let cell = Rc::new(RefCell::new(EditorSlot::new(ed)));
+        let cell = Rc::new(RefCell::new(Some(ed)));
         let perform = |effect| super::perform(&cell, effect, None, &RecoveryPolicy::Disabled);
 
         let stat = perform(Effect::StatDisk {
@@ -526,7 +473,7 @@ mod tests {
             &RecoveryPolicy::Disabled,
         );
         result.unwrap();
-        let cell = Rc::new(RefCell::new(EditorSlot::new(ed)));
+        let cell = Rc::new(RefCell::new(Some(ed)));
         let event = perform(
             &cell,
             Effect::RunLua {
@@ -536,7 +483,13 @@ mod tests {
             &RecoveryPolicy::Disabled,
         );
         assert_eq!(event, Some(Event::LuaDone(Ok(()))));
-        assert_eq!(cell.borrow().as_ref().message(), "hi");
+        assert_eq!(
+            cell.borrow()
+                .as_ref()
+                .expect("editor is not in the cell")
+                .message(),
+            "hi"
+        );
     }
 
     #[test]
@@ -647,7 +600,12 @@ mod tests {
                     let context = lua::active_context(lua)?;
                     (Rc::clone(&context.cell), context.probe.clone())
                 };
-                let id = cell.borrow().as_ref().buffer().id();
+                let id = cell
+                    .borrow()
+                    .as_ref()
+                    .expect("editor is not in the cell")
+                    .buffer()
+                    .id();
                 perform_effects(
                     &cell,
                     Some(lua),
@@ -693,27 +651,6 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn with_editor_cell_poisons_slot_on_panic() {
-        use crate::core::Config;
-        let cell = RefCell::new(EditorSlot::new(Editor::new(Config::default())));
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_editor_cell(&cell, |_ed| -> (Editor, ()) { panic!("boom") });
-        }));
-        assert!(res.is_err());
-        assert!(matches!(&*cell.borrow(), EditorSlot::Poisoned));
-
-        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_editor_cell(&cell, |ed| (ed, ()));
-        }));
-        let msg = second
-            .unwrap_err()
-            .downcast_ref::<&str>()
-            .copied()
-            .unwrap_or("");
-        assert!(msg.contains("poisoned"), "unexpected panic message: {msg}");
-    }
 }
 
 #[cfg(test)]
@@ -737,8 +674,8 @@ pub(crate) mod test_helpers {
     }
 
     pub fn keys(mut ed: Editor, s: &str) -> Editor {
-        for tok in s.split_whitespace() {
-            ed = press(ed, parse_key(tok).unwrap());
+        for token in s.split_whitespace() {
+            ed = press(ed, parse_key(token).unwrap());
         }
         ed
     }

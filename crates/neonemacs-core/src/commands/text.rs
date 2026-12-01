@@ -8,8 +8,7 @@ use core::ops::{ControlFlow, Range};
 use crate::effect::Effects;
 use crate::width::unit_width;
 use crate::{
-    Doc, DocBuilder, Edit, Editor, MAX_SLICE_BYTES, SyntaxDef, Unit, doc_range_bytes, line_end,
-    line_start,
+    Doc, DocBuilder, Edit, Editor, SyntaxDef, Unit, doc_range_bytes, line_end, line_start,
 };
 
 // Lua's %s in the bundled text commands: ASCII space and the five ASCII whitespace controls.
@@ -56,41 +55,14 @@ fn paragraph(doc: &Doc, point: usize) -> Option<Range<usize>> {
     Some(start..end)
 }
 
-// Batch words and separators so DocBuilder doesn't allocate a leaf for every fragment.
-#[derive(Default)]
-struct FillOutput {
-    builder: DocBuilder,
-    pending: Vec<u8>,
-}
-
-impl FillOutput {
-    fn push(mut self, mut bytes: &[u8]) -> Self {
-        while !bytes.is_empty() {
-            let take = bytes.len().min(MAX_SLICE_BYTES - self.pending.len());
-            let (head, tail) = bytes.split_at(take);
-            self.pending.extend_from_slice(head);
-            if self.pending.len() == MAX_SLICE_BYTES {
-                self.builder = core::mem::take(&mut self.builder).push_bytes(&self.pending);
-                self.pending.clear();
-            }
-            bytes = tail;
-        }
-        self
-    }
-
-    fn copy(mut self, doc: &Doc, range: Range<usize>) -> Self {
-        let _ = doc
-            .try_for_each_slice(range, |chunk| {
-                self = core::mem::take(&mut self).push(chunk);
-                ControlFlow::<()>::Continue(())
-            })
-            .expect("copied range is on unit boundaries");
-        self
-    }
-
-    fn finish(self) -> Doc {
-        self.builder.push_bytes(&self.pending).finish()
-    }
+fn push_range(mut builder: DocBuilder, doc: &Doc, range: Range<usize>) -> DocBuilder {
+    let _ = doc
+        .try_for_each_slice(range, |chunk| {
+            builder = core::mem::take(&mut builder).push_bytes(chunk);
+            ControlFlow::<()>::Continue(())
+        })
+        .expect("copied range is on unit boundaries");
+    builder
 }
 
 // Bound amplification from repeating an indent or a comment prefix.
@@ -112,11 +84,7 @@ fn fill_with_growth_limit(ed: Editor, growth_limit: usize) -> Editor {
     let indent = range.start..indent_end;
     let indent_width = crate::width::column(doc, indent_end, metrics);
     let mut remaining = range.len().saturating_add(growth_limit) - indent.len();
-    let mut output = FillOutput {
-        builder: DocBuilder::new(),
-        pending: Vec::with_capacity(MAX_SLICE_BYTES),
-    };
-    output = output.copy(doc, indent.clone());
+    let mut builder = push_range(DocBuilder::new(), doc, indent.clone());
     let mut line_width = indent_width;
     let mut line_has_word = false;
     let mut word_start = None;
@@ -133,16 +101,16 @@ fn fill_with_growth_limit(ed: Editor, growth_limit: usize) -> Editor {
             return ControlFlow::Break(());
         };
         remaining = left;
+        let mut out = core::mem::take(&mut builder);
         if wrap {
-            output = core::mem::take(&mut output)
-                .push(b"\n")
-                .copy(doc, indent.clone());
+            out = out.push_bytes(b"\n");
+            out = push_range(out, doc, indent.clone());
             line_width = indent_width;
         } else if line_has_word {
-            output = core::mem::take(&mut output).push(b" ");
+            out = out.push_bytes(b" ");
             line_width += 1;
         }
-        output = core::mem::take(&mut output).copy(doc, start..end);
+        builder = push_range(out, doc, start..end);
         line_width += width;
         line_has_word = true;
         ControlFlow::Continue(())
@@ -166,7 +134,7 @@ fn fill_with_growth_limit(ed: Editor, growth_limit: usize) -> Editor {
     {
         return ed.set_message("Cannot fill paragraph: output growth limit exceeded");
     }
-    let text = output.finish();
+    let text = builder.finish();
     let (ed, applied) = ed.apply(Edit::replace(range.start, range.len(), text));
     if applied.is_some() {
         ed.move_point(range.start)
@@ -398,7 +366,7 @@ pub fn comment_dwim_cmd(ed: Editor, fx: Effects) -> (Editor, Effects) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, Setting, Value};
+    use crate::{Config, MAX_SLICE_BYTES, Setting, Value};
     use alloc::borrow::ToOwned;
     use alloc::vec;
 

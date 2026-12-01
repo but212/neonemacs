@@ -1,6 +1,6 @@
 //! Lua `syntax.register`: declares syntax definitions from Lua.
 
-use super::{active_cell, mutate_editor};
+use super::{active_context, mutate_editor};
 use crate::core::SyntaxDef;
 use mlua::{Lua, Table};
 
@@ -9,7 +9,8 @@ pub(super) fn install_syntax_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
     syntax_table.set(
         "register",
         lua.create_function(|lua, (name, spec): (String, Table)| {
-            let cell = active_cell(lua)?;
+            // Table lookups can invoke Lua metamethods; release the app-data borrow first.
+            let cell = std::rc::Rc::clone(&active_context(lua)?.cell);
             let def = parse_syntax_def(name, &spec)?;
             mutate_editor(&cell, |ed| ed.with_syntax_registry(|reg| reg.register(def)));
             Ok(())
@@ -229,6 +230,30 @@ mod tests {
         assert_eq!(lang_of(ed.syntax_registry(), "query.sql.txt"), Some("sql"));
         assert!(keyword_in(ed.syntax_registry(), "query.sql.txt", "SELECT"));
         assert!(type_in(ed.syntax_registry(), "query.sql.txt", "VARCHAR"));
+    }
+
+    #[test]
+    fn syntax_spec_index_can_set_host_app_data() {
+        let lua = new_state().unwrap();
+        let index = lua
+            .create_function(|lua, (_spec, key): (mlua::Table, String)| {
+                lua.set_app_data(true);
+                if key == "extensions" {
+                    Ok(Some(lua.create_sequence_from(["xyz"])?))
+                } else {
+                    Ok(None)
+                }
+            })
+            .unwrap();
+        lua.globals().set("host_index", index).unwrap();
+        let (ed, result) = script(
+            &lua,
+            Editor::default(),
+            r#"syntax.register("mylang", setmetatable({}, { __index = host_index }))"#,
+        );
+        result.unwrap();
+        assert!(lua.app_data_ref::<bool>().is_some_and(|value| *value));
+        assert_eq!(lang_of(ed.syntax_registry(), "file.xyz"), Some("mylang"));
     }
 
     #[test]

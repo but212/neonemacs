@@ -21,7 +21,7 @@ impl Toggles {
     pub const ISEARCH_WRAP: Self = Self(1 << 3);
     /// A pending prefix key (`C-x-`, `ESC-`) replaces the echo-area message.
     pub const ECHO_PREFIX: Self = Self(1 << 4);
-    /// East Asian ambiguous characters take 2 columns (Lua `ambiguous-width` 2) instead of 1.
+    /// East Asian ambiguous characters take 2 columns instead of 1.
     pub const CJK_AMBIGUOUS: Self = Self(1 << 5);
     pub const DEFAULT: Self = Self(
         Self::CASE_FOLD_SEARCH.0
@@ -156,6 +156,7 @@ pub enum Setting {
 }
 
 impl Setting {
+    /// Returns the flag for a boolean-valued setting.
     #[must_use]
     pub const fn toggle(self) -> Option<Toggles> {
         match self {
@@ -226,9 +227,35 @@ impl Config {
         self.fill_column
     }
 
+    /// Returns the current on/off settings as a bitset.
     #[must_use]
     pub const fn toggles(&self) -> Toggles {
         self.toggles
+    }
+
+    #[must_use]
+    pub const fn expand_tabs(&self) -> bool {
+        self.toggles.contains(Toggles::EXPAND_TABS)
+    }
+
+    #[must_use]
+    pub const fn case_fold_search(&self) -> bool {
+        self.toggles.contains(Toggles::CASE_FOLD_SEARCH)
+    }
+
+    #[must_use]
+    pub const fn syntax_highlight(&self) -> bool {
+        self.toggles.contains(Toggles::SYNTAX_HIGHLIGHT)
+    }
+
+    #[must_use]
+    pub const fn isearch_wrap(&self) -> bool {
+        self.toggles.contains(Toggles::ISEARCH_WRAP)
+    }
+
+    #[must_use]
+    pub const fn echo_prefix(&self) -> bool {
+        self.toggles.contains(Toggles::ECHO_PREFIX)
     }
 
     #[must_use]
@@ -317,53 +344,68 @@ impl Config {
         let name = setting.name();
         let mut next = self.clone();
         if let Some(flag) = setting.toggle() {
-            let Value::Bool(b) = value else {
+            let Value::Bool(on) = value else {
                 return Err(format!("{name} takes a boolean"));
             };
-            next.toggles = next.toggles.with(flag, b);
+            next.toggles = next.toggles.with(flag, on);
             return Ok(next);
         }
-        match (setting, value) {
-            (Setting::FillColumn, Value::Int(n)) => {
-                next.fill_column = bounded(name, n, 1, i64::from(u16::MAX))?;
+        match setting {
+            Setting::FillColumn => {
+                next.fill_column = bounded(name, expect_int(name, value)?, 1, i64::from(u16::MAX))?;
             }
-            (Setting::TabWidth, Value::Int(n)) => {
-                let width: u8 = bounded(name, n, 1, 16)?;
+            Setting::TabWidth => {
+                let width: u8 = bounded(name, expect_int(name, value)?, 1, 16)?;
                 next.tab_width = NonZeroU8::new(width).expect("1..=16 is non-zero");
             }
-            (Setting::MaxFileSize, Value::Int(n)) => {
-                next.max_file_size = bounded(name, n, 1, i64::MAX)?;
+            Setting::MaxFileSize => {
+                next.max_file_size = bounded(name, expect_int(name, value)?, 1, i64::MAX)?;
             }
-            (Setting::UndoLimit, Value::Int(n)) => next.undo_limit = bounded(name, n, 0, i64::MAX)?,
-            (Setting::KillRingMax, Value::Int(n)) => {
-                next.kill_ring_max = bounded(name, n, 1, i64::MAX)?;
+            Setting::UndoLimit => {
+                next.undo_limit = bounded(name, expect_int(name, value)?, 0, i64::MAX)?;
             }
-            (Setting::AmalgamatingUndoLimit, Value::Int(n)) => {
-                next.amalgamating_undo_limit = bounded(name, n, 1, i64::MAX)?;
+            Setting::KillRingMax => {
+                next.kill_ring_max = bounded(name, expect_int(name, value)?, 1, i64::MAX)?;
             }
-            (Setting::AmbiguousWidth, Value::Int(n)) => {
-                let wide = bounded::<u8>(name, n, 1, 2)? == 2;
+            Setting::AmalgamatingUndoLimit => {
+                next.amalgamating_undo_limit =
+                    bounded(name, expect_int(name, value)?, 1, i64::MAX)?;
+            }
+            Setting::AmbiguousWidth => {
+                let wide = bounded::<u8>(name, expect_int(name, value)?, 1, 2)? == 2;
                 next.toggles = next.toggles.with(Toggles::CJK_AMBIGUOUS, wide);
             }
-            (Setting::ShellFileName, Value::Str(s)) => {
-                next.shell.program = non_empty(name, s)?;
+            Setting::ShellFileName => {
+                next.shell.program = non_empty(name, expect_str(name, value)?)?;
             }
-            (Setting::ShellCommandSwitch, Value::Str(s)) => {
-                next.shell.switch = non_empty(name, s)?;
+            Setting::ShellCommandSwitch => {
+                next.shell.switch = non_empty(name, expect_str(name, value)?)?;
             }
-            (Setting::DefaultEol, Value::Str(s)) => {
+            Setting::DefaultEol => {
+                let s = expect_str(name, value)?;
                 next.default_eol = match s.as_str() {
                     "lf" => Eol::Lf,
                     "crlf" => Eol::Crlf,
                     _ => return Err(format!("{name} must be \"lf\" or \"crlf\"")),
                 };
             }
-            (Setting::DefaultEol | Setting::ShellFileName | Setting::ShellCommandSwitch, _) => {
-                return Err(format!("{name} takes a string"));
-            }
-            (_, _) => return Err(format!("{name} takes an integer")),
+            _ => unreachable!("toggle settings handled above"),
         }
         Ok(next)
+    }
+}
+
+fn expect_int(name: &str, value: Value) -> Result<i64, String> {
+    match value {
+        Value::Int(n) => Ok(n),
+        _ => Err(format!("{name} takes an integer")),
+    }
+}
+
+fn expect_str(name: &str, value: Value) -> Result<String, String> {
+    match value {
+        Value::Str(s) => Ok(s),
+        _ => Err(format!("{name} takes a string")),
     }
 }
 
@@ -447,7 +489,7 @@ mod tests {
 
         assert_eq!(c.get(Setting::ExpandTabs), Value::Bool(false));
         let c = c.set(Setting::ExpandTabs, Value::Bool(true)).unwrap();
-        assert!(c.toggles().contains(Toggles::EXPAND_TABS));
+        assert!(c.expand_tabs());
         assert_eq!(
             c.set(Setting::ExpandTabs, Value::Int(1)),
             Err("expand-tabs takes a boolean".to_owned())
@@ -473,6 +515,26 @@ mod tests {
         assert_eq!(
             Setting::parse("nope"),
             Err("unknown setting: nope".to_owned())
+        );
+    }
+
+    #[test]
+    fn toggle_bits_follow_config() {
+        let config = Config::default();
+        assert_eq!(config.toggles(), Toggles::DEFAULT);
+        for &setting in Setting::ALL {
+            if let Value::Bool(default) = config.get(setting) {
+                let flag = setting.toggle().unwrap();
+                let changed = config.set(setting, Value::Bool(!default)).unwrap();
+                assert_eq!(changed.toggles(), Toggles::DEFAULT.with(flag, !default));
+            } else {
+                assert!(setting.toggle().is_none());
+            }
+        }
+        let wide = config.set(Setting::AmbiguousWidth, Value::Int(2)).unwrap();
+        assert_eq!(
+            wide.toggles(),
+            Toggles::DEFAULT.with(Toggles::CJK_AMBIGUOUS, true)
         );
     }
 

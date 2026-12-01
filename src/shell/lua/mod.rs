@@ -40,9 +40,9 @@ const MAX_HOOK_TICKS: usize = 500;
 
 /// Active editor state bound into Lua `app_data` during [`with_api`].
 pub(super) struct LuaContext {
-    pub(super) cell: Rc<RefCell<crate::shell::EditorSlot>>,
+    pub(super) cell: Rc<RefCell<Option<Editor>>>,
     pub(super) depth: Cell<usize>,
-    pub(super) probe: RecoveryPolicy,
+    pub(super) probe: Rc<RecoveryPolicy>,
     hook_ticks: Cell<usize>,
 }
 
@@ -180,17 +180,15 @@ pub(super) fn active_context(lua: &Lua) -> mlua::Result<AppDataRef<'_, LuaContex
         .ok_or_else(|| mlua::Error::RuntimeError("editor API is not active".to_owned()))
 }
 
-pub(super) fn active_cell(lua: &Lua) -> mlua::Result<Rc<RefCell<crate::shell::EditorSlot>>> {
-    active_context(lua).map(|ctx| Rc::clone(&ctx.cell))
-}
-
 /// The editor in `cell`. The cell is full whenever Lua runs (I-21).
-fn editor_ref(cell: &RefCell<crate::shell::EditorSlot>) -> Ref<'_, Editor> {
-    Ref::map(cell.borrow(), crate::shell::EditorSlot::as_ref)
+fn editor_ref(cell: &RefCell<Option<Editor>>) -> Ref<'_, Editor> {
+    Ref::map(cell.borrow(), |opt| {
+        opt.as_ref().expect("editor is not in the cell (I-21)")
+    })
 }
 
 /// Applies an infallible transition `f` to the editor inside `cell`.
-fn mutate_editor(cell: &RefCell<crate::shell::EditorSlot>, f: impl FnOnce(Editor) -> Editor) {
+fn mutate_editor(cell: &RefCell<Option<Editor>>, f: impl FnOnce(Editor) -> Editor) {
     crate::shell::with_editor_cell(cell, |ed| (f(ed), ()));
 }
 
@@ -200,8 +198,8 @@ fn mutate_editor(cell: &RefCell<crate::shell::EditorSlot>, f: impl FnOnce(Editor
 /// Returns `mlua::Error` if publishing the editor API, installing the hook, or executing `body` fails.
 pub(super) fn with_api<R>(
     lua: &Lua,
-    cell: Rc<RefCell<crate::shell::EditorSlot>>,
-    probe: RecoveryPolicy,
+    cell: Rc<RefCell<Option<Editor>>>,
+    probe: Rc<RecoveryPolicy>,
     body: impl FnOnce(&Lua) -> mlua::Result<R>,
 ) -> mlua::Result<R> {
     struct ApiGuard<'a>(&'a Lua);

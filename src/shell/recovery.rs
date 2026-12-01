@@ -5,8 +5,8 @@ mod format;
 use crate::core::effect::{RecoveredFile, RecoveryCleanup, RecoverySnapshotRef};
 use crate::core::{BufferId, Doc, DocBuilder, Eol, EolStreamDecoder, FilePath};
 use crate::shell::{file, registore, xdg_env_path};
-use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, DirBuilder, File, Metadata, OpenOptions};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, DirBuilder, File, OpenOptions};
 use format::{
     MAX_RECOVERY_BODY_BYTES, REC_HEADER_PREFIX_LEN, check_body_size, encode_header,
     encoded_body_len, parse_header_prefix, parse_recovery_header,
@@ -18,7 +18,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -85,12 +84,8 @@ fn open_recovery_directory(dir: &Path, migrate_legacy: bool) -> io::Result<Dir> 
         use cap_std::ambient_authority;
 
         let _ = migrate_legacy;
-        if let (Some(parent), Some(name)) = (entry.parent(), entry.file_name()) {
-            let parent = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
+        if let (Some(parent), Some(name)) = (registore::non_empty_parent(&entry), entry.file_name())
+        {
             Dir::open_ambient_dir(parent, ambient_authority())?.open_dir_nofollow(name)
         } else {
             Dir::open_ambient_dir(entry, ambient_authority())
@@ -265,6 +260,7 @@ fn read_recovery_header(reader: &mut impl Read) -> io::Result<(RecoveryMeta, u64
 /// # Errors
 /// Returns `io::ErrorKind::UnexpectedEof` if truncated, or `io::ErrorKind::InvalidData` if the
 /// magic, header length, or fields are malformed.
+#[doc(hidden)]
 pub fn parse_recovery_file(bytes: &[u8]) -> io::Result<(RecoveryMeta, &[u8])> {
     let (meta, header_len) = read_recovery_header(&mut io::Cursor::new(bytes))?;
     Ok((
@@ -277,6 +273,7 @@ pub fn parse_recovery_file(bytes: &[u8]) -> io::Result<(RecoveryMeta, &[u8])> {
 ///
 /// # Errors
 /// Returns `io::Error` if the snapshot exceeds recovery limits or cannot be persisted.
+#[doc(hidden)]
 pub fn write_recovery_file(dir: &Path, pid: u32, snap: &RecoverySnapshot) -> io::Result<PathBuf> {
     let directory = open_recovery_directory(dir, false)?;
     write_recovery_snapshot(&directory, pid, snap).map(|name| dir.join(name))
@@ -410,13 +407,11 @@ pub(super) fn probe_directory(
     }
 }
 
-fn file_id(metadata: &Metadata) -> [u64; 2] {
-    [metadata.dev(), metadata.ino()]
-}
+use registore::meta_id as file_id;
 
 fn reopen_same_directory(path: &Path, expected: [u64; 2]) -> io::Result<Dir> {
     let dir = open_recovery_directory(path, false)?;
-    if file_id(&dir.dir_metadata()?) != expected {
+    if registore::dir_id(&dir)? != expected {
         return Err(io::Error::other("recovery directory changed"));
     }
     Ok(dir)
@@ -507,7 +502,6 @@ fn remove_matching_snapshot(
 }
 
 fn create_cleanup_stage(dir: &Dir) -> io::Result<(String, Dir)> {
-    static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
     let builder = DirBuilder::new();
     #[cfg(unix)]
     let builder = {
@@ -516,19 +510,20 @@ fn create_cleanup_stage(dir: &Dir) -> io::Result<(String, Dir)> {
         builder.mode(0o700);
         builder
     };
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".cleanup-{pid}-{seq}");
-        match dir.create_dir_with(&name, &builder) {
-            Ok(()) => return dir.open_dir_nofollow(&name).map(|stage| (name, stage)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+    registore::retry_unique_name(
+        |pid, seq| format!(".cleanup-{pid}-{seq}"),
+        |name| {
+            dir.create_dir_with(name, &builder)?;
+            dir.open_dir_nofollow(name)
+        },
+    )
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::other("cannot allocate recovery cleanup directory")
+        } else {
+            e
         }
-    }
-    Err(io::Error::other(
-        "cannot allocate recovery cleanup directory",
-    ))
+    })
 }
 
 fn delete_staged_snapshot(stage: &Dir, path: &Path, expected: [u64; 2]) -> io::Result<()> {

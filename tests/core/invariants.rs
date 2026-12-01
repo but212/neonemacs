@@ -5,6 +5,13 @@ use neonemacs::core::Doc;
 use neonemacs::core::Edit;
 use neonemacs::core::Editor;
 use neonemacs::core::Eol;
+use neonemacs::core::{Key, KeySeq, parse_key_seq};
+
+#[test]
+fn key_sequence_variants_are_public() {
+    assert_eq!(parse_key_seq("C-f"), Ok(KeySeq::Single(Key::ctrl('f'))));
+    assert_eq!(parse_key_seq("C-x C-f"), Ok(KeySeq::CtlX(Key::ctrl('f'))));
+}
 
 #[test]
 fn with_text_clears_stale_undo() {

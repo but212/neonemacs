@@ -1,6 +1,6 @@
 //! Lua `command`, `message`, and `run`: registers Lua commands and runs built-in or Lua commands by name.
 
-use super::{COMMANDS, LuaContext, active_cell, active_context, mutate_editor};
+use super::{COMMANDS, LuaContext, active_context, mutate_editor};
 use crate::core::effect::Event;
 use crate::core::is_builtin;
 use crate::shell::{perform_effects, with_editor_cell};
@@ -19,7 +19,8 @@ pub(super) fn install_command_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
                     "{name} is a built-in command"
                 )));
             }
-            let cell = active_cell(lua)?;
+            // Table writes can invoke Lua metamethods; release the app-data borrow first.
+            let cell = Rc::clone(&active_context(lua)?.cell);
             lua.named_registry_value::<Table>(COMMANDS)?
                 .set(name.clone(), f)?;
             mutate_editor(&cell, |ed| ed.register_command(&name));
@@ -29,8 +30,8 @@ pub(super) fn install_command_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
     g.set(
         "message",
         lua.create_function(|lua, msg: String| {
-            let cell = active_cell(lua)?;
-            mutate_editor(&cell, |ed| ed.set_message(msg));
+            let ctx = active_context(lua)?;
+            mutate_editor(&ctx.cell, |ed| ed.set_message(msg));
             Ok(())
         })?,
     )?;
@@ -47,7 +48,7 @@ pub(super) fn install_command_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
                 ctx.depth.set(ctx.depth.get() + 1);
                 (
                     Rc::clone(&ctx.cell),
-                    is_builtin(&name).then(|| ctx.probe.clone()),
+                    is_builtin(&name).then(|| Rc::clone(&ctx.probe)),
                 )
             };
             let result = if let Some(probe) = probe {
@@ -81,6 +82,7 @@ pub fn call_lua(lua: &Lua, name: &str) -> mlua::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::COMMANDS;
     use crate::core::Config;
     use crate::core::Editor;
     use crate::core::effect::Event;
@@ -91,6 +93,7 @@ mod tests {
     use crate::shell::lua::tests::script;
     use crate::shell::perform_all;
     use crate::shell::test_helpers::{bootstrap, handle};
+    use mlua::{Function, Table};
     use std::fs;
 
     #[test]
@@ -108,6 +111,31 @@ mod tests {
         assert!(result.is_err());
         let (_, result) = script(&lua, ed, r#"run("nope")"#);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn command_registry_newindex_can_set_host_app_data() {
+        let lua = new_state().unwrap();
+        let commands: Table = lua.named_registry_value(COMMANDS).unwrap();
+        let metatable = lua.create_table().unwrap();
+        let newindex = lua
+            .create_function(|lua, (table, key, value): (Table, String, Function)| {
+                lua.set_app_data(true);
+                table.raw_set(key, value)
+            })
+            .unwrap();
+        metatable.raw_set("__newindex", newindex).unwrap();
+        commands.set_metatable(Some(metatable)).unwrap();
+
+        let (ed, result) = script(
+            &lua,
+            Editor::default(),
+            r#"command("test-command", function() message("registered") end)"#,
+        );
+        result.unwrap();
+        assert!(lua.app_data_ref::<bool>().is_some_and(|value| *value));
+        let ed = handle(ed, Some(&lua), Event::Run("test-command".to_owned()));
+        assert_eq!(ed.message(), "registered");
     }
 
     #[test]

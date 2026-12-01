@@ -1,6 +1,6 @@
 //! Lua `buffer` table: reads and edits the selected buffer from Lua.
 
-use super::{active_cell, editor_ref, mutate_editor};
+use super::{active_context, editor_ref, mutate_editor};
 use mlua::{Lua, Table};
 use neonemacs_core::{line_end, line_start, word_range};
 
@@ -10,31 +10,32 @@ pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
     buffer_table.set(
         "point",
         lua.create_function(|lua, ()| {
-            let cell = active_cell(lua)?;
-            Ok(editor_ref(&cell).window().point)
+            let ctx = active_context(lua)?;
+            Ok(editor_ref(&ctx.cell).window().point)
         })?,
     )?;
     buffer_table.set(
         "set_point",
         lua.create_function(|lua, pos: usize| {
-            let cell = active_cell(lua)?;
-            mutate_editor(&cell, |ed| ed.move_point(pos));
+            let ctx = active_context(lua)?;
+            mutate_editor(&ctx.cell, |ed| ed.move_point(pos));
             Ok(())
         })?,
     )?;
     buffer_table.set(
         "len",
         lua.create_function(|lua, ()| {
-            let cell = active_cell(lua)?;
-            Ok(editor_ref(&cell).buffer().text().total_bytes())
+            let ctx = active_context(lua)?;
+            Ok(editor_ref(&ctx.cell).buffer().text().total_bytes())
         })?,
     )?;
     buffer_table.set(
         "get_text",
         lua.create_function(|lua, (start, end): (Option<usize>, Option<usize>)| {
-            let cell = active_cell(lua)?;
+            // Lua string allocation can run GC callbacks that need app-data access.
             let bytes = {
-                let ed = editor_ref(&cell);
+                let ctx = active_context(lua)?;
+                let ed = editor_ref(&ctx.cell);
                 neonemacs_core::doc_range_bytes(
                     ed.buffer().text(),
                     start.unwrap_or(0)..end.unwrap_or(usize::MAX),
@@ -46,30 +47,30 @@ pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
     buffer_table.set(
         "line_start",
         lua.create_function(|lua, pos: usize| {
-            let cell = active_cell(lua)?;
-            Ok(line_start(editor_ref(&cell).buffer().text(), pos))
+            let ctx = active_context(lua)?;
+            Ok(line_start(editor_ref(&ctx.cell).buffer().text(), pos))
         })?,
     )?;
     buffer_table.set(
         "line_end",
         lua.create_function(|lua, pos: usize| {
-            let cell = active_cell(lua)?;
-            Ok(line_end(editor_ref(&cell).buffer().text(), pos))
+            let ctx = active_context(lua)?;
+            Ok(line_end(editor_ref(&ctx.cell).buffer().text(), pos))
         })?,
     )?;
     buffer_table.set(
         "word_range",
         lua.create_function(|lua, (pos, backward): (usize, bool)| {
-            let cell = active_cell(lua)?;
-            let word = word_range(editor_ref(&cell).buffer().text(), pos, backward);
+            let ctx = active_context(lua)?;
+            let word = word_range(editor_ref(&ctx.cell).buffer().text(), pos, backward);
             Ok(word.map_or((None, None), |(start, end)| (Some(start), Some(end))))
         })?,
     )?;
     buffer_table.set(
         "width",
         lua.create_function(|lua, s: mlua::LuaString| {
-            let cell = active_cell(lua)?;
-            let m = editor_ref(&cell).config().metrics();
+            let ctx = active_context(lua)?;
+            let m = editor_ref(&ctx.cell).config().metrics();
             let bytes = s.as_bytes();
             Ok(crate::core::width::bytes_width(&bytes, m))
         })?,
@@ -77,57 +78,58 @@ pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
     buffer_table.set(
         "insert",
         lua.create_function(|lua, (pos, text): (usize, mlua::LuaString)| {
-            let cell = active_cell(lua)?;
+            let ctx = active_context(lua)?;
             let bytes = text.as_bytes();
-            mutate_editor(&cell, |ed| ed.insert_at(pos, &bytes));
+            mutate_editor(&ctx.cell, |ed| ed.insert_at(pos, &bytes));
             Ok(())
         })?,
     )?;
     buffer_table.set(
         "delete",
         lua.create_function(|lua, (start, end): (usize, usize)| {
-            let cell = active_cell(lua)?;
-            mutate_editor(&cell, |ed| ed.delete_only(start, end));
+            let ctx = active_context(lua)?;
+            mutate_editor(&ctx.cell, |ed| ed.delete_only(start, end));
             Ok(())
         })?,
     )?;
     buffer_table.set(
         "kill",
         lua.create_function(|lua, (start, end): (usize, usize)| {
-            let cell = active_cell(lua)?;
-            mutate_editor(&cell, |ed| ed.kill_range(start, end));
+            let ctx = active_context(lua)?;
+            mutate_editor(&ctx.cell, |ed| ed.kill_range(start, end));
             Ok(())
         })?,
     )?;
     buffer_table.set(
         "replace",
         lua.create_function(|lua, (start, end, text): (usize, usize, mlua::LuaString)| {
-            let cell = active_cell(lua)?;
+            let ctx = active_context(lua)?;
             let bytes = text.as_bytes();
-            let applied =
-                crate::shell::with_editor_cell(&cell, |ed| ed.replace_range(start, end, &bytes));
+            let applied = crate::shell::with_editor_cell(&ctx.cell, |ed| {
+                ed.replace_range(start, end, &bytes)
+            });
             Ok(applied)
         })?,
     )?;
     buffer_table.set(
         "mark",
         lua.create_function(|lua, ()| {
-            let cell = active_cell(lua)?;
-            Ok(editor_ref(&cell).buffer().mark())
+            let ctx = active_context(lua)?;
+            Ok(editor_ref(&ctx.cell).buffer().mark())
         })?,
     )?;
     buffer_table.set(
         "mark_active",
         lua.create_function(|lua, ()| {
-            let cell = active_cell(lua)?;
-            Ok(editor_ref(&cell).buffer().mark_active())
+            let ctx = active_context(lua)?;
+            Ok(editor_ref(&ctx.cell).buffer().mark_active())
         })?,
     )?;
     buffer_table.set(
         "set_mark",
         lua.create_function(|lua, pos: Option<usize>| {
-            let cell = active_cell(lua)?;
-            mutate_editor(&cell, |ed| ed.with_current_buffer(|b| b.set_mark(pos)));
+            let ctx = active_context(lua)?;
+            mutate_editor(&ctx.cell, |ed| ed.with_current_buffer(|b| b.set_mark(pos)));
             Ok(())
         })?,
     )?;

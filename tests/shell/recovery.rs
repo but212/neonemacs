@@ -1,4 +1,4 @@
-use crate::common::{bootstrap, open_files_with_recovery_dir, private_tempdir};
+use crate::common::{bootstrap, private_tempdir};
 use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
 };
@@ -173,7 +173,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
 
     let lua = lua::new_state().unwrap();
     let ed = bootstrap(Editor::new(Config::default()), &lua);
-    let ed = open_files_with_recovery_dir(
+    let ed = neonemacs::shell::startup::open_files(
         ed,
         Some(&lua),
         &[
@@ -186,7 +186,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
                 line: None,
             },
         ],
-        rec_dir,
+        &RecoveryPolicy::explicit(rec_dir.to_owned()),
     );
     assert!(matches!(ed.mode(), Mode::Confirm { .. }));
     assert!(ed.message().contains("crash_a.txt"));
@@ -241,14 +241,14 @@ fn recovery_confirmation_keeps_snapshot_in_replaced_directory_and_reports_it() {
     };
     let original = write_recovery_file(rec_dir.path(), 0, &snap).unwrap();
     let lua = lua::new_state().unwrap();
-    let ed = open_files_with_recovery_dir(
+    let ed = neonemacs::shell::startup::open_files(
         bootstrap(Editor::default(), &lua),
         Some(&lua),
         &[FileArg {
             path: target,
             line: None,
         }],
-        rec_dir.path(),
+        &RecoveryPolicy::explicit(rec_dir.path().to_owned()),
     );
     assert!(matches!(ed.mode(), Mode::Confirm { .. }));
 

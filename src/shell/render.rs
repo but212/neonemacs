@@ -1,13 +1,13 @@
 //! Terminal screen cell-grid assembly (§5, §11, A5).
 //! `scroll` lives in `neonemacs_core::render`; this module assembles styled cells into a
-//! reusable flat grid (`render_into`) or a standalone `Frame` (`frame`).
+//! reusable flat grid (`render_windows_into`).
 
 #[cfg(test)]
 use crate::core::render::windows_with_areas;
 use crate::core::render::{HUGE_FILE_SYNTAX_BYTES, Rect};
 use crate::core::width::{Metrics, column, pos_and_column, unit_width};
 use crate::core::{
-    Buffer, Doc, Editor, LexState, Mode, Prefix, SyntaxDef, Toggles, TokenKind, Unit, Window,
+    Buffer, Doc, Editor, LexState, Mode, Prefix, SyntaxDef, TokenKind, Unit, Window,
     highlight_line, highlight_line_with_state, line_at, unit_char,
 };
 
@@ -191,25 +191,25 @@ pub(crate) struct Frame {
 
 #[cfg(test)]
 impl Frame {
+    /// Returns the row at `y`, or an empty slice if the frame has zero columns.
+    ///
+    /// # Panics
+    /// Panics if a nonzero-width frame has no row at `y`.
     #[must_use]
     pub fn row(&self, y: usize) -> &[Cell] {
         if self.cols == 0 {
             return &[];
         }
-        let start = y * self.cols;
-        &self.cells[start..start + self.cols]
-    }
-
-    pub fn rows(&self) -> impl Iterator<Item = &[Cell]> {
-        let step = self.cols.max(1);
         self.cells
-            .chunks_exact(step)
-            .take(if self.cols == 0 { 0 } else { usize::MAX })
+            .chunks_exact(self.cols)
+            .nth(y)
+            .expect("frame row index out of bounds")
     }
 
     #[must_use]
-    pub fn row_strings(&self) -> Vec<String> {
-        self.rows()
+    fn row_strings(&self) -> Vec<String> {
+        self.cells
+            .chunks_exact(self.cols.max(1))
             .map(|row| row.iter().map(|c| c.glyph.as_str()).collect::<String>())
             .collect()
     }
@@ -259,8 +259,7 @@ pub fn render_windows_into(
         let buf = ed.buffer_by_id(w.buffer);
         let syntax = ed
             .config()
-            .toggles()
-            .contains(Toggles::SYNTAX_HIGHLIGHT)
+            .syntax_highlight()
             .then(|| ed.syntax_registry().find_by_filename(buf.name()))
             .flatten();
         let marks = if i == ed.windows().selected() {
@@ -301,10 +300,10 @@ pub fn render_windows_into(
             }
             Mode::Normal {
                 prefix: Prefix::CtlX,
-            } if ed.config().toggles().contains(Toggles::ECHO_PREFIX) => "C-x-",
+            } if ed.config().echo_prefix() => "C-x-",
             Mode::Normal {
                 prefix: Prefix::Meta,
-            } if ed.config().toggles().contains(Toggles::ECHO_PREFIX) => "ESC-",
+            } if ed.config().echo_prefix() => "ESC-",
             _ => ed.message(),
         };
         let start = (rows - 1) * cols;
@@ -674,6 +673,13 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "frame row index out of bounds")]
+    fn frame_row_rejects_an_index_that_would_wrap_to_zero() {
+        let f = frame(&Editor::default(), 4, 4);
+        let _ = f.row(1usize << (usize::BITS - 2));
+    }
+
+    #[test]
     fn the_active_region_is_reversed_and_only_it() {
         let ed = set_mark(keys(typ(Editor::new(Config::default()), "abc def"), "C-a"));
         let ed = ed.with_window(|w| Window { point: 4, ..w });
@@ -692,7 +698,7 @@ mod tests {
         let ed = set_mark(keys(typ(Editor::new(Config::default()), "abc def"), "C-a"));
         let ed = keys(ed, "C-g");
         let f = drawn(ed, 10, 4);
-        assert!(f.rows().flatten().all(|c| !c.reverse));
+        assert!(f.cells.iter().all(|c| !c.reverse));
     }
 
     fn cells_of(s: &str, left: usize, width: usize) -> Vec<String> {
