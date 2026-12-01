@@ -17,7 +17,7 @@ pub enum DiskState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilePath(String);
 
-fn is_sep(b: u8) -> bool {
+const fn is_sep(b: u8) -> bool {
     b == b'/' || b == b'\\'
 }
 

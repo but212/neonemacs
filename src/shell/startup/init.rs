@@ -103,7 +103,7 @@ fn scratch_takes_default_eol(ed: Editor) -> Editor {
 }
 
 #[derive(Debug)]
-pub(crate) enum ConfigureError {
+pub enum ConfigureError {
     Bootstrap(mlua::Error),
     Rejected(String),
 }
@@ -118,7 +118,7 @@ impl ConfigureError {
 }
 
 /// Builds an isolated candidate. A rejected source returns its diagnostic, not a fallback (I-54).
-pub(crate) fn configure(
+pub fn configure(
     cwd: &Path,
     source: InitSource,
     probe: &RecoveryPolicy,
@@ -138,7 +138,7 @@ pub(crate) fn configure(
 ///
 /// # Errors
 /// Returns `mlua::Error` if a Lua state cannot be created.
-pub(crate) fn start(
+pub fn start(
     cwd: &Path,
     source: InitSource,
     probe: &RecoveryPolicy,

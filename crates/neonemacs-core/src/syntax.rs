@@ -199,7 +199,7 @@ impl SyntaxDef {
     }
 
     #[must_use]
-    pub fn with_raw_strings(mut self, enabled: bool) -> Self {
+    pub const fn with_raw_strings(mut self, enabled: bool) -> Self {
         self.raw_strings = enabled;
         self
     }
@@ -211,7 +211,7 @@ impl SyntaxDef {
     }
 
     #[must_use]
-    pub fn with_single_quote_char_only(mut self, enabled: bool) -> Self {
+    pub const fn with_single_quote_char_only(mut self, enabled: bool) -> Self {
         self.single_quote_char_only = enabled;
         self
     }
@@ -302,6 +302,7 @@ use core::ops::{ControlFlow, Range};
 use crate::Doc;
 
 /// Returns one token per byte of `range` after clamping to the document length.
+///
 /// Reads complete units at the range edges without returning their extra tokens.
 /// The lexer borrows the input bytes when they reside within a single `ByteSlice`.
 #[must_use]

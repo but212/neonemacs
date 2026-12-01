@@ -162,7 +162,7 @@ pub struct Isearch {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SearchProgress {
+pub enum SearchProgress {
     Anchor(usize),
     Hit(usize, usize),
     /// A repeat missed, but another forward repeat still needs to advance past this point.

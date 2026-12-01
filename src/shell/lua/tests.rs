@@ -713,7 +713,7 @@ fn word_navigation_does_not_copy_a_long_line_into_lua() {
     use crate::core::Doc;
 
     let lua = new_state().unwrap();
-    let mut bytes = "hello ".as_bytes().to_vec();
+    let mut bytes = b"hello ".to_vec();
     bytes.resize(17 * 1024 * 1024, b' ');
     bytes.push(0xFF); // Raw bytes separate words, like punctuation.
     bytes.extend_from_slice("끝".as_bytes());

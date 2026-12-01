@@ -113,7 +113,7 @@ impl RecoveryPolicy {
 
     /// Creates a policy targeting `path` without migrating legacy recovery files.
     #[must_use]
-    pub fn explicit(path: PathBuf) -> Self {
+    pub const fn explicit(path: PathBuf) -> Self {
         Self::Dir {
             path,
             migrate_legacy: false,
@@ -723,27 +723,27 @@ pub(crate) mod test_helpers {
     use crate::core::{Code, Editor, Key, doc_range_bytes, parse_key, parse_key_seq, step};
     use mlua::Lua;
 
-    pub(crate) fn bootstrap(ed: Editor, lua: &Lua) -> Editor {
+    pub fn bootstrap(ed: Editor, lua: &Lua) -> Editor {
         super::lua::bootstrap(ed, lua, &RecoveryPolicy::Disabled)
     }
 
-    pub(crate) fn handle(ed: Editor, lua: Option<&Lua>, event: Event) -> Editor {
+    pub fn handle(ed: Editor, lua: Option<&Lua>, event: Event) -> Editor {
         let (ed, effects) = step(ed, event);
         perform_all(ed, lua, effects, &RecoveryPolicy::Disabled)
     }
 
-    pub(crate) fn press(ed: Editor, key: Key) -> Editor {
+    pub fn press(ed: Editor, key: Key) -> Editor {
         handle(ed, None, Event::Key(key))
     }
 
-    pub(crate) fn keys(mut ed: Editor, s: &str) -> Editor {
+    pub fn keys(mut ed: Editor, s: &str) -> Editor {
         for tok in s.split_whitespace() {
             ed = press(ed, parse_key(tok).unwrap());
         }
         ed
     }
 
-    pub(crate) fn typ(mut ed: Editor, s: &str) -> Editor {
+    pub fn typ(mut ed: Editor, s: &str) -> Editor {
         for c in s.chars() {
             let code = if c == '\n' {
                 Code::Enter
@@ -755,12 +755,12 @@ pub(crate) mod test_helpers {
         ed
     }
 
-    pub(crate) fn text(ed: &Editor) -> String {
+    pub fn text(ed: &Editor) -> String {
         let doc = ed.buffer().text();
         String::from_utf8_lossy(&doc_range_bytes(doc, 0..doc.total_bytes())).into_owned()
     }
 
-    pub(crate) fn bound(ed: &Editor, keys: &str) -> Option<String> {
+    pub fn bound(ed: &Editor, keys: &str) -> Option<String> {
         ed.keymap()
             .lookup(&parse_key_seq(keys).unwrap())
             .map(str::to_owned)

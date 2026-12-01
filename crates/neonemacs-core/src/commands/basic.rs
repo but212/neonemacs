@@ -7,19 +7,19 @@ use crate::window::WindowManager;
 use crate::{Doc, line_end, line_start};
 
 /// Helper for region lookup on `Editor`.
-pub(crate) fn region(ed: &Editor) -> Option<(usize, usize)> {
+pub fn region(ed: &Editor) -> Option<(usize, usize)> {
     ed.buffer()
         .mark()
         .map(|m| (ed.window().point.min(m), ed.window().point.max(m)))
 }
 
-pub(crate) fn forward_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn forward_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let p = ed.window().point;
     let next = ed.buffer().text().next_boundary(p);
     (ed.move_point(next), fx)
 }
 
-pub(crate) fn backward_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn backward_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let p = ed.window().point;
     let prev = if p > 0 {
         ed.buffer().text().prev_boundary(p)
@@ -29,21 +29,21 @@ pub(crate) fn backward_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (ed.move_point(prev), fx)
 }
 
-pub(crate) fn move_beginning_of_line(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn move_beginning_of_line(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let start = line_start(ed.buffer().text(), ed.window().point);
     (ed.move_point(start), fx)
 }
 
-pub(crate) fn move_end_of_line(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn move_end_of_line(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let end = line_end(ed.buffer().text(), ed.window().point);
     (ed.move_point(end), fx)
 }
 
-pub(crate) fn next_line(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn next_line(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (vertical(ed, true), fx)
 }
 
-pub(crate) fn previous_line(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn previous_line(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (vertical(ed, false), fx)
 }
 
@@ -83,7 +83,7 @@ fn vertical(ed: Editor, down: bool) -> Editor {
 }
 
 /// `recenter` (C-l): puts the line holding point on the middle row. Text and point are unchanged.
-pub(crate) fn recenter(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn recenter(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let half = (ed.window().height as usize) / 2;
     let text = ed.buffer().text();
     let line = crate::line_at(text, ed.window().point);
@@ -93,7 +93,7 @@ pub(crate) fn recenter(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (ed.with_window(|w| Window { top, ..w }), fx)
 }
 
-pub(crate) fn set_mark_command(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn set_mark_command(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let p = ed.window().point;
     let ed = ed
         .with_current_buffer(|b| b.set_mark(Some(p)))
@@ -101,7 +101,7 @@ pub(crate) fn set_mark_command(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (ed, fx)
 }
 
-pub(crate) fn delete_backward_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn delete_backward_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let p = ed.window().point;
     if p == 0 {
         return (ed, fx);
@@ -110,7 +110,7 @@ pub(crate) fn delete_backward_char(ed: Editor, fx: Effects) -> (Editor, Effects)
     (ed.delete_only(start, p), fx)
 }
 
-pub(crate) fn delete_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn delete_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let p = ed.window().point;
     let text = ed.buffer().text();
     if p >= text.total_bytes() {
@@ -131,7 +131,7 @@ fn with_region(
     f(ed, fx, start, end)
 }
 
-pub(crate) fn kill_region(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn kill_region(ed: Editor, fx: Effects) -> (Editor, Effects) {
     with_region(ed, fx, |ed, fx, start, end| {
         if start >= end {
             return (ed, fx);
@@ -145,7 +145,7 @@ pub(crate) fn kill_region(ed: Editor, fx: Effects) -> (Editor, Effects) {
     })
 }
 
-pub(crate) fn kill_ring_save(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn kill_ring_save(ed: Editor, fx: Effects) -> (Editor, Effects) {
     with_region(ed, fx, |ed, fx, start, end| {
         let text = ed.buffer().text();
         let start = text.floor_boundary(start);
@@ -159,7 +159,7 @@ pub(crate) fn kill_ring_save(ed: Editor, fx: Effects) -> (Editor, Effects) {
     })
 }
 
-pub(crate) fn yank(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn yank(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let Some(doc) = ed.kill_ring().last().cloned() else {
         return (ed.set_message("Kill ring is empty"), fx);
     };
@@ -178,7 +178,7 @@ pub(crate) fn yank(ed: Editor, fx: Effects) -> (Editor, Effects) {
 }
 
 /// Replaces the last yank with the previous kill-ring entry. Valid only right after `yank`.
-pub(crate) fn yank_pop(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn yank_pop(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let LastCommand::Yank { start, end } = ed.prev() else {
         return (ed.set_message("Previous command was not a yank"), fx);
     };
@@ -210,7 +210,7 @@ pub(crate) fn yank_pop(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (ed, fx)
 }
 
-pub(crate) fn view_mode(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn view_mode(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let on = !ed.buffer().view_only();
     let ed = ed.with_current_buffer(|b| b.set_view_only(on));
     let ed = ed.set_message(if on { "View mode on" } else { "View mode off" });
@@ -218,15 +218,15 @@ pub(crate) fn view_mode(ed: Editor, fx: Effects) -> (Editor, Effects) {
 }
 
 /// Replaces the selected leaf with a split of two windows that show the same buffer.
-pub(crate) fn split(ed: Editor, dir: Dir) -> Editor {
+pub fn split(ed: Editor, dir: Dir) -> Editor {
     ed.with_windows(|wm| wm.split(dir))
 }
 
-pub(crate) fn other_window(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn other_window(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (ed.with_windows(WindowManager::next_window), fx)
 }
 
-pub(crate) fn delete_other_windows(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn delete_other_windows(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (ed.with_windows(WindowManager::delete_other_windows), fx)
 }
 

@@ -18,7 +18,7 @@ use crate::file::{Backing, FilePath};
 use crate::keymap::{KeyAliases, Keymap};
 use crate::syntax::SyntaxRegistry;
 use crate::window::WindowManager;
-pub(crate) use interaction::SearchProgress;
+pub use interaction::SearchProgress;
 pub use interaction::{
     Confirm, Direction, Isearch, LastCommand, MatchKind, Mode, Prefix, Prompt, Purpose,
     QueryReplace,

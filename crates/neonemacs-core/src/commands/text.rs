@@ -13,7 +13,7 @@ use crate::{
 };
 
 // Lua's %s in the bundled text commands: ASCII space and the five ASCII whitespace controls.
-fn space(byte: u8) -> bool {
+const fn space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t'..=b'\r')
 }
 
@@ -288,7 +288,7 @@ fn comment_with_growth_limit(ed: Editor, growth_limit: usize) -> Editor {
     }
 }
 
-fn is_word_unit(unit: Unit) -> bool {
+const fn is_word_unit(unit: Unit) -> bool {
     let Unit::Char(ch) = unit else { return false };
     if ch.is_ascii() {
         return ch.is_ascii_alphanumeric() || ch == '_';
@@ -372,23 +372,23 @@ fn transform_word_case(ed: Editor, mode: CaseMode) -> Editor {
     }
 }
 
-pub(crate) fn upcase_word(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn upcase_word(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (transform_word_case(ed, CaseMode::Up), fx)
 }
 
-pub(crate) fn downcase_word(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn downcase_word(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (transform_word_case(ed, CaseMode::Down), fx)
 }
 
-pub(crate) fn capitalize_word(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn capitalize_word(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (transform_word_case(ed, CaseMode::Cap), fx)
 }
 
-pub(crate) fn fill_paragraph_cmd(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn fill_paragraph_cmd(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (fill_with_growth_limit(ed, MAX_TEXT_EDIT_GROWTH_BYTES), fx)
 }
 
-pub(crate) fn comment_dwim_cmd(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn comment_dwim_cmd(ed: Editor, fx: Effects) -> (Editor, Effects) {
     (
         comment_with_growth_limit(ed, MAX_TEXT_EDIT_GROWTH_BYTES),
         fx,

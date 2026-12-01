@@ -263,7 +263,7 @@ impl Config {
 
     /// Tab stops and character widths for laying out text.
     #[must_use]
-    pub fn metrics(&self) -> Metrics {
+    pub const fn metrics(&self) -> Metrics {
         Metrics::new(
             self.tab_width,
             self.toggles.contains(Toggles::CJK_AMBIGUOUS),

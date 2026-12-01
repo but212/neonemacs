@@ -14,7 +14,7 @@ use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
 
-pub(crate) fn start_isearch(ed: Editor, direction: Direction, kind: MatchKind) -> Editor {
+pub fn start_isearch(ed: Editor, direction: Direction, kind: MatchKind) -> Editor {
     let origin = ed.window().point;
     ed.set_mode(Mode::Isearch(Isearch {
         direction,

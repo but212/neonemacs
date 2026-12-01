@@ -127,7 +127,7 @@ pub fn parse_single_char(s: &str) -> Option<char> {
 /// # Errors
 /// Returns an error message if any token cannot be recognized as a valid key.
 #[cfg(test)]
-pub(crate) fn parse_keys(s: &str) -> Result<Vec<Key>, String> {
+pub fn parse_keys(s: &str) -> Result<Vec<Key>, String> {
     s.split_whitespace().map(parse_key).collect()
 }
 
@@ -221,7 +221,7 @@ pub fn parse_key(tok: &str) -> Result<Key, String> {
     Ok(key)
 }
 
-fn make_key(c: char, ctrl: bool, meta: bool) -> Key {
+const fn make_key(c: char, ctrl: bool, meta: bool) -> Key {
     let base = if ctrl {
         Key::ctrl(c)
     } else {

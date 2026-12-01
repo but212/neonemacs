@@ -38,7 +38,7 @@ const MAX_FANOUT: usize = 32;
 const MIN_FANOUT: usize = MAX_FANOUT / 2;
 
 #[derive(Clone, Debug)]
-pub(crate) struct ByteSlice {
+pub struct ByteSlice {
     buf: Arc<Vec<u8>>,
     line_breaks: usize,
     start: u16,
@@ -71,7 +71,7 @@ impl ByteSlice {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ChildEntry {
+pub struct ChildEntry {
     node: Arc<SliceNode>,
     bytes: usize,
     backing_bytes: usize,
@@ -79,15 +79,15 @@ pub(crate) struct ChildEntry {
 }
 
 impl ChildEntry {
-    pub(crate) fn bytes(&self) -> usize {
+    pub(crate) const fn bytes(&self) -> usize {
         self.bytes
     }
 
-    pub(crate) fn backing_bytes(&self) -> usize {
+    pub(crate) const fn backing_bytes(&self) -> usize {
         self.backing_bytes
     }
 
-    pub(crate) fn line_breaks(&self) -> usize {
+    pub(crate) const fn line_breaks(&self) -> usize {
         self.line_breaks
     }
 
@@ -102,7 +102,7 @@ enum SliceNode {
     Leaf { slices: Vec<ByteSlice> },
 }
 
-pub(crate) fn try_append_slices(
+pub fn try_append_slices(
     mut slices: Vec<ByteSlice>,
     bytes: &[u8],
 ) -> Result<Vec<ByteSlice>, AllocError> {
@@ -165,17 +165,17 @@ fn try_summarize_internal(children: Vec<ChildEntry>) -> Result<ChildEntry, Alloc
 }
 
 #[must_use]
-pub(crate) fn summarize_leaf(slices: Vec<ByteSlice>) -> ChildEntry {
+pub fn summarize_leaf(slices: Vec<ByteSlice>) -> ChildEntry {
     try_summarize_leaf(slices).expect("cannot allocate document leaf")
 }
 
 #[must_use]
-pub(crate) fn summarize_internal(children: Vec<ChildEntry>) -> ChildEntry {
+pub fn summarize_internal(children: Vec<ChildEntry>) -> ChildEntry {
     try_summarize_internal(children).expect("cannot allocate document node")
 }
 
 #[must_use]
-pub(crate) fn entry_height(entry: &ChildEntry) -> usize {
+pub fn entry_height(entry: &ChildEntry) -> usize {
     let mut cur = entry;
     let mut h = 1;
     while let SliceNode::Internal { children } = cur.node.as_ref() {
@@ -209,7 +209,7 @@ fn try_pack_level<T>(
     Ok(level)
 }
 
-pub(crate) fn try_from_slices(slices: Vec<ByteSlice>) -> Result<Option<ChildEntry>, AllocError> {
+pub fn try_from_slices(slices: Vec<ByteSlice>) -> Result<Option<ChildEntry>, AllocError> {
     let mut level = try_pack_level(slices, try_summarize_leaf)?;
     while level.len() > 1 {
         level = try_pack_level(level, try_summarize_internal)?;
@@ -454,7 +454,7 @@ fn join_trees_raw(left: Option<ChildEntry>, right: Option<ChildEntry>) -> Option
 }
 
 #[must_use]
-pub(crate) fn join(left: Option<ChildEntry>, right: Option<ChildEntry>) -> Option<ChildEntry> {
+pub fn join(left: Option<ChildEntry>, right: Option<ChildEntry>) -> Option<ChildEntry> {
     let (l, r) = match (left, right) {
         (Some(l), Some(r)) => (l, r),
         (l, None) => return l,
@@ -529,10 +529,7 @@ fn assemble_split_side(
 }
 
 #[must_use]
-pub(crate) fn split_at(
-    root: Option<ChildEntry>,
-    pos: usize,
-) -> (Option<ChildEntry>, Option<ChildEntry>) {
+pub fn split_at(root: Option<ChildEntry>, pos: usize) -> (Option<ChildEntry>, Option<ChildEntry>) {
     let Some(entry) = root else {
         return (None, None);
     };
@@ -721,7 +718,7 @@ fn mutate_leaf_slice<R>(
     }
 }
 
-pub(crate) fn try_insert_in_place(
+pub fn try_insert_in_place(
     entry: ChildEntry,
     offset: usize,
     bytes: &[u8],
@@ -749,7 +746,7 @@ pub(crate) fn try_insert_in_place(
     .map(|(updated, ())| updated)
 }
 
-pub(crate) fn try_delete_in_place(
+pub fn try_delete_in_place(
     entry: ChildEntry,
     offset: usize,
     delete_len: usize,
@@ -826,12 +823,12 @@ fn descend_to_byte(root: &ChildEntry, offset: usize) -> (&ByteSlice, usize, usiz
     }
 }
 
-pub(crate) fn locate_slice_bytes(root: &ChildEntry, offset: usize) -> (&[u8], usize) {
+pub fn locate_slice_bytes(root: &ChildEntry, offset: usize) -> (&[u8], usize) {
     let (slice, base, _) = descend_to_byte(root, offset);
     (slice.bytes(), base)
 }
 
-pub(crate) fn line_to_byte(root: &ChildEntry, pos: usize) -> usize {
+pub fn line_to_byte(root: &ChildEntry, pos: usize) -> usize {
     let mut cur = root;
     let mut rem = pos;
     let mut byte_acc = 0usize;
@@ -863,7 +860,7 @@ pub(crate) fn line_to_byte(root: &ChildEntry, pos: usize) -> usize {
     }
 }
 
-pub(crate) fn byte_to_line(root: &ChildEntry, offset: usize) -> usize {
+pub fn byte_to_line(root: &ChildEntry, offset: usize) -> usize {
     let (slice, slice_start, metric_acc) = descend_to_byte(root, offset);
     metric_acc + count_line_breaks(&slice.bytes()[..offset - slice_start])
 }
@@ -913,7 +910,7 @@ fn visit_dir_items<const REV: bool, T, B, St>(
     (ControlFlow::Continue(()), state)
 }
 
-pub(crate) fn visit_slices<const REV: bool, B, F: FnMut(&[u8]) -> ControlFlow<B>>(
+pub fn visit_slices<const REV: bool, B, F: FnMut(&[u8]) -> ControlFlow<B>>(
     entry: &ChildEntry,
     base: usize,
     range: &Range<usize>,
@@ -954,7 +951,7 @@ fn assert_entry_totals(entry: &ChildEntry, bytes: usize, backing: usize, line_br
     assert_eq!(entry.line_breaks, line_breaks);
 }
 
-pub(crate) fn check_entry(entry: &ChildEntry, is_root: bool) -> usize {
+pub fn check_entry(entry: &ChildEntry, is_root: bool) -> usize {
     let min_fanout = if is_root { 1 } else { MIN_FANOUT };
     match entry.node.as_ref() {
         SliceNode::Leaf { slices } => {
@@ -1123,7 +1120,7 @@ fn can_skip_shared_subtree(sa: &[CursorFrame<'_>], sb: &[CursorFrame<'_>]) -> bo
         && Arc::ptr_eq(&ca[*ia].node, &cb[*ib].node)
 }
 
-pub(crate) fn entries_eq(a: &ChildEntry, b: &ChildEntry) -> bool {
+pub fn entries_eq(a: &ChildEntry, b: &ChildEntry) -> bool {
     let mut sa = push_leftmost(Vec::new(), a, 0);
     let mut sb = push_leftmost(Vec::new(), b, 0);
 

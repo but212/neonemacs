@@ -13,7 +13,7 @@ use alloc::format;
 use alloc::string::String;
 
 /// Asks the shell to run `command`. The output comes back as `ShellDone`.
-pub(crate) fn run_shell(ed: &Editor, command: &str, mut fx: Effects) -> Effects {
+pub fn run_shell(ed: &Editor, command: &str, mut fx: Effects) -> Effects {
     if command.is_empty() {
         return fx;
     }

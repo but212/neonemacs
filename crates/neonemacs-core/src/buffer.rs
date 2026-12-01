@@ -194,7 +194,7 @@ impl Buffer {
     }
 
     #[must_use]
-    pub fn mark_clean(mut self) -> Self {
+    pub const fn mark_clean(mut self) -> Self {
         self.modified = false;
         self.epoch = self.epoch.wrapping_add(1);
         self
@@ -203,7 +203,7 @@ impl Buffer {
     /// Clears `modified` after an undo returned the text to the one it was measured against.
     /// The epoch stays, since that text did not change (I-41).
     #[must_use]
-    pub fn restore_clean(mut self) -> Self {
+    pub const fn restore_clean(mut self) -> Self {
         self.modified = false;
         self
     }

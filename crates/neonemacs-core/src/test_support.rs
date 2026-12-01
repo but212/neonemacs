@@ -24,7 +24,7 @@ fn no_effects(ed: Editor, fx: Effects) -> Editor {
 ///
 /// Panics if the key causes an effect.
 #[must_use]
-pub(crate) fn press(ed: Editor, key: Key) -> Editor {
+pub fn press(ed: Editor, key: Key) -> Editor {
     let (ed, fx) = step(ed, Event::Key(key));
     no_effects(ed, fx)
 }
@@ -35,7 +35,7 @@ pub(crate) fn press(ed: Editor, key: Key) -> Editor {
 ///
 /// Panics if `s` contains an invalid key notation or a key causes an effect.
 #[must_use]
-pub(crate) fn keys(mut ed: Editor, s: &str) -> Editor {
+pub fn keys(mut ed: Editor, s: &str) -> Editor {
     for k in parse_keys(s).unwrap() {
         ed = press(ed, k);
     }
@@ -48,7 +48,7 @@ pub(crate) fn keys(mut ed: Editor, s: &str) -> Editor {
 ///
 /// Panics if a key causes an effect.
 #[must_use]
-pub(crate) fn typ(mut ed: Editor, s: &str) -> Editor {
+pub fn typ(mut ed: Editor, s: &str) -> Editor {
     for c in s.chars() {
         let code = if c == '\n' {
             Code::Enter
@@ -62,7 +62,7 @@ pub(crate) fn typ(mut ed: Editor, s: &str) -> Editor {
 
 /// Sets the mark at point the way a user without a key for it does: `M-x set-mark-command RET`.
 #[must_use]
-pub(crate) fn set_mark(ed: Editor) -> Editor {
+pub fn set_mark(ed: Editor) -> Editor {
     keys(typ(keys(ed, "M-x"), "set-mark-command"), "RET")
 }
 
@@ -71,24 +71,21 @@ pub(crate) fn set_mark(ed: Editor) -> Editor {
 /// # Panics
 ///
 /// Panics if the command causes an effect.
-pub(crate) fn run_command(
-    ed: Editor,
-    run: impl FnOnce(Editor, Effects) -> (Editor, Effects),
-) -> Editor {
+pub fn run_command(ed: Editor, run: impl FnOnce(Editor, Effects) -> (Editor, Effects)) -> Editor {
     let (ed, fx) = dispatch::command(ed, Vec::new(), run);
     no_effects(ed, fx)
 }
 
 /// The text of the selected buffer.
 #[must_use]
-pub(crate) fn text(ed: &Editor) -> String {
+pub fn text(ed: &Editor) -> String {
     let doc = ed.buffer().text();
     let bytes = crate::doc_range_bytes(doc, 0..doc.total_bytes());
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Replaces the selected buffer with an unmodified file-backed buffer holding `bytes`.
-pub(crate) fn file_buffer(ed: Editor, bytes: &[u8], eol: Eol) -> Editor {
+pub fn file_buffer(ed: Editor, bytes: &[u8], eol: Eol) -> Editor {
     ed.with_current_buffer(|b| {
         b.with_text(Doc::from_bytes(bytes))
             .set_name("f.txt")
@@ -102,7 +99,7 @@ pub(crate) fn file_buffer(ed: Editor, bytes: &[u8], eol: Eol) -> Editor {
 }
 
 /// The bytes that saving buffer `id` would write.
-pub(crate) fn saved_bytes(ed: &Editor, id: BufferId) -> Vec<u8> {
+pub fn saved_bytes(ed: &Editor, id: BufferId) -> Vec<u8> {
     let fx = crate::commands::file::write_buffer(ed, id, Vec::new());
     let Effect::WriteFile { id: write_id, .. } = &fx[0] else {
         panic!("expected WriteFile");

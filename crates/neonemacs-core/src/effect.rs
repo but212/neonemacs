@@ -1,4 +1,5 @@
 //! What the core asks the shell to do (`Effect`) and what the shell reports back (`Event`).
+//!
 //! The core performs no I/O. Each `Effect` is answered by at most one `Event` (I-15).
 //! An interactive session handles `RunShell`, `ReloadInit`, and `Suspend` itself.
 

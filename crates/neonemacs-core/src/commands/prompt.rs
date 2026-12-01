@@ -18,7 +18,7 @@ use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-pub(crate) fn prompt(ed: Editor, label: &str, purpose: Purpose) -> Editor {
+pub fn prompt(ed: Editor, label: &str, purpose: Purpose) -> Editor {
     ed.set_message(label)
         .set_mode(Mode::Prompt(Prompt::new(label, purpose)))
 }

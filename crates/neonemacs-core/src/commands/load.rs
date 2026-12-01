@@ -31,7 +31,7 @@ pub fn request_open(
 }
 
 /// Opens the file `input` in a new buffer, or shows it if it is already open.
-pub(crate) fn find_file(ed: Editor, input: &str, fx: Effects) -> (Editor, Effects) {
+pub fn find_file(ed: Editor, input: &str, fx: Effects) -> (Editor, Effects) {
     if input.is_empty() {
         return (ed, fx);
     }
@@ -39,7 +39,7 @@ pub(crate) fn find_file(ed: Editor, input: &str, fx: Effects) -> (Editor, Effect
     request_open(ed, path, None, true, fx)
 }
 
-pub(crate) fn revert_buffer(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn revert_buffer(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let id = ed.window().buffer;
     if ed.buffer().file_path().is_none() {
         return (ed.set_message("Buffer has no file to revert to"), fx);
@@ -56,7 +56,7 @@ pub(crate) fn revert_buffer(ed: Editor, fx: Effects) -> (Editor, Effects) {
 }
 
 /// Asks the shell to read the file again. The result comes back as `FileRead` (C-12).
-pub(crate) fn revert_now(ed: Editor, id: BufferId, mut fx: Effects) -> (Editor, Effects) {
+pub fn revert_now(ed: Editor, id: BufferId, mut fx: Effects) -> (Editor, Effects) {
     let Some(path) = ed.buffer_by_id(id).backing().resolved_path().cloned() else {
         return (ed.set_message("Buffer has no file to revert to"), fx);
     };

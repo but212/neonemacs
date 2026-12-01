@@ -378,7 +378,7 @@ proptest! {
         let del = d1.floor_boundary((pos + 17).min(d1.total_bytes())) - pos;
         let orig_bytes = collect_bytes(&d1);
         let d2_bytes = collect_bytes(&d2);
-        let mut expected = orig_bytes.clone();
+        let mut expected = orig_bytes;
         expected.splice(pos..pos + del, d2_bytes);
 
         let (merged, inv) = d1.clone().apply(Replace { offset: pos, delete_len: del, insert: d2 }).expect("apply");

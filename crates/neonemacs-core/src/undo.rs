@@ -81,7 +81,7 @@ impl Edit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EditSpan {
+pub enum EditSpan {
     Replace {
         pos: usize,
         removed: usize,

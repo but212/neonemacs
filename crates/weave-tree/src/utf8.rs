@@ -3,7 +3,7 @@
 use crate::Unit;
 
 /// Returns `true` if `b` is a UTF-8 continuation byte (`10xxxxxx`).
-pub(crate) const fn is_utf8_cont(b: u8) -> bool {
+pub const fn is_utf8_cont(b: u8) -> bool {
     (b & 0xC0) == 0x80
 }
 
@@ -12,7 +12,7 @@ pub(crate) const fn is_utf8_cont(b: u8) -> bool {
 /// Only RFC 3629 UTF-8 sequences (no overlongs, no surrogates `U+D800..=U+DFFF`,
 /// `<= U+10FFFF`) are decoded as `Unit::Char`; everything else yields `Unit::Raw`.
 #[must_use]
-pub(crate) fn decode_unit_raw(bytes: &[u8], pos: usize) -> Option<(Unit, usize)> {
+pub fn decode_unit_raw(bytes: &[u8], pos: usize) -> Option<(Unit, usize)> {
     let b0 = *bytes.get(pos)?;
     if b0 < 0x80 {
         return Some((Unit::Char(b0 as char), 1));
@@ -29,7 +29,7 @@ pub(crate) fn decode_unit_raw(bytes: &[u8], pos: usize) -> Option<(Unit, usize)>
 /// Returns `true` if `pos` is a valid `Unit` boundary within `slice` (which itself
 /// starts and ends on valid `Unit` boundaries).
 #[must_use]
-pub(crate) fn is_boundary_in_slice(slice: &[u8], pos: usize) -> bool {
+pub fn is_boundary_in_slice(slice: &[u8], pos: usize) -> bool {
     if pos == 0 || pos == slice.len() {
         return true;
     }
@@ -53,7 +53,7 @@ pub(crate) fn is_boundary_in_slice(slice: &[u8], pos: usize) -> bool {
 /// Decodes the `Unit` starting at `pos` within `slice`, returning `None` if `pos`
 /// is out of range or not a valid `Unit` boundary.
 #[must_use]
-pub(crate) fn decode_in_slice(slice: &[u8], pos: usize) -> Option<(Unit, usize)> {
+pub fn decode_in_slice(slice: &[u8], pos: usize) -> Option<(Unit, usize)> {
     if pos >= slice.len() || !is_boundary_in_slice(slice, pos) {
         return None;
     }
@@ -61,7 +61,7 @@ pub(crate) fn decode_in_slice(slice: &[u8], pos: usize) -> Option<(Unit, usize)>
 }
 
 #[must_use]
-pub(crate) fn floor_in_slice(slice: &[u8], pos: usize) -> usize {
+pub fn floor_in_slice(slice: &[u8], pos: usize) -> usize {
     let mut p = pos.min(slice.len());
     while p > 0 && !is_boundary_in_slice(slice, p) {
         p -= 1;
@@ -70,7 +70,7 @@ pub(crate) fn floor_in_slice(slice: &[u8], pos: usize) -> usize {
 }
 
 #[must_use]
-pub(crate) fn ceil_in_slice(slice: &[u8], pos: usize) -> usize {
+pub fn ceil_in_slice(slice: &[u8], pos: usize) -> usize {
     let mut p = pos.min(slice.len());
     while p < slice.len() && !is_boundary_in_slice(slice, p) {
         p += 1;
@@ -79,7 +79,7 @@ pub(crate) fn ceil_in_slice(slice: &[u8], pos: usize) -> usize {
 }
 
 #[must_use]
-pub(crate) fn prev_in_slice(slice: &[u8], pos: usize) -> usize {
+pub fn prev_in_slice(slice: &[u8], pos: usize) -> usize {
     let p = pos.min(slice.len());
     if p == 0 {
         return 0;
@@ -88,7 +88,7 @@ pub(crate) fn prev_in_slice(slice: &[u8], pos: usize) -> usize {
 }
 
 #[must_use]
-pub(crate) fn next_in_slice(slice: &[u8], pos: usize) -> usize {
+pub fn next_in_slice(slice: &[u8], pos: usize) -> usize {
     let p = pos.min(slice.len());
     if p >= slice.len() {
         return slice.len();
@@ -98,7 +98,7 @@ pub(crate) fn next_in_slice(slice: &[u8], pos: usize) -> usize {
 
 /// Returns the length (`0..=3`) of an incomplete UTF-8 sequence at the end of `bytes`.
 #[must_use]
-pub(crate) fn trailing_utf8_prefix_len(bytes: &[u8]) -> usize {
+pub const fn trailing_utf8_prefix_len(bytes: &[u8]) -> usize {
     let len = bytes.len();
     let mut cont = 0usize;
     while cont < 3 && cont < len && is_utf8_cont(bytes[len - 1 - cont]) {
@@ -119,7 +119,7 @@ pub(crate) fn trailing_utf8_prefix_len(bytes: &[u8]) -> usize {
 
 /// Extracts up to 3 trailing `Unit::Raw` bytes at the end of `win` in forward order.
 #[must_use]
-pub(crate) fn extract_trailing_raw3(win: &[u8]) -> ([u8; 3], usize) {
+pub fn extract_trailing_raw3(win: &[u8]) -> ([u8; 3], usize) {
     let mut rev = [0u8; 3];
     let mut len = 0usize;
     let mut cur = win.len();
@@ -143,7 +143,7 @@ pub(crate) fn extract_trailing_raw3(win: &[u8]) -> ([u8; 3], usize) {
 
 /// Extracts up to 3 leading `Unit::Raw` bytes at the start of `win`.
 #[must_use]
-pub(crate) fn extract_leading_raw3(win: &[u8]) -> ([u8; 3], usize) {
+pub fn extract_leading_raw3(win: &[u8]) -> ([u8; 3], usize) {
     let mut bytes = [0u8; 3];
     let mut len = 0usize;
     while len < 3 && len < win.len() {
@@ -160,7 +160,7 @@ pub(crate) fn extract_leading_raw3(win: &[u8]) -> ([u8; 3], usize) {
 
 /// Result of pre-mutation UTF-8 seam analysis around an edit site (D-01).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SeamMerge {
+pub struct SeamMerge {
     left_merged: [u8; 4],
     right_merged: [u8; 4],
     pub(crate) k_left: u8,
@@ -198,7 +198,7 @@ fn try_assemble_char(parts: &[&[u8]]) -> Option<([u8; 4], u8)> {
 }
 
 #[must_use]
-pub(crate) fn compute_seam_merge(
+pub fn compute_seam_merge(
     left_raw: &[u8],
     insert_head: &[u8],
     insert_tail: &[u8],

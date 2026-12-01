@@ -13,7 +13,7 @@ use core::fmt::Write;
 
 /// Saves the current buffer. A file-backed buffer asks the shell for its disk state first
 /// (`StatDisk`); `disk_checked` then applies the external-change check (I-04).
-pub(crate) fn save_buffer(ed: Editor, mut fx: Effects) -> (Editor, Effects) {
+pub fn save_buffer(ed: Editor, mut fx: Effects) -> (Editor, Effects) {
     let id = ed.window().buffer;
     match ed.buffer_by_id(id).backing().resolved_path().cloned() {
         None => (ed.set_message("No file is visiting this buffer"), fx),
@@ -27,7 +27,7 @@ pub(crate) fn save_buffer(ed: Editor, mut fx: Effects) -> (Editor, Effects) {
     }
 }
 
-pub(crate) fn save_buffers_kill_emacs(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn save_buffers_kill_emacs(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let names: Vec<&str> = ed
         .buffers()
         .iter()
@@ -132,7 +132,7 @@ pub fn declined(ed: Editor, question: Confirm, mut fx: Effects) -> (Editor, Effe
 }
 
 /// Asks the shell to write the buffer to its file. The result comes back as `Written` (I-04).
-pub(crate) fn write_buffer(ed: &Editor, id: BufferId, mut fx: Effects) -> Effects {
+pub fn write_buffer(ed: &Editor, id: BufferId, mut fx: Effects) -> Effects {
     if let Some(path) = ed.buffer_by_id(id).backing().resolved_path() {
         fx.push(Effect::WriteFile {
             id,
@@ -171,7 +171,7 @@ pub fn written(
 }
 
 /// Writes the current buffer to a new file name. `written` makes that its file on success (docs/context.md §3.1).
-pub(crate) fn write_file(ed: Editor, input: &str, mut fx: Effects) -> (Editor, Effects) {
+pub fn write_file(ed: Editor, input: &str, mut fx: Effects) -> (Editor, Effects) {
     if input.is_empty() {
         return (ed, fx);
     }
@@ -195,7 +195,7 @@ pub(crate) fn write_file(ed: Editor, input: &str, mut fx: Effects) -> (Editor, E
 
 /// Switches the buffer between LF and CRLF as an undoable edit (I-31). `apply` refuses a
 /// read-only buffer and sets its message.
-pub(crate) fn toggle_eol(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn toggle_eol(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let from = ed.buffer().eol();
     let to = from.toggled();
     let (ed, applied) = ed.apply(Edit::SetEol { from, to });

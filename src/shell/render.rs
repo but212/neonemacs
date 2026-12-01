@@ -42,7 +42,7 @@ impl CellGlyph {
     }
 
     #[must_use]
-    pub fn from_char(c: char) -> Self {
+    pub const fn from_char(c: char) -> Self {
         let mut buf = [0u8; 4];
         let len = c.encode_utf8(&mut buf).len();
         Self(CellGlyphInner::Inline {
@@ -1139,7 +1139,7 @@ mod tests {
             vec![],
             false,
         )
-        .with_heading_prefix(Some(prefix.clone()));
+        .with_heading_prefix(Some(prefix));
         for (ending, expected) in [("###", TokenKind::Keyword), ("##!", TokenKind::Normal)] {
             let input = format!("{}{ending}{}", " ".repeat(18), "x".repeat(5000));
             let text = Doc::from_bytes(input.as_bytes());
