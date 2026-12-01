@@ -6,7 +6,7 @@ use crate::Doc;
 use crate::buffer::BufferId;
 use crate::config::ShellSpec;
 use crate::eol::Eol;
-use crate::file::{DiskState, RawFile};
+use crate::file::{DiskState, FilePath, ReadOutcome};
 use crate::keymap::Key;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,23 +18,23 @@ pub enum Effect {
     /// Reads the disk state of `path` (I-04).
     StatDisk {
         target: StatTarget,
-        path: String,
+        path: FilePath,
     },
     /// Writes buffer `id` to `path` atomically. Only after the I-04 check or a confirmation.
     WriteFile {
         id: BufferId,
-        path: String,
+        path: FilePath,
     },
-    /// Reads `path`. A file longer than `max_size` is not read: the result carries only its length.
+    /// Reads `path`. A file longer than `max_size` produces `ReadOutcome::TooLarge` without reading its body.
     ReadFile {
         target: ReadTarget,
-        path: String,
+        path: FilePath,
         max_size: u64,
     },
     /// Probes for an orphan `.rec` crash recovery file matching `path` for buffer `id`.
     ProbeRecovery {
         id: BufferId,
-        path: String,
+        path: FilePath,
     },
     /// Removes `.rec` crash recovery files after user confirmation or explicit decline.
     DeleteRecovery(RecoveryCleanup),
@@ -81,8 +81,6 @@ pub enum ReadTarget {
 /// How `init.lua` was applied. The settings never hold part of it (I-54).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InitLoad {
-    /// Reload was requested from a Lua command, where the Lua state cannot be replaced.
-    Ignored,
     /// There is no `init.lua`. The settings are the bundled ones.
     Absent,
     /// The settings are the bundled ones plus all of `init.lua`.
@@ -120,18 +118,18 @@ pub enum Event {
     Run(String),
     Disk {
         target: StatTarget,
-        path: String,
+        path: FilePath,
         state: DiskState,
     },
     Written {
         id: BufferId,
-        path: String,
+        path: FilePath,
         result: Result<DiskState, String>,
     },
     FileRead {
         target: ReadTarget,
-        path: String,
-        result: Result<Option<RawFile>, String>,
+        path: FilePath,
+        result: Result<ReadOutcome, String>,
     },
     RecoveryProbed {
         id: BufferId,

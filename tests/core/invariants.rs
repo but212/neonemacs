@@ -21,7 +21,7 @@ fn with_text_clears_stale_undo() {
     });
     let buf = replaced.buffer_by_id(id);
 
-    assert!(buf.undo().groups().is_empty());
+    assert_eq!(buf.undo().groups(), []);
 
     let (switched_ed, fx) = replaced.undo(Vec::new());
     assert_eq!(switched_ed.message(), "No further undo information");

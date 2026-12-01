@@ -12,7 +12,6 @@ mod settings;
 mod syntax;
 #[cfg(test)]
 mod tests;
-mod text;
 
 use crate::core::Editor;
 use crate::shell::RecoveryPolicy;
@@ -62,9 +61,10 @@ pub const BUNDLED_SCRIPTS: &[(&str, &str)] = &[
 /// # Panics
 /// Panics if any bundled script fails to load.
 #[must_use]
-pub fn bootstrap(mut ed: Editor, lua: &Lua) -> Editor {
+pub fn bootstrap(mut ed: Editor, lua: &Lua, probe: &RecoveryPolicy) -> Editor {
     for (name, source) in BUNDLED_SCRIPTS {
-        let (next_ed, result) = crate::shell::run_source(ed, lua, &format!("={name}"), source);
+        let (next_ed, result) =
+            crate::shell::run_source(ed, lua, &format!("={name}"), source, probe);
         if let Err(e) = result {
             panic!("fatal: bundled {name} failed to load: {e}");
         }

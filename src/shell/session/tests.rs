@@ -4,8 +4,10 @@ use crate::core::Config;
 use crate::core::Doc;
 use crate::core::Editor;
 use crate::core::TokenKind;
+use crate::shell::SessionConfig;
 use crate::shell::lua;
 use crate::shell::startup::InitSource;
+use crate::shell::test_helpers::bootstrap;
 use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseEvent,
     MouseEventKind,
@@ -16,7 +18,11 @@ use std::sync::mpsc;
 
 fn make_session() -> ShellSession {
     let lua = lua::new_state().unwrap();
-    ShellSession::new(lua::bootstrap(Editor::new(Config::default()), &lua), lua)
+    ShellSession::start(
+        bootstrap(Editor::new(Config::default()), &lua),
+        lua,
+        SessionConfig::default(),
+    )
 }
 
 fn key_event(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> TermEvent {
@@ -214,8 +220,15 @@ fn find_file_probes_configured_directory_even_without_a_worker() {
     let target = dir.path().join("notes.txt");
     fs::write(&target, b"saved").unwrap();
     let lua = lua::new_state().unwrap();
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua);
-    let mut session = ShellSession::with_recovery_dir(ed, lua, Some(rec_dir.clone()));
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let mut session = ShellSession::start(
+        ed,
+        lua,
+        SessionConfig {
+            recovery: RecoveryPolicy::explicit(rec_dir.clone()),
+            ..SessionConfig::default()
+        },
+    );
     assert!(session.recovery.is_none());
 
     fs::remove_file(&rec_dir).unwrap();
@@ -583,11 +596,7 @@ fn render_sized_caches_unchanged_rows_redraws_style_changes_and_handles_resize()
 }
 
 fn bound(session: &ShellSession, keys: &str) -> Option<String> {
-    session
-        .ed
-        .keymap()
-        .lookup(&crate::core::parse_key_seq(keys).unwrap())
-        .map(str::to_owned)
+    crate::shell::test_helpers::bound(&session.ed, keys)
 }
 
 fn reload(session: &mut ShellSession, src: &str) {
@@ -656,8 +665,11 @@ fn a_failed_reload_keeps_the_previous_settings_and_commands() {
     assert_eq!(bound(&session, "C-x 9").as_deref(), Some("hello"));
     let log = session.ed.buffers().find_by_name("*init-log*").unwrap();
     assert!(
-        String::from_utf8_lossy(&crate::test_support::doc_bytes(log.text()))
-            .contains("init.lua:3:")
+        String::from_utf8_lossy(&crate::core::doc_range_bytes(
+            log.text(),
+            0..log.text().total_bytes()
+        ))
+        .contains("init.lua:3:")
     );
 
     session.handle_event(&press(KeyCode::Char('x'), KeyModifiers::CONTROL));
@@ -718,7 +730,14 @@ fn recovery_worker_start_failure_appends_a_notice() {
     std::fs::write(&not_a_dir, b"").unwrap();
     let lua = lua::new_state().unwrap();
     let ed = Editor::new(Config::default()).set_message("Earlier startup notice");
-    let session = ShellSession::with_recovery_dir(ed, lua, Some(not_a_dir));
+    let session = ShellSession::start(
+        ed,
+        lua,
+        SessionConfig {
+            recovery: RecoveryPolicy::explicit(not_a_dir),
+            ..SessionConfig::default()
+        },
+    );
     assert!(session.recovery.is_none());
     assert!(
         session
@@ -748,8 +767,14 @@ fn idle_backup_reports_both_first_failures_after_a_prompt() {
         ed = next.with_buffer(id, crate::core::Buffer::mark_modified);
         targets.push((id, path));
     }
-    let mut session =
-        ShellSession::with_recovery_dir(ed, lua::new_state().unwrap(), Some(rec_dir.clone()));
+    let mut session = ShellSession::start(
+        ed,
+        lua::new_state().unwrap(),
+        SessionConfig {
+            recovery: RecoveryPolicy::explicit(rec_dir.clone()),
+            ..SessionConfig::default()
+        },
+    );
     for (id, path) in &targets {
         fs::create_dir(rec_dir.join(recovery_file_name(
             std::process::id(),
@@ -761,9 +786,9 @@ fn idle_backup_reports_both_first_failures_after_a_prompt() {
     session.ed = step(session.ed, CoreEvent::Run("find-file".to_owned())).0;
     assert!(matches!(session.ed.mode(), Mode::Prompt(_)));
     let prompt = session.ed.message().to_owned();
-    session.set_idle_backup_delay(Duration::ZERO);
+    session.idle_backup_delay = Duration::ZERO;
     session.tick();
-    session.set_idle_backup_delay(Duration::from_secs(60));
+    session.idle_backup_delay = Duration::from_secs(60);
 
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -805,9 +830,15 @@ fn idle_backup_retries_an_unchanged_snapshot_after_a_write_failure() {
         })
         .insert_at(0, b"unsaved");
     let id = ed.buffer().id();
-    let mut session =
-        ShellSession::with_recovery_dir(ed, lua::new_state().unwrap(), Some(rec_dir.clone()));
-    session.set_idle_backup_delay(Duration::ZERO);
+    let mut session = ShellSession::start(
+        ed,
+        lua::new_state().unwrap(),
+        SessionConfig {
+            recovery: RecoveryPolicy::explicit(rec_dir.clone()),
+            ..SessionConfig::default()
+        },
+    );
+    session.idle_backup_delay = Duration::ZERO;
     session.ed = step(session.ed, CoreEvent::Run("find-file".to_owned())).0;
     assert!(matches!(session.ed.mode(), Mode::Prompt(_)));
     let prompt = session.ed.message().to_owned();
@@ -871,8 +902,15 @@ fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
     std::fs::write(&file_path, b"init\n").unwrap();
 
     let lua = lua::new_state().unwrap();
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua);
-    let mut session = ShellSession::with_recovery_dir(ed, lua, Some(rec_dir.clone()));
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let mut session = ShellSession::start(
+        ed,
+        lua,
+        SessionConfig {
+            recovery: RecoveryPolicy::explicit(rec_dir.clone()),
+            ..SessionConfig::default()
+        },
+    );
     session.idle_backup_delay = Duration::from_secs(60);
 
     // Open file and modify it
@@ -944,4 +982,17 @@ fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!rec_file.exists());
+}
+
+#[test]
+fn active_shell_tracks_spinner_and_typed_notice() {
+    let task = crate::shell::spawn_shell("echo hi".to_owned(), crate::core::ShellSpec::default());
+    let mut active = ActiveShell::new(task);
+
+    let s1 = active.format_status();
+    assert!(s1.starts_with("[Running... /]"));
+
+    active.set_already_running();
+    let s2 = active.format_status();
+    assert!(s2.starts_with("[Running... -] A shell command is already running"));
 }

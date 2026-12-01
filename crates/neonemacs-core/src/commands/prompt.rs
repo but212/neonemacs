@@ -234,12 +234,12 @@ mod tests {
     use super::*;
     use crate::editor::Prefix;
     use crate::effect::Effect;
-    use crate::test_support::{editor, keys, typ};
+    use crate::test_support::{keys, typ};
 
     #[test]
     fn mx_completes_and_cancels_on_ctrl_g_and_esc() {
         for cancel in ["C-g", "ESC"] {
-            let ed = keys(editor(), "M-x");
+            let ed = keys(Editor::default(), "M-x");
             assert!(matches!(ed.mode(), Mode::Prompt(_)));
             let ed = typ(ed, "for");
             let ed = keys(ed, "TAB");
@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn mx_lists_candidates_with_their_keys() {
-        let ed = editor();
+        let ed = Editor::default();
         assert!(completions(&ed, "und").contains(&("undo".to_owned(), "C-_".to_owned())));
         assert_eq!(completions(&ed, "zzz"), [] as [(String, String); 0]);
     }
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn completion_multi_candidate_and_no_match() {
-        let ed = editor();
+        let ed = Editor::default();
         // Multi candidate expands to common prefix and formats candidate notes
         let p = Prompt {
             label: "M-x ".into(),
@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn prompt_key_non_prompt_mode_is_noop() {
-        let ed = editor();
+        let ed = Editor::default();
         assert_eq!(
             ed.mode(),
             &Mode::Normal {
@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn completions_includes_registered_lua_commands() {
-        let ed = editor()
+        let ed = Editor::default()
             .register_command("forward-word")
             .register_command("fill-paragraph");
         let cands = completions(&ed, "fill-");
@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn prompt_inline_editing_moves_inserts_and_deletes_at_cursor() {
-        let ed = keys(editor(), "M-x");
+        let ed = keys(Editor::default(), "M-x");
         let ed = keys(ed, "a b c");
         let ed = keys(ed, "C-b C-b");
         let p = prompt_of(&ed);
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn prompt_cursor_stops_at_both_ends_and_handles_hangul() {
-        let ed = keys(editor(), "M-x");
+        let ed = keys(Editor::default(), "M-x");
         let ed = typ_prompt(ed, "가나");
         let ed = keys(ed, "left left left right");
         let p = prompt_of(&ed);
@@ -393,7 +393,7 @@ mod tests {
     #[test]
     fn switching_to_a_missing_scratch_makes_the_protected_one() {
         // I-42: the user cannot end up with an unprotected buffer named *scratch*.
-        let (ed, id) = editor().add_buffer("other", Doc::default(), Backing::None);
+        let (ed, id) = Editor::default().add_buffer("other", Doc::default(), Backing::None);
         let ed = switch_to_named(ed, "other");
         let (ed, _) = kill_named(ed, "*scratch*", Vec::new());
         let ed = switch_to_named(ed, "*scratch*");
@@ -407,7 +407,7 @@ mod tests {
         // A file named like `*init-log*` must not hide the log, whichever was made first.
         use crate::file::{DiskState, FilePath};
         let path = FilePath::resolve("", "*init-log*");
-        let (ed, file) = editor().add_buffer(
+        let (ed, file) = Editor::default().add_buffer(
             "*init-log*",
             Doc::default(),
             Backing::file(path, DiskState::Unknown),
@@ -433,7 +433,7 @@ mod tests {
 
     #[test]
     fn prompt_completion_replaces_whole_input_and_moves_cursor_to_end() {
-        let ed = typ_prompt(keys(editor(), "M-x"), "kill-reg");
+        let ed = typ_prompt(keys(Editor::default(), "M-x"), "kill-reg");
         let ed = keys(ed, "C-b");
         let ed = keys(ed, "TAB");
         let p = prompt_of(&ed);

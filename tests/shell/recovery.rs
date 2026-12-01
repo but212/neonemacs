@@ -1,13 +1,16 @@
+use crate::common::{bootstrap, open_files_with_recovery_dir, private_tempdir};
 use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
 };
 use neonemacs::core::{Backing, BufferId, Config, Doc, Editor, Eol, FilePath, Mode};
+use neonemacs::shell::RecoveryPolicy;
+use neonemacs::shell::SessionConfig;
 use neonemacs::shell::lua;
 use neonemacs::shell::recovery::{
     RecoverySnapshot, parse_recovery_file, recovery_file_name, write_recovery_file,
 };
 use neonemacs::shell::session::ShellSession;
-use neonemacs::shell::startup::{FileArg, open_files_with_recovery_dir};
+use neonemacs::shell::startup::FileArg;
 use std::fs;
 use std::path::Path;
 use std::thread;
@@ -38,7 +41,7 @@ fn make_file_session(
     rec_dir: &Path,
 ) -> (ShellSession, neonemacs::core::BufferId) {
     let lua = lua::new_state().unwrap();
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
     let fp = FilePath::resolve("", file_path.to_str().unwrap());
     let disk = neonemacs::shell::file::disk_state(file_path);
     let ed = ed.with_current_buffer(|b| {
@@ -47,8 +50,14 @@ fn make_file_session(
             .with_text(Doc::from_bytes(b"init"))
     });
     let id = ed.buffer().id();
-    let mut session = ShellSession::with_recovery_dir(ed, lua, Some(rec_dir.to_path_buf()));
-    session.set_idle_backup_delay(Duration::from_millis(15));
+    let session = ShellSession::start(
+        ed,
+        lua,
+        SessionConfig {
+            recovery: RecoveryPolicy::explicit(rec_dir.to_path_buf()),
+            idle_backup_delay: Duration::from_millis(15),
+        },
+    );
     (session, id)
 }
 
@@ -110,16 +119,6 @@ fn idle_backup_writes_rec_and_removes_on_save_and_kill() {
     );
 }
 
-fn private_tempdir() -> tempfile::TempDir {
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    builder.prefix("recovery-").tempdir().unwrap()
-}
-
 #[test]
 fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
     let state_dir = private_tempdir();
@@ -173,7 +172,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
     assert!(rec_a1.exists() && rec_a2.exists() && rec_b.exists());
 
     let lua = lua::new_state().unwrap();
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
     let ed = open_files_with_recovery_dir(
         ed,
         Some(&lua),
@@ -192,7 +191,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
     assert!(matches!(ed.mode(), Mode::Confirm { .. }));
     assert!(ed.message().contains("crash_a.txt"));
 
-    let mut session = ShellSession::with_recovery_dir(ed, lua, None);
+    let mut session = ShellSession::start(ed, lua, SessionConfig::default());
     // Confirm first file: restores crash_a.txt, deletes both .rec files for it, and advances to crash_b.txt.
     session.handle_event(&press(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(!rec_a1.exists() && !rec_a2.exists());
@@ -243,7 +242,7 @@ fn recovery_confirmation_keeps_snapshot_in_replaced_directory_and_reports_it() {
     let original = write_recovery_file(rec_dir.path(), 0, &snap).unwrap();
     let lua = lua::new_state().unwrap();
     let ed = open_files_with_recovery_dir(
-        lua::bootstrap(Editor::default(), &lua),
+        bootstrap(Editor::default(), &lua),
         Some(&lua),
         &[FileArg {
             path: target,
@@ -260,7 +259,7 @@ fn recovery_confirmation_keeps_snapshot_in_replaced_directory_and_reports_it() {
     fs::rename(rec_dir.path(), &moved).unwrap();
     fs::rename(replacement_dir.path(), rec_dir.path()).unwrap();
 
-    let mut session = ShellSession::with_recovery_dir(ed, lua, None);
+    let mut session = ShellSession::start(ed, lua, SessionConfig::default());
     session.handle_event(&press(KeyCode::Char('y'), KeyModifiers::NONE));
     assert_eq!(
         *session.ed.buffer().text(),
@@ -281,12 +280,18 @@ fn idle_backup_skips_scratch_buffer_without_path() {
     let state_dir = tempfile::tempdir().unwrap();
     let rec_dir = state_dir.path().join("recovery");
     let lua = lua::new_state().unwrap();
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
     let scratch_id = ed.buffer().id();
     assert!(ed.buffer_by_id(scratch_id).file_path().is_none());
 
-    let mut session = ShellSession::with_recovery_dir(ed, lua, Some(rec_dir.clone()));
-    session.set_idle_backup_delay(Duration::from_millis(15));
+    let mut session = ShellSession::start(
+        ed,
+        lua,
+        SessionConfig {
+            recovery: RecoveryPolicy::explicit(rec_dir.clone()),
+            idle_backup_delay: Duration::from_millis(15),
+        },
+    );
     session.handle_event(&press(KeyCode::Char('S'), KeyModifiers::NONE));
     assert!(session.ed.buffer_by_id(scratch_id).modified());
 
@@ -328,9 +333,15 @@ fn interactive_find_file_probes_session_recovery_dir_and_disabled_never_probes()
             neonemacs::core::Value::Int(7),
         )
         .unwrap();
-    let ed = lua::bootstrap(Editor::new(config), &lua);
-    let mut session =
-        ShellSession::with_recovery_dir(ed, lua, Some(isolated_dir.path().to_path_buf()));
+    let ed = bootstrap(Editor::new(config), &lua);
+    let mut session = ShellSession::start(
+        ed,
+        lua,
+        SessionConfig {
+            recovery: RecoveryPolicy::explicit(isolated_dir.path().to_path_buf()),
+            ..SessionConfig::default()
+        },
+    );
     session.handle_event(&press(KeyCode::Char('x'), KeyModifiers::CONTROL));
     session.handle_event(&press(KeyCode::Char('f'), KeyModifiers::CONTROL));
     for c in target_str.chars() {
@@ -353,8 +364,8 @@ fn interactive_find_file_probes_session_recovery_dir_and_disabled_never_probes()
 
     // 2. Session with None disables recovery probing.
     let lua2 = lua::new_state().unwrap();
-    let ed2 = lua::bootstrap(Editor::new(Config::default()), &lua2);
-    let mut disabled = ShellSession::with_recovery_dir(ed2, lua2, None);
+    let ed2 = bootstrap(Editor::new(Config::default()), &lua2);
+    let mut disabled = ShellSession::start(ed2, lua2, SessionConfig::default());
     disabled.handle_event(&press(KeyCode::Char('x'), KeyModifiers::CONTROL));
     disabled.handle_event(&press(KeyCode::Char('f'), KeyModifiers::CONTROL));
     for c in target_str.chars() {

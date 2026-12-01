@@ -60,13 +60,6 @@ command("kill-line", function()
     end
 end)
 
--- These operations make one native call without copying document text into Lua.
-command("upcase-word", function() buffer.transform_word_case("up") end)
-command("downcase-word", function() buffer.transform_word_case("down") end)
-command("capitalize-word", function() buffer.transform_word_case("cap") end)
-command("fill-paragraph", function() buffer.fill_paragraph() end)
-command("comment-dwim", function() buffer.comment_dwim() end)
-
 local function mark_whole_buffer()
     buffer.set_point(0)
     buffer.set_mark(buffer.len())

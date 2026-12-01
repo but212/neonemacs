@@ -1,10 +1,16 @@
-//! Document-sized operations for bundled Lua commands. Only the command call crosses into Lua.
+//! Pure document-sized text transformation commands.
 
-use crate::core::width::unit_width;
-use crate::core::{
-    Doc, DocBuilder, Edit, Editor, MAX_SLICE_BYTES, SyntaxDef, Unit, line_end, line_start,
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ops::{ControlFlow, Range};
+
+use crate::effect::Effects;
+use crate::width::unit_width;
+use crate::{
+    Doc, DocBuilder, Edit, Editor, MAX_SLICE_BYTES, SyntaxDef, Unit, doc_range_bytes, line_end,
+    line_start,
 };
-use std::ops::{ControlFlow, Range};
 
 // Lua's %s in the bundled text commands: ASCII space and the five ASCII whitespace controls.
 fn space(byte: u8) -> bool {
@@ -51,32 +57,35 @@ fn paragraph(doc: &Doc, point: usize) -> Option<Range<usize>> {
 }
 
 // Batch words and separators so DocBuilder doesn't allocate a leaf for every fragment.
+#[derive(Default)]
 struct FillOutput {
     builder: DocBuilder,
     pending: Vec<u8>,
 }
 
 impl FillOutput {
-    fn push(&mut self, mut bytes: &[u8]) {
+    fn push(mut self, mut bytes: &[u8]) -> Self {
         while !bytes.is_empty() {
             let take = bytes.len().min(MAX_SLICE_BYTES - self.pending.len());
             let (head, tail) = bytes.split_at(take);
             self.pending.extend_from_slice(head);
             if self.pending.len() == MAX_SLICE_BYTES {
-                self.builder = std::mem::take(&mut self.builder).push_bytes(&self.pending);
+                self.builder = core::mem::take(&mut self.builder).push_bytes(&self.pending);
                 self.pending.clear();
             }
             bytes = tail;
         }
+        self
     }
 
-    fn copy(&mut self, doc: &Doc, range: Range<usize>) {
+    fn copy(mut self, doc: &Doc, range: Range<usize>) -> Self {
         let _ = doc
             .try_for_each_slice(range, |chunk| {
-                self.push(chunk);
+                self = core::mem::take(&mut self).push(chunk);
                 ControlFlow::<()>::Continue(())
             })
             .expect("copied range is on unit boundaries");
+        self
     }
 
     fn finish(self) -> Doc {
@@ -86,10 +95,6 @@ impl FillOutput {
 
 // Bound amplification from repeating an indent or a comment prefix.
 const MAX_TEXT_EDIT_GROWTH_BYTES: usize = 16 * 1024 * 1024;
-
-pub(super) fn fill_paragraph(ed: Editor) -> Editor {
-    fill_with_growth_limit(ed, MAX_TEXT_EDIT_GROWTH_BYTES)
-}
 
 fn fill_with_growth_limit(ed: Editor, growth_limit: usize) -> Editor {
     let doc = ed.buffer().text();
@@ -105,13 +110,13 @@ fn fill_with_growth_limit(ed: Editor, growth_limit: usize) -> Editor {
         matches!(b, b' ' | b'\t')
     });
     let indent = range.start..indent_end;
-    let indent_width = crate::core::width::column(doc, indent_end, metrics);
+    let indent_width = crate::width::column(doc, indent_end, metrics);
     let mut remaining = range.len().saturating_add(growth_limit) - indent.len();
     let mut output = FillOutput {
         builder: DocBuilder::new(),
         pending: Vec::with_capacity(MAX_SLICE_BYTES),
     };
-    output.copy(doc, indent.clone());
+    output = output.copy(doc, indent.clone());
     let mut line_width = indent_width;
     let mut line_has_word = false;
     let mut word_start = None;
@@ -129,14 +134,15 @@ fn fill_with_growth_limit(ed: Editor, growth_limit: usize) -> Editor {
         };
         remaining = left;
         if wrap {
-            output.push(b"\n");
-            output.copy(doc, indent.clone());
+            output = core::mem::take(&mut output)
+                .push(b"\n")
+                .copy(doc, indent.clone());
             line_width = indent_width;
         } else if line_has_word {
-            output.push(b" ");
+            output = core::mem::take(&mut output).push(b" ");
             line_width += 1;
         }
-        output.copy(doc, start..end);
+        output = core::mem::take(&mut output).copy(doc, start..end);
         line_width += width;
         line_has_word = true;
         ControlFlow::Continue(())
@@ -216,10 +222,6 @@ fn visit_comment_sites(
     record_line(at, end)
 }
 
-pub(super) fn comment_dwim(ed: Editor) -> Editor {
-    comment_with_growth_limit(ed, MAX_TEXT_EDIT_GROWTH_BYTES)
-}
-
 fn comment_with_growth_limit(ed: Editor, growth_limit: usize) -> Editor {
     let Some(prefix) = ed
         .syntax_registry()
@@ -286,10 +288,119 @@ fn comment_with_growth_limit(ed: Editor, growth_limit: usize) -> Editor {
     }
 }
 
+fn is_word_unit(unit: Unit) -> bool {
+    let Unit::Char(ch) = unit else { return false };
+    if ch.is_ascii() {
+        return ch.is_ascii_alphanumeric() || ch == '_';
+    }
+    !matches!(
+        ch as u32,
+        0x0080..=0x00BF | 0x00D7 | 0x00F7 | 0x2000..=0x206F | 0x2190..=0x27BF
+            | 0x3000..=0x303F | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40
+            | 0xFF5B..=0xFF65
+    )
+}
+
+/// Finds the next word, stopping at its far edge.
+#[must_use]
+pub fn word_range(doc: &Doc, pos: usize, backward: bool) -> Option<(usize, usize)> {
+    let pos = doc.floor_boundary(pos);
+    let mut word = None;
+    let visit = |at, unit, len| {
+        if is_word_unit(unit) {
+            let end = at + len;
+            word = Some(match word {
+                None => (at, end),
+                Some((_, last)) if backward => (at, last),
+                Some((first, _)) => (first, end),
+            });
+        } else if word.is_some() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    };
+    let _ = if backward {
+        doc.try_for_each_unit_rev(0..pos, visit)
+    } else {
+        doc.try_for_each_unit(pos..doc.total_bytes(), visit)
+    }
+    .expect("word scan range is on unit boundaries");
+    word
+}
+
+enum CaseMode {
+    Up,
+    Down,
+    Cap,
+}
+
+/// Converts valid UTF-8 word bytes according to `mode`.
+fn convert_utf8_case(mode: CaseMode, bytes: &[u8]) -> Vec<u8> {
+    let valid = core::str::from_utf8(bytes).expect("word_range yields only Unit::Char");
+    match mode {
+        CaseMode::Up => valid.to_uppercase().into_bytes(),
+        CaseMode::Down => valid.to_lowercase().into_bytes(),
+        CaseMode::Cap => {
+            let mut out = String::with_capacity(valid.len());
+            let mut chars = valid.chars();
+            if let Some(first) = chars.next() {
+                out.extend(first.to_uppercase());
+            }
+            for ch in chars {
+                out.extend(ch.to_lowercase());
+            }
+            out.into_bytes()
+        }
+    }
+}
+
+fn transform_word_case(ed: Editor, mode: CaseMode) -> Editor {
+    let doc = ed.buffer().text();
+    let Some((start, end)) = word_range(doc, ed.window().point, false) else {
+        return ed;
+    };
+    let bytes = doc_range_bytes(doc, start..end);
+    let converted = convert_utf8_case(mode, &bytes);
+    if bytes == converted {
+        return ed.move_point(end);
+    }
+    let (ed, applied) = ed.replace_range(start, end, &converted);
+    if applied {
+        ed.move_point(start + converted.len())
+    } else {
+        ed
+    }
+}
+
+pub(crate) fn upcase_word(ed: Editor, fx: Effects) -> (Editor, Effects) {
+    (transform_word_case(ed, CaseMode::Up), fx)
+}
+
+pub(crate) fn downcase_word(ed: Editor, fx: Effects) -> (Editor, Effects) {
+    (transform_word_case(ed, CaseMode::Down), fx)
+}
+
+pub(crate) fn capitalize_word(ed: Editor, fx: Effects) -> (Editor, Effects) {
+    (transform_word_case(ed, CaseMode::Cap), fx)
+}
+
+pub(crate) fn fill_paragraph_cmd(ed: Editor, fx: Effects) -> (Editor, Effects) {
+    (fill_with_growth_limit(ed, MAX_TEXT_EDIT_GROWTH_BYTES), fx)
+}
+
+pub(crate) fn comment_dwim_cmd(ed: Editor, fx: Effects) -> (Editor, Effects) {
+    (
+        comment_with_growth_limit(ed, MAX_TEXT_EDIT_GROWTH_BYTES),
+        fx,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{Config, Setting, Value};
+    use crate::{Config, Setting, Value};
+    use alloc::borrow::ToOwned;
+    use alloc::vec;
 
     #[test]
     fn fill_batches_short_words_into_document_sized_slices() {
@@ -323,7 +434,7 @@ mod tests {
 
     #[test]
     fn comment_sites_cross_slice_boundaries_in_reverse_order() {
-        let indent = " ".repeat(2 * crate::core::MAX_SLICE_BYTES);
+        let indent = " ".repeat(2 * MAX_SLICE_BYTES);
         let doc = Doc::from_bytes(format!("first\n\n{indent}// last\n").as_bytes());
         let mut sites = Vec::new();
         let flow = visit_comment_sites(&doc, 0..doc.total_bytes(), "//", false, |at, remove| {

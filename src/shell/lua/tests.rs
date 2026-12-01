@@ -3,13 +3,27 @@ pub(super) fn script(
     ed: crate::core::Editor,
     src: &str,
 ) -> (crate::core::Editor, mlua::Result<()>) {
-    crate::shell::run_source(ed, lua, "=test", src)
+    crate::shell::run_source(
+        ed,
+        lua,
+        "=test",
+        src,
+        &crate::shell::RecoveryPolicy::Disabled,
+    )
 }
 use super::*;
 use crate::core::Config;
 use crate::core::effect::Event;
-use crate::shell::{handle, run_source};
+use crate::shell::test_helpers::handle;
 use mlua::Table;
+
+fn bootstrap(ed: Editor, lua: &mlua::Lua) -> Editor {
+    crate::shell::lua::bootstrap(ed, lua, &crate::shell::RecoveryPolicy::Disabled)
+}
+
+fn run_source(ed: Editor, lua: &mlua::Lua, name: &str, src: &str) -> (Editor, mlua::Result<()>) {
+    crate::shell::run_source(ed, lua, name, src, &crate::shell::RecoveryPolicy::Disabled)
+}
 
 #[test]
 fn mutate_editor_preserves_cell_on_error() {
@@ -135,7 +149,8 @@ fn word_and_comment_commands_preserve_raw_non_utf8_bytes() {
         ed.message()
     );
     assert!(
-        crate::test_support::doc_bytes(ed.buffer().text()).contains(&0xff),
+        crate::core::doc_range_bytes(ed.buffer().text(), 0..ed.buffer().text().total_bytes())
+            .contains(&0xff),
         "Raw byte 0xff was lost or corrupted!"
     );
 }

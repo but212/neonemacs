@@ -2,11 +2,10 @@
 //! `scroll` adjusts each window's `top` and `left_col` so point stays visible, and warms
 //! multi-line syntax state caches for the visible viewport.
 
+use crate::Doc;
 use crate::config::Toggles;
 use crate::editor::{Dir, Editor, Layout, Window};
 use crate::width::{Metrics, column};
-use crate::{Doc, line_to_offset, offset_to_line};
-use alloc::vec;
 use alloc::vec::Vec;
 
 pub const HUGE_FILE_SYNTAX_BYTES: usize = 100 << 20;
@@ -19,9 +18,16 @@ pub struct Rect {
     pub h: usize,
 }
 
-fn rects(layout: &Layout, rect: Rect) -> Vec<Rect> {
+fn collect_windows(
+    layout: &Layout,
+    rect: Rect,
+    mut out: Vec<(Window, Rect)>,
+) -> Vec<(Window, Rect)> {
     match layout {
-        Layout::Leaf(_) => vec![rect],
+        Layout::Leaf(window) => {
+            out.push((*window, rect));
+            out
+        }
         Layout::Split { dir, first, second } => {
             let (first_rect, second_rect) = match dir {
                 Dir::Below => {
@@ -47,55 +53,36 @@ fn rects(layout: &Layout, rect: Rect) -> Vec<Rect> {
                     )
                 }
             };
-            let mut out = rects(first, first_rect);
-            out.extend(rects(second, second_rect));
-            out
+            let out = collect_windows(first, first_rect, out);
+            collect_windows(second, second_rect, out)
         }
     }
 }
 
-/// Screen area of every window, in layout order. The last row is the echo area.
+/// Windows paired with their screen areas, in layout order. The last row is the echo area.
 #[must_use]
-pub fn areas(ed: &Editor, cols: usize, rows: usize) -> Vec<Rect> {
+pub fn windows_with_areas(ed: &Editor, cols: usize, rows: usize) -> Vec<(Window, Rect)> {
     let body = Rect {
         x: 0,
         y: 0,
         w: cols,
         h: rows.saturating_sub(1),
     };
-    rects(ed.windows().layout(), body)
+    collect_windows(ed.windows().layout(), body, Vec::new())
 }
 
-/// Moves each window's `top` and `left_col` so that its point is visible, and warms
-/// multi-line syntax state caches for the visible viewport.
+/// Scrolls the editor and returns its updated windows paired with the areas used for scrolling.
 #[must_use]
-pub fn scroll(ed: Editor, cols: usize, rows: usize) -> Editor {
+pub fn scroll_with_areas(ed: Editor, cols: usize, rows: usize) -> (Editor, Vec<(Window, Rect)>) {
     let m = ed.config().metrics();
     let highlight_on = ed.config().toggles().contains(Toggles::SYNTAX_HIGHLIGHT);
-    let win_areas: Vec<(Window, Rect)> = ed
-        .windows()
-        .windows()
-        .into_iter()
-        .copied()
-        .zip(areas(&ed, cols, rows))
-        .collect();
-    let scrolled: Vec<(Window, Rect)> = win_areas
-        .into_iter()
-        .map(|(w, area)| {
-            (
-                scroll_window(ed.buffer_by_id(w.buffer).text(), w, area, m),
-                area,
-            )
-        })
-        .collect();
-    let mut ed = ed.with_windows(|mut win| {
-        for (i, (w, _)) in scrolled.iter().enumerate() {
-            win = win.set_leaf(i, *w);
-        }
-        win
-    });
+    let mut scrolled = windows_with_areas(&ed, cols, rows);
+    for (window, area) in &mut scrolled {
+        *window = scroll_window(ed.buffer_by_id(window.buffer).text(), *window, *area, m);
+    }
+    let mut ed = ed.with_windows(|win| win.replace_windows(scrolled.iter().map(|&(w, _)| w)));
     if highlight_on {
-        for (w, area) in scrolled {
+        for &(w, area) in &scrolled {
             let buf = ed.buffer_by_id(w.buffer);
             let huge = buf.text().total_bytes() >= HUGE_FILE_SYNTAX_BYTES;
             let syntax = ed.syntax_registry().find_by_filename(buf.name()).cloned();
@@ -109,7 +96,7 @@ pub fn scroll(ed: Editor, cols: usize, rows: usize) -> Editor {
             }
         }
     }
-    ed
+    (ed, scrolled)
 }
 
 fn scroll_window(text: &Doc, mut w: Window, area: Rect, m: Metrics) -> Window {
@@ -118,10 +105,10 @@ fn scroll_window(text: &Doc, mut w: Window, area: Rect, m: Metrics) -> Window {
     let width = area.w.max(1);
     let total = text.total_bytes();
     let p = text.floor_boundary(w.point.min(total));
-    let p_line = offset_to_line(text, p).expect("floor_boundary is valid");
+    let p_line = text.offset_to_line(p).expect("floor_boundary is valid");
     let top_line = crate::line_at(text, w.top);
     if p < w.top || p_line.saturating_sub(top_line) >= height {
-        w.top = line_to_offset(text, p_line).expect("p_line < total_lines");
+        w.top = text.line_to_offset(p_line).expect("p_line < total_lines");
     }
     let col = column(text, p, m);
     if col < w.left_col {
@@ -138,12 +125,45 @@ mod tests {
     use crate::config::Config;
 
     #[test]
+    fn windows_keep_their_areas_in_nested_odd_sized_splits() {
+        let ed = Editor::new(Config::default())
+            .with_windows(|wm| wm.split(Dir::Right).split(Dir::Below));
+        let expected = [
+            Rect {
+                x: 0,
+                y: 0,
+                w: 6,
+                h: 4,
+            },
+            Rect {
+                x: 0,
+                y: 4,
+                w: 6,
+                h: 3,
+            },
+            Rect {
+                x: 6,
+                y: 0,
+                w: 5,
+                h: 7,
+            },
+        ];
+        let (ed, windows) = scroll_with_areas(ed, 11, 8);
+        assert_eq!(windows, windows_with_areas(&ed, 11, 8));
+        assert_eq!(windows.len(), expected.len());
+        for ((window, area), expected_area) in windows.into_iter().zip(expected) {
+            assert_eq!(area, expected_area);
+            assert_eq!(window.height as usize, area.h - 1);
+        }
+    }
+
+    #[test]
     fn scroll_records_body_height_per_window() {
         let ed = Editor::new(Config::default());
         assert_eq!(ed.window().height, 0);
-        let ed = scroll(ed, 20, 6);
+        let ed = scroll_with_areas(ed, 20, 6).0;
         assert_eq!(ed.window().height, 4);
-        let ed = scroll(ed.with_windows(|wm| wm.split(Dir::Below)), 20, 10);
+        let ed = scroll_with_areas(ed.with_windows(|wm| wm.split(Dir::Below)), 20, 10).0;
         assert!(ed.windows().windows().iter().all(|w| w.height >= 1));
     }
 }

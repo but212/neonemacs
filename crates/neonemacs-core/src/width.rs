@@ -145,17 +145,6 @@ pub fn bytes_width(bytes: &[u8], m: Metrics) -> usize {
     advance_width(bytes, 0, m)
 }
 
-/// Display columns occupied by string `s`, starting at column 0.
-#[must_use]
-pub fn str_width(s: &str, m: Metrics) -> usize {
-    let ascii = ascii_printable_run(s.as_bytes());
-    let mut col = ascii;
-    for ch in s[ascii..].chars() {
-        col += unit_width(Unit::Char(ch), col, m);
-    }
-    col
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -181,10 +170,10 @@ mod tests {
         assert_eq!(unit_width(Unit::Char('\u{11AB}'), 0, M8), 0);
         assert_eq!(unit_width(Unit::Char('\u{200D}'), 0, M8), 0);
 
-        assert_eq!(str_width("hello", M8), 5);
-        assert_eq!(str_width("가나", M8), 4);
-        assert_eq!(str_width("\t", M8), 8);
-        assert_eq!(str_width("a\tb", M8), 9);
+        assert_eq!(bytes_width(b"hello", M8), 5);
+        assert_eq!(bytes_width("가나".as_bytes(), M8), 4);
+        assert_eq!(bytes_width(b"\t", M8), 8);
+        assert_eq!(bytes_width(b"a\tb", M8), 9);
         assert_eq!(bytes_width(&[0x85], M8), 3);
         assert_eq!(bytes_width(&[0xF0, 0x9F], M8), 4);
     }
@@ -201,7 +190,7 @@ mod tests {
             assert_eq!(unit_width(Unit::Char('\u{1}'), 0, m), 2);
             assert_eq!(unit_width(Unit::Char('\u{301}'), 0, m), 0);
         }
-        assert_eq!(str_width("a\u{203B}", wide), 3);
+        assert_eq!(bytes_width("a\u{203B}".as_bytes(), wide), 3);
         let t = Doc::from_bytes("\u{203B}x".as_bytes());
         assert_eq!(column(&t, 3, wide), 2);
         assert_eq!(column(&t, 3, narrow), 1);

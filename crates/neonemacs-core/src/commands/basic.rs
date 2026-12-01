@@ -4,7 +4,7 @@ use crate::editor::{Buffer, BufferId, Confirm, Dir, Editor, LastCommand, Window}
 use crate::effect::Effects;
 use crate::width::{column, pos_and_column};
 use crate::window::WindowManager;
-use crate::{Doc, line_end, line_start, line_to_offset, offset_to_line, total_lines};
+use crate::{Doc, line_end, line_start};
 
 /// Helper for region lookup on `Editor`.
 pub(crate) fn region(ed: &Editor) -> Option<(usize, usize)> {
@@ -56,12 +56,17 @@ fn vertical(ed: Editor, down: bool) -> Editor {
         LastCommand::Vertical { col } => col,
         _ => column(text, p, m),
     };
-    let line = offset_to_line(text, p).expect("floor_boundary is valid");
+    let line = text.offset_to_line(p).expect("floor_boundary is valid");
     let target = if down {
-        (line + 1 < total_lines(text))
-            .then(|| line_to_offset(text, line + 1).expect("line + 1 < total_lines"))
+        (line + 1 < text.total_lines()).then(|| {
+            text.line_to_offset(line + 1)
+                .expect("line + 1 < total_lines")
+        })
     } else {
-        (line > 0).then(|| line_to_offset(text, line - 1).expect("line - 1 < total_lines"))
+        (line > 0).then(|| {
+            text.line_to_offset(line - 1)
+                .expect("line - 1 < total_lines")
+        })
     };
     let target_pos = target.map(|start| pos_and_column(text, start, goal, m).0);
     let ed = if let Some(pos) = target_pos {
@@ -82,7 +87,9 @@ pub(crate) fn recenter(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let half = (ed.window().height as usize) / 2;
     let text = ed.buffer().text();
     let line = crate::line_at(text, ed.window().point);
-    let top = line_to_offset(text, line.saturating_sub(half)).expect("line < total_lines");
+    let top = text
+        .line_to_offset(line.saturating_sub(half))
+        .expect("line < total_lines");
     (ed.with_window(|w| Window { top, ..w }), fx)
 }
 
@@ -230,10 +237,6 @@ pub fn switch_to(ed: Editor, id: BufferId) -> Editor {
     ed.show_buffer_in_window(index, id)
 }
 
-pub(crate) fn kill_buffer_now(ed: Editor, id: BufferId, fx: Effects) -> (Editor, Effects) {
-    (ed.kill_buffer_id(id), fx)
-}
-
 /// Kills buffer `id`. A modified buffer asks first.
 #[must_use]
 pub fn kill_buffer(ed: Editor, id: BufferId, fx: Effects) -> (Editor, Effects) {
@@ -246,7 +249,7 @@ pub fn kill_buffer(ed: Editor, id: BufferId, fx: Effects) -> (Editor, Effects) {
             fx,
         )
     } else {
-        kill_buffer_now(ed, id, fx)
+        (ed.kill_buffer_id(id), fx)
     }
 }
 
@@ -257,15 +260,15 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
+    use crate::Doc;
     use crate::editor::{KillRing, Mode};
     use crate::file::Backing;
-    use crate::test_support::{editor, keys, point, run_command, set_mark, text, typ};
-    use crate::{Doc, line_to_offset, offset_to_line};
+    use crate::test_support::{keys, run_command, set_mark, text, typ};
 
     #[test]
     fn the_mark_is_active_until_an_edit_cancel_or_copy() {
         // I-47
-        let ed = set_mark(keys(typ(editor(), "abc"), "C-a"));
+        let ed = set_mark(keys(typ(Editor::default(), "abc"), "C-a"));
         assert!(ed.buffer().mark_active());
 
         // An edit keeps the mark position but ends the region.
@@ -288,33 +291,33 @@ mod tests {
 
     #[test]
     fn motion_hangul_moves_by_character() {
-        let ed = typ(editor(), "가나다");
-        assert_eq!(point(&ed), 9);
+        let ed = typ(Editor::default(), "가나다");
+        assert_eq!(ed.window().point, 9);
         let ed = keys(ed, "C-b");
-        assert_eq!(point(&ed), 6);
+        assert_eq!(ed.window().point, 6);
         let ed = keys(ed, "C-b C-b");
-        assert_eq!(point(&ed), 0);
+        assert_eq!(ed.window().point, 0);
         let ed = keys(ed, "C-f");
-        assert_eq!(point(&ed), 3);
+        assert_eq!(ed.window().point, 3);
         let ed = keys(ed, "C-e");
-        assert_eq!(point(&ed), 9);
+        assert_eq!(ed.window().point, 9);
         let ed = keys(ed, "C-a");
-        assert_eq!(point(&ed), 0);
+        assert_eq!(ed.window().point, 0);
     }
 
     #[test]
     fn motion_vertical_keeps_goal_column() {
         // Lines: "ab가" (bytes 0..5, columns 0..4), "cd" (bytes 6..8), "" (byte 9).
-        let ed = typ(editor(), "ab가\ncd\n");
-        assert_eq!(point(&ed), 9);
+        let ed = typ(Editor::default(), "ab가\ncd\n");
+        assert_eq!(ed.window().point, 9);
         let ed = keys(ed, "C-p");
-        assert_eq!(point(&ed), 6);
+        assert_eq!(ed.window().point, 6);
         let ed = keys(ed, "C-e C-p");
         // Goal column 2 is the start of "가", which is two columns wide.
-        assert_eq!(point(&ed), 2);
+        assert_eq!(ed.window().point, 2);
         let ed = keys(ed, "C-n");
         // The goal survives the vertical move; "cd" is only two columns wide, so it clamps.
-        assert_eq!(point(&ed), 8);
+        assert_eq!(ed.window().point, 8);
     }
 
     fn numbered(n: usize) -> String {
@@ -341,18 +344,20 @@ mod tests {
 
     #[test]
     fn recenter_is_safe_before_first_render() {
-        let ed = typ(editor(), &numbered(5));
+        let ed = typ(Editor::default(), &numbered(5));
         assert_eq!(ed.window().height, 0);
         let ed = run_command(ed, recenter);
         // With no known height the point's own line becomes the top.
         let t = ed.buffer().text();
-        let line = offset_to_line(t, t.floor_boundary(point(&ed))).unwrap();
-        assert_eq!(top(&ed), line_to_offset(t, line).unwrap());
+        let line = t
+            .offset_to_line(t.floor_boundary(ed.window().point))
+            .unwrap();
+        assert_eq!(top(&ed), t.line_to_offset(line).unwrap());
     }
 
     #[test]
     fn recenter_puts_point_line_on_middle_row_and_clamps_to_start() {
-        let base = with_height(typ(editor(), &numbered(30)), 10);
+        let base = with_height(typ(Editor::default(), &numbered(30)), 10);
         let ed = base.clone().with_window(|w| Window {
             point: ls(20),
             top: 0,
@@ -361,7 +366,7 @@ mod tests {
         let before = ed.buffer().text().total_bytes();
         let ed = run_command(ed, recenter);
         assert_eq!(top(&ed), ls(15));
-        assert_eq!(point(&ed), ls(20));
+        assert_eq!(ed.window().point, ls(20));
         assert_eq!(ed.buffer().text().total_bytes(), before);
 
         let ed = base.with_window(|w| Window { point: 3 * 2, ..w });
@@ -371,30 +376,30 @@ mod tests {
 
     #[test]
     fn motion_delete_hangul() {
-        let ed = typ(editor(), "가나다");
+        let ed = typ(Editor::default(), "가나다");
         let ed = keys(ed, "DEL");
         assert_eq!(text(&ed), "가나");
-        assert_eq!(point(&ed), 6);
+        assert_eq!(ed.window().point, 6);
         let ed = keys(ed, "C-a C-d");
         assert_eq!(text(&ed), "나");
     }
 
     #[test]
     fn kill_ring_region_and_yank() {
-        let ed = typ(editor(), "abc");
+        let ed = typ(Editor::default(), "abc");
         let ed = set_mark(keys(ed, "C-a"));
         let ed = keys(ed, "C-f C-f");
         let ed = keys(ed, "C-w");
         assert_eq!(text(&ed), "c");
-        assert_eq!(point(&ed), 0);
+        assert_eq!(ed.window().point, 0);
         let ed = keys(ed, "C-y");
         assert_eq!(text(&ed), "abc");
-        assert_eq!(point(&ed), 2);
+        assert_eq!(ed.window().point, 2);
     }
 
     #[test]
     fn kill_ring_yank_pop_cycles() {
-        let ed = editor().with_kill_ring(|_| {
+        let ed = Editor::default().with_kill_ring(|_| {
             KillRing::new()
                 .push(Doc::from_bytes(b"A"), 10)
                 .push(Doc::from_bytes(b"B"), 10)
@@ -411,7 +416,7 @@ mod tests {
     fn yank_pop_refuses_to_delete_bytes_outside_the_yank() {
         for (original, pos, inserted) in [(&[0xC3][..], 1, 0xA9), (&[0xA9][..], 0, 0xC3)] {
             let entries = vec![Doc::from_bytes(b"hello"), Doc::from_bytes(&[inserted])];
-            let ed = editor()
+            let ed = Editor::default()
                 .with_current_buffer(|b| b.with_text(Doc::from_bytes(original)))
                 .move_point(pos)
                 .with_kill_ring(|_| {
@@ -422,10 +427,10 @@ mod tests {
                 });
             let ed = run_command(ed, yank);
             assert_eq!(text(&ed), "é");
-            let yank_point = point(&ed);
+            let yank_point = ed.window().point;
             let ed = run_command(ed, yank_pop);
             assert_eq!(text(&ed), "é");
-            assert_eq!(point(&ed), yank_point);
+            assert_eq!(ed.window().point, yank_point);
             assert_eq!(ed.kill_ring().entries(), &entries);
             assert_eq!(ed.message(), "Yank merged with neighboring UTF-8 bytes");
         }
@@ -434,7 +439,7 @@ mod tests {
     #[test]
     fn yank_and_yank_pop_on_view_only_leave_kill_ring_and_last_unmutated() {
         let initial_ring = [Doc::from_bytes(b"A"), Doc::from_bytes(b"B")];
-        let ed = editor()
+        let ed = Editor::default()
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc")).set_view_only(true))
             .with_kill_ring(|_| {
                 initial_ring
@@ -445,7 +450,7 @@ mod tests {
 
         let ed = run_command(ed, yank);
         assert_eq!(text(&ed), "abc");
-        assert_eq!(point(&ed), 0);
+        assert_eq!(ed.window().point, 0);
         assert_eq!(ed.message(), "Buffer is read-only");
         assert_eq!(ed.last(), LastCommand::Other);
         assert_eq!(ed.kill_ring().entries(), &initial_ring);
@@ -457,7 +462,7 @@ mod tests {
         assert_eq!(ed.kill_ring().entries(), &initial_ring);
 
         // Even if buffer becomes read-only right after a successful yank, yank-pop must not rotate.
-        let ed = editor()
+        let ed = Editor::default()
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc")))
             .with_kill_ring(|_| {
                 initial_ring
@@ -476,29 +481,29 @@ mod tests {
 
     #[test]
     fn windows_keep_independent_points() {
-        let ed = typ(editor(), "abcd");
+        let ed = typ(Editor::default(), "abcd");
         let ed = run_command(ed, |e, fx| (split(e, Dir::Below), fx));
-        assert_eq!(ed.leaf_count(), 2);
+        assert_eq!(ed.windows().leaf_count(), 2);
         let ed = ed.with_window(|w| Window { point: 3, ..w });
         let ed = run_command(ed, other_window);
-        assert_eq!(point(&ed), 4);
+        assert_eq!(ed.window().point, 4);
         let ed = run_command(ed, delete_other_windows);
-        assert_eq!(ed.leaf_count(), 1);
-        assert_eq!(point(&ed), 4);
+        assert_eq!(ed.windows().leaf_count(), 1);
+        assert_eq!(ed.window().point, 4);
     }
 
     #[test]
     fn buffers_remember_point_and_kill_falls_back() {
         let (ed, other) =
-            typ(editor(), "hi").add_buffer("b2", Doc::from_bytes(b"xyz"), Backing::None);
+            typ(Editor::default(), "hi").add_buffer("b2", Doc::from_bytes(b"xyz"), Backing::None);
         let ed = switch_to(ed, other);
-        assert_eq!(point(&ed), 0);
+        assert_eq!(ed.window().point, 0);
         let ed = keys(ed, "C-e");
-        assert_eq!(point(&ed), 3);
+        assert_eq!(ed.window().point, 3);
         let ed = switch_to(ed, BufferId(0));
-        assert_eq!(point(&ed), 2);
+        assert_eq!(ed.window().point, 2);
         let ed = switch_to(ed, other);
-        assert_eq!(point(&ed), 3);
+        assert_eq!(ed.window().point, 3);
 
         let (ed, _) = kill_buffer(ed, other, Vec::new());
         assert_eq!(ed.buffers().len(), 1);
@@ -507,7 +512,7 @@ mod tests {
 
     #[test]
     fn killing_last_buffer_makes_scratch() {
-        let ed = editor();
+        let ed = Editor::default();
         let only = ed.window().buffer;
         let (ed, _) = kill_buffer(ed, only, Vec::new());
         assert_eq!(ed.buffers().len(), 1);
@@ -517,7 +522,7 @@ mod tests {
 
     #[test]
     fn kill_modified_buffer_asks() {
-        let (ed, other) = editor().add_buffer("b2", Doc::default(), Backing::None);
+        let (ed, other) = Editor::default().add_buffer("b2", Doc::default(), Backing::None);
         let ed = switch_to(ed, other);
         let ed = typ(ed, "x");
         let ed = switch_to(ed, BufferId(0));
@@ -539,7 +544,7 @@ mod tests {
 
     #[test]
     fn kill_region_on_view_only_keeps_mark() {
-        let ed = typ(editor(), "abcdef");
+        let ed = typ(Editor::default(), "abcdef");
         let ed = set_mark(keys(ed, "C-a"));
         let ed = keys(ed, "C-f C-f");
         let ed = ed.with_current_buffer(|b| b.set_view_only(true));
@@ -552,7 +557,7 @@ mod tests {
 
     #[test]
     fn switch_to_resets_last_command() {
-        let ed = typ(editor(), "abc");
+        let ed = typ(Editor::default(), "abc");
         let ed = set_mark(keys(ed, "C-a"));
         let ed = keys(ed, "C-f C-w C-y");
         assert!(matches!(ed.last(), LastCommand::Yank { .. }));

@@ -274,13 +274,13 @@ pub(crate) fn compute_seam_merge(
     }
 
     SeamMerge {
+        left_merged,
+        right_merged,
         k_left,
         k_right,
         abs_insert_left,
         abs_insert_right,
-        left_merged,
         left_merged_len,
-        right_merged,
         right_merged_len,
     }
 }

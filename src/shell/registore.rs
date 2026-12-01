@@ -6,7 +6,6 @@ use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use std::fs::{File, Permissions};
 use std::io::{self, BufWriter, Write};
-use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -52,18 +51,6 @@ fn check_visited_parent(path: &Path, expected: (u64, u64)) -> io::Result<()> {
     Ok(())
 }
 
-/// Persists a single file name relative to an already-open directory.
-pub(crate) fn persist_with_header_in(
-    parent: &Dir,
-    name: &Path,
-    header: &[u8],
-    doc: &Doc,
-    eol: Eol,
-    permissions: Option<Permissions>,
-) -> io::Result<()> {
-    persist(parent, name, header, doc, eol, permissions, None)
-}
-
 fn create_temp(dir: &Dir, name: &str, _permissions: Option<&Permissions>) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -91,7 +78,7 @@ fn remove_temp(dir: &Dir, name: &str) {
     let _ = dir.remove_file(name);
 }
 
-fn persist(
+pub(crate) fn persist(
     parent: &Dir,
     name: &Path,
     header: &[u8],
@@ -122,21 +109,7 @@ fn persist(
         if !header.is_empty() {
             w.write_all(header)?;
         }
-        let flow = doc
-            .try_for_each_slice(0..doc.total_bytes(), |chunk| {
-                let res = match eol {
-                    Eol::Lf => w.write_all(chunk),
-                    Eol::Crlf => write_crlf_slice(&mut w, chunk),
-                };
-                match res {
-                    Ok(()) => ControlFlow::Continue(()),
-                    Err(e) => ControlFlow::Break(e),
-                }
-            })
-            .expect("full range is valid");
-        if let ControlFlow::Break(e) = flow {
-            return Err(e);
-        }
+        crate::core::encode_doc_eol(doc, eol, |chunk| w.write_all(chunk))?;
 
         w.flush()?;
         w.get_ref().sync_data()?;
@@ -168,18 +141,6 @@ fn persist(
         remove_temp(parent, &tmp_path);
     }
     result
-}
-
-fn write_crlf_slice(w: &mut impl Write, slice: &[u8]) -> io::Result<()> {
-    for (i, part) in slice.split(|&b| b == b'\n').enumerate() {
-        if i > 0 {
-            w.write_all(b"\r\n")?;
-        }
-        if !part.is_empty() {
-            w.write_all(part)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -302,7 +263,7 @@ mod tests {
         let name = Path::new("rec.bin");
         let doc = Doc::from_bytes(b"line1\nline2");
 
-        persist_with_header_in(&parent, name, b"HDR\x01", &doc, Eol::Crlf, None).unwrap();
+        persist(&parent, name, b"HDR\x01", &doc, Eol::Crlf, None, None).unwrap();
         assert_eq!(
             fs::read(dir.path().join(name)).unwrap(),
             b"HDR\x01line1\r\nline2"

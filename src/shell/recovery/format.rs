@@ -1,9 +1,7 @@
 //! Pure `.rec` crash-recovery format, naming, and size-validation logic.
 
-use crate::{BufferId, Doc, Eol, total_lines};
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
+use crate::core::{BufferId, Doc, Eol};
+use std::io;
 
 pub const REC_MAGIC: &[u8; 8] = b"NEONREC1";
 pub const REC_HEADER_PREFIX_LEN: usize = REC_MAGIC.len() + 4;
@@ -32,33 +30,8 @@ pub struct RecoveryMeta {
     pub path: Option<String>,
 }
 
-/// Errors produced when encoding, validating, or parsing `.rec` recovery data.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecoveryError {
-    InvalidEscape,
-    HeaderExceedsLimit,
-    NonUtf8Header,
-    MalformedHeaderLine,
-    MissingField(&'static str),
-    InvalidMagic,
-    TruncatedHeader,
-    BodyExceedsLimit { max: u64 },
-}
-
-impl RecoveryError {
-    #[must_use]
-    pub fn message(&self) -> String {
-        match self {
-            Self::InvalidEscape => "invalid escape in recovery header".into(),
-            Self::HeaderExceedsLimit => "recovery header exceeds size limit".into(),
-            Self::NonUtf8Header => "non-utf8 recovery header".into(),
-            Self::MalformedHeaderLine => "malformed recovery header line".into(),
-            Self::MissingField(field) => format!("missing {field}"),
-            Self::InvalidMagic => "invalid recovery file magic".into(),
-            Self::TruncatedHeader => "truncated recovery header".into(),
-            Self::BodyExceedsLimit { max } => format!("recovery body exceeds {max} bytes"),
-        }
-    }
+fn invalid_data(msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
 /// Computes the per-instance, per-buffer recovery file name (`<pid>-<id>-<hash>.rec`).
@@ -96,7 +69,7 @@ fn escape_field(s: &str) -> String {
     out
 }
 
-fn unescape_field(s: &str) -> Result<String, RecoveryError> {
+fn unescape_field(s: &str) -> io::Result<String> {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(ch) = chars.next() {
@@ -108,7 +81,7 @@ fn unescape_field(s: &str) -> Result<String, RecoveryError> {
             Some('\\') => out.push('\\'),
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
-            _ => return Err(RecoveryError::InvalidEscape),
+            _ => return Err(invalid_data("invalid escape in recovery header")),
         }
     }
     Ok(out)
@@ -117,13 +90,13 @@ fn unescape_field(s: &str) -> Result<String, RecoveryError> {
 /// Encodes a `.rec` header (magic + length + metadata lines) for `snap`.
 ///
 /// # Errors
-/// Returns `RecoveryError::HeaderExceedsLimit` if the serialized metadata exceeds
+/// Returns `io::ErrorKind::InvalidData` if the serialized metadata exceeds
 /// `MAX_RECOVERY_HEADER_BYTES`.
 pub fn encode_header(
     pid: u32,
     snap: &RecoverySnapshot,
     timestamp_secs: u64,
-) -> Result<Vec<u8>, RecoveryError> {
+) -> io::Result<Vec<u8>> {
     let eol = match snap.eol {
         Eol::Lf => "lf",
         Eol::Crlf => "crlf",
@@ -141,7 +114,7 @@ pub fn encode_header(
 
     let meta_bytes = meta.as_bytes();
     if meta_bytes.len() > MAX_RECOVERY_HEADER_BYTES {
-        return Err(RecoveryError::HeaderExceedsLimit);
+        return Err(invalid_data("recovery header exceeds size limit"));
     }
     let len = u32::try_from(meta_bytes.len()).expect("the header size limit fits in u32");
     let mut out = Vec::with_capacity(REC_HEADER_PREFIX_LEN + meta_bytes.len());
@@ -155,15 +128,17 @@ pub fn encode_header(
 /// header payload length in bytes.
 ///
 /// # Errors
-/// Returns `RecoveryError::InvalidMagic` or `RecoveryError::HeaderExceedsLimit`.
-pub fn parse_header_prefix(prefix: &[u8; REC_HEADER_PREFIX_LEN]) -> Result<usize, RecoveryError> {
+/// Returns `io::ErrorKind::InvalidData` if the magic is invalid or the header exceeds
+/// `MAX_RECOVERY_HEADER_BYTES`.
+pub fn parse_header_prefix(prefix: &[u8; REC_HEADER_PREFIX_LEN]) -> io::Result<usize> {
     let (magic, len_bytes) = prefix.split_at(REC_MAGIC.len());
     if magic != REC_MAGIC {
-        return Err(RecoveryError::InvalidMagic);
+        return Err(invalid_data("invalid recovery file magic"));
     }
-    let header_len = u32::from_le_bytes(len_bytes.try_into().expect("4-byte header length")) as usize;
+    let header_len =
+        u32::from_le_bytes(len_bytes.try_into().expect("4-byte header length")) as usize;
     if header_len > MAX_RECOVERY_HEADER_BYTES {
-        return Err(RecoveryError::HeaderExceedsLimit);
+        return Err(invalid_data("recovery header exceeds size limit"));
     }
     Ok(header_len)
 }
@@ -171,10 +146,11 @@ pub fn parse_header_prefix(prefix: &[u8; REC_HEADER_PREFIX_LEN]) -> Result<usize
 /// Parses the UTF-8 key-value payload of a `.rec` header.
 ///
 /// # Errors
-/// Returns `RecoveryError` if the payload is non-UTF-8, malformed, or missing required fields.
-pub fn parse_recovery_header(header_bytes: &[u8]) -> Result<RecoveryMeta, RecoveryError> {
+/// Returns `io::ErrorKind::InvalidData` if the payload is non-UTF-8, malformed, or missing
+/// required fields.
+pub fn parse_recovery_header(header_bytes: &[u8]) -> io::Result<RecoveryMeta> {
     let header_str =
-        core::str::from_utf8(header_bytes).map_err(|_| RecoveryError::NonUtf8Header)?;
+        core::str::from_utf8(header_bytes).map_err(|_| invalid_data("non-utf8 recovery header"))?;
 
     let mut pid = None;
     let mut buffer_id = None;
@@ -185,7 +161,7 @@ pub fn parse_recovery_header(header_bytes: &[u8]) -> Result<RecoveryMeta, Recove
 
     for line in header_str.lines() {
         let Some((k, v)) = line.split_once('=') else {
-            return Err(RecoveryError::MalformedHeaderLine);
+            return Err(invalid_data("malformed recovery header line"));
         };
         match k {
             "pid" => pid = v.parse::<u32>().ok(),
@@ -205,41 +181,22 @@ pub fn parse_recovery_header(header_bytes: &[u8]) -> Result<RecoveryMeta, Recove
     }
 
     Ok(RecoveryMeta {
-        pid: pid.ok_or(RecoveryError::MissingField("pid"))?,
-        buffer_id: buffer_id.ok_or(RecoveryError::MissingField("buffer_id"))?,
-        eol: eol.ok_or(RecoveryError::MissingField("eol"))?,
-        timestamp_secs: timestamp_secs.ok_or(RecoveryError::MissingField("timestamp"))?,
-        name: name.ok_or(RecoveryError::MissingField("name"))?,
+        pid: pid.ok_or_else(|| invalid_data("missing pid"))?,
+        buffer_id: buffer_id.ok_or_else(|| invalid_data("missing buffer_id"))?,
+        eol: eol.ok_or_else(|| invalid_data("missing eol"))?,
+        timestamp_secs: timestamp_secs.ok_or_else(|| invalid_data("missing timestamp"))?,
+        name: name.ok_or_else(|| invalid_data("missing name"))?,
         path,
     })
-}
-
-/// Parses a `.rec` recovery file slice into its metadata header and raw encoded body slice.
-///
-/// # Errors
-/// Returns `RecoveryError` if the magic, header length, or fields are truncated or malformed.
-pub fn parse_recovery_file(bytes: &[u8]) -> Result<(RecoveryMeta, &[u8]), RecoveryError> {
-    let prefix: &[u8; REC_HEADER_PREFIX_LEN] = bytes
-        .get(..REC_HEADER_PREFIX_LEN)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(RecoveryError::TruncatedHeader)?;
-    let header_len = parse_header_prefix(prefix)?;
-    let rest = &bytes[REC_HEADER_PREFIX_LEN..];
-    if rest.len() < header_len {
-        return Err(RecoveryError::TruncatedHeader);
-    }
-    let (header_bytes, body) = rest.split_at(header_len);
-    let meta = parse_recovery_header(header_bytes)?;
-    Ok((meta, body))
 }
 
 /// Validates that `bytes` does not exceed `max`.
 ///
 /// # Errors
-/// Returns `RecoveryError::BodyExceedsLimit` when `bytes > max`.
-pub const fn check_body_size(bytes: u64, max: u64) -> Result<(), RecoveryError> {
+/// Returns `io::ErrorKind::InvalidData` when `bytes > max`.
+pub fn check_body_size(bytes: u64, max: u64) -> io::Result<()> {
     if bytes > max {
-        return Err(RecoveryError::BodyExceedsLimit { max });
+        return Err(invalid_data(format!("recovery body exceeds {max} bytes")));
     }
     Ok(())
 }
@@ -248,7 +205,7 @@ pub const fn check_body_size(bytes: u64, max: u64) -> Result<(), RecoveryError> 
 #[must_use]
 pub fn encoded_body_len(snap: &RecoverySnapshot) -> u64 {
     let lf_count = if snap.eol == Eol::Crlf {
-        total_lines(&snap.doc) - 1
+        snap.doc.total_lines() - 1
     } else {
         0
     };
@@ -258,7 +215,7 @@ pub fn encoded_body_len(snap: &RecoverySnapshot) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::borrow::ToOwned;
+    use crate::shell::recovery::parse_recovery_file;
 
     #[test]
     fn fnv1a_64_and_escape_cr_and_short_header_roundtrip() {
@@ -286,8 +243,8 @@ mod tests {
 
         for short in [&b"NEONREC1"[..], &b"NEONREC1\x01\x00\x00"[..]] {
             assert_eq!(
-                parse_recovery_file(short).unwrap_err(),
-                RecoveryError::TruncatedHeader
+                parse_recovery_file(short).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
             );
         }
     }
@@ -298,8 +255,8 @@ mod tests {
         let len = u32::try_from(MAX_RECOVERY_HEADER_BYTES + 1).unwrap();
         bytes.extend_from_slice(&len.to_le_bytes());
         let err = parse_recovery_file(&bytes).unwrap_err();
-        assert_eq!(err, RecoveryError::HeaderExceedsLimit);
-        assert_eq!(err.message(), "recovery header exceeds size limit");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "recovery header exceeds size limit");
 
         let snap = RecoverySnapshot {
             buffer_id: BufferId(1),
@@ -309,8 +266,8 @@ mod tests {
             eol: Eol::Lf,
         };
         let err = encode_header(1, &snap, 0).unwrap_err();
-        assert_eq!(err, RecoveryError::HeaderExceedsLimit);
-        assert_eq!(err.message(), "recovery header exceeds size limit");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "recovery header exceeds size limit");
     }
 
     #[test]
@@ -325,7 +282,7 @@ mod tests {
         assert_eq!(encoded_body_len(&snap), 8);
         assert!(check_body_size(8, 8).is_ok());
         assert_eq!(
-            check_body_size(9, 8).unwrap_err().message(),
+            check_body_size(9, 8).unwrap_err().to_string(),
             "recovery body exceeds 8 bytes"
         );
     }

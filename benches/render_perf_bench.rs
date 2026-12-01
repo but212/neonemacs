@@ -3,7 +3,7 @@ use std::hint::black_box;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use neonemacs::core::render as core_render;
 use neonemacs::core::{Config, Editor};
-use neonemacs::shell::render::{Cell, RenderScratch, frame, render_into};
+use neonemacs::shell::render::{Cell, render_windows_into};
 
 fn make_lines_bytes(total_bytes: usize, line_len: usize) -> Vec<u8> {
     let mut buf = Vec::with_capacity(total_bytes);
@@ -35,13 +35,12 @@ fn bench_shell_render(c: &mut Criterion) {
         .boundary();
 
     let mut grid_100k: Vec<Cell> = Vec::new();
-    let mut scratch_100k = RenderScratch::default();
     group.bench_function("scroll_and_render_into_100kb_120x40", |b| {
         b.iter_batched(
             || ed_100k.clone(),
             |ed| {
-                let scrolled = core_render::scroll(ed, 120, 40);
-                let cursor = render_into(&scrolled, 120, 40, &mut grid_100k, &mut scratch_100k);
+                let (scrolled, windows) = core_render::scroll_with_areas(ed, 120, 40);
+                let cursor = render_windows_into(&scrolled, 120, 40, windows, &mut grid_100k);
                 black_box((cursor, grid_100k.len()))
             },
             BatchSize::SmallInput,
@@ -49,13 +48,12 @@ fn bench_shell_render(c: &mut Criterion) {
     });
 
     let mut grid_long: Vec<Cell> = Vec::new();
-    let mut scratch_long = RenderScratch::default();
     group.bench_function("scroll_and_render_into_long_line_120x40", |b| {
         b.iter_batched(
             || ed_long.clone(),
             |ed| {
-                let scrolled = core_render::scroll(ed, 120, 40);
-                let cursor = render_into(&scrolled, 120, 40, &mut grid_long, &mut scratch_long);
+                let (scrolled, windows) = core_render::scroll_with_areas(ed, 120, 40);
+                let cursor = render_windows_into(&scrolled, 120, 40, windows, &mut grid_long);
                 black_box((cursor, grid_long.len()))
             },
             BatchSize::SmallInput,
@@ -66,9 +64,10 @@ fn bench_shell_render(c: &mut Criterion) {
         b.iter_batched(
             || ed_100k.clone(),
             |ed| {
-                let scrolled = core_render::scroll(ed, 120, 40);
-                let f = frame(&scrolled, 120, 40);
-                black_box(f)
+                let (scrolled, windows) = core_render::scroll_with_areas(ed, 120, 40);
+                let mut cells = Vec::new();
+                let cursor = render_windows_into(&scrolled, 120, 40, windows, &mut cells);
+                black_box((cursor, cells))
             },
             BatchSize::SmallInput,
         );
@@ -78,9 +77,10 @@ fn bench_shell_render(c: &mut Criterion) {
         b.iter_batched(
             || ed_long.clone(),
             |ed| {
-                let scrolled = core_render::scroll(ed, 120, 40);
-                let f = frame(&scrolled, 120, 40);
-                black_box(f)
+                let (scrolled, windows) = core_render::scroll_with_areas(ed, 120, 40);
+                let mut cells = Vec::new();
+                let cursor = render_windows_into(&scrolled, 120, 40, windows, &mut cells);
+                black_box((cursor, cells))
             },
             BatchSize::SmallInput,
         );

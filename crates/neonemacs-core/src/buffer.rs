@@ -225,7 +225,7 @@ impl Buffer {
 
     #[must_use]
     pub fn ensure_syntax_cache(mut self, syntax: &SyntaxDef, through_line: usize) -> Self {
-        let total_lines = crate::total_lines(&self.text);
+        let total_lines = self.text.total_lines();
         let target = through_line.min(total_lines);
         let start_line = self.syntax_cache.len();
         if start_line >= target {
@@ -237,10 +237,10 @@ impl Buffer {
             self.syntax_cache[start_line - 1]
         };
         let total = self.text.total_bytes();
-        let mut start = crate::line_to_offset(&self.text, start_line).unwrap_or(total);
+        let mut start = self.text.line_to_offset(start_line).unwrap_or(total);
         for line in start_line..target {
             let next = if line + 1 < total_lines {
-                crate::line_to_offset(&self.text, line + 1).ok()
+                self.text.line_to_offset(line + 1).ok()
             } else {
                 None
             };
@@ -328,7 +328,6 @@ impl Buffer {
     pub(crate) fn apply_recorded(
         mut self,
         RecordedEdit { edit, span }: RecordedEdit,
-        remap_fn: impl Fn(usize) -> usize,
         undo_limit: usize,
     ) -> (Self, Option<usize>) {
         let (inverse, edit_offset) = match edit {
@@ -361,7 +360,7 @@ impl Buffer {
         }
         let clean_epoch = (!self.modified).then_some(self.epoch);
         self.modified = true;
-        let anchor = |a| self.text.floor_boundary(remap_fn(a));
+        let anchor = |a| self.text.floor_boundary(span.remap(a));
         self.mark = self.mark.deactivated().map(anchor);
         self.saved_point = anchor(self.saved_point);
         let inverse = RecordedEdit {

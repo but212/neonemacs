@@ -2,33 +2,13 @@
 
 use super::args::FileArg;
 use crate::core::{Buffer, Editor, Mode, request_open, switch_to};
-use crate::shell::{RecoveryPolicy, perform_all_with_recovery};
-use std::path::Path;
+use crate::shell::{RecoveryPolicy, perform_all};
 
 /// Opens every file in the background. The first one that opens is shown. A `+n` sets its starting line.
 ///
 /// The notices of all files follow the earlier message (for example an `init.lua` error), joined
 /// by `; ` (I-56).
-pub fn open_files(ed: Editor, lua: Option<&mlua::Lua>, files: &[FileArg]) -> Editor {
-    open_files_with_policy(ed, lua, files, &RecoveryPolicy::from_env())
-}
-
-/// Like [`open_files`], but probes the explicit recovery directory instead of the environment default.
-pub fn open_files_with_recovery_dir(
-    ed: Editor,
-    lua: Option<&mlua::Lua>,
-    files: &[FileArg],
-    rec_dir: &Path,
-) -> Editor {
-    open_files_with_policy(
-        ed,
-        lua,
-        files,
-        &RecoveryPolicy::explicit(rec_dir.to_owned()),
-    )
-}
-
-fn open_files_with_policy(
+pub fn open_files(
     mut ed: Editor,
     lua: Option<&mlua::Lua>,
     files: &[FileArg],
@@ -41,8 +21,9 @@ fn open_files_with_policy(
     for f in files {
         ed = ed.clear_message();
         ed = if let Some(raw_path) = f.path.to_str() {
-            let fx = request_open(&ed, raw_path, f.line, false, Vec::new());
-            perform_all_with_recovery(ed, lua, fx, probe)
+            let path = ed.resolve_path(raw_path);
+            let (ed, fx) = request_open(ed, path, f.line, false, Vec::new());
+            perform_all(ed, lua, fx, probe)
         } else {
             ed.append_message(format!(
                 "Cannot open {}: path is not valid UTF-8",
@@ -97,37 +78,58 @@ mod tests {
             panic!("expected file arguments");
         };
 
-        let ed = open_files(Editor::new(Config::default()), None, &files);
+        let ed = open_files(
+            Editor::new(Config::default()),
+            None,
+            &files,
+            &RecoveryPolicy::Disabled,
+        );
         assert_eq!(ed.buffer().name(), "a.txt");
         let other = ed.buffers().iter().find(|x| x.name() == "b.txt").unwrap();
         assert_eq!(other.saved_point(), 4);
     }
 
     #[test]
-    fn duplicate_args_make_one_buffer() {
+    fn duplicate_args_make_one_buffer_and_keep_the_first_starting_line() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.txt");
-        fs::write(&a, b"a\n").unwrap();
+        fs::write(&a, b"a\nb\nc\n").unwrap();
         // Both `.` and `sub/..` fold lexically to the same file, so each must reuse the buffer.
         for alias in [
             dir.path().join(".").join("a.txt"),
             dir.path().join("sub").join("..").join("a.txt"),
         ] {
-            let args = [a.display().to_string(), alias.display().to_string()];
+            let args = [
+                "+2".to_owned(),
+                a.display().to_string(),
+                "+3".to_owned(),
+                alias.display().to_string(),
+            ];
             let Invocation::Run(files) = parse_args(&args).unwrap() else {
                 panic!("expected file arguments");
             };
-            let ed = open_files(Editor::new(Config::default()), None, &files);
+            let ed = open_files(
+                Editor::new(Config::default()),
+                None,
+                &files,
+                &RecoveryPolicy::Disabled,
+            );
             assert_eq!(
                 ed.buffers().iter().filter(|b| b.name() == "a.txt").count(),
                 1
             );
+            assert_eq!(ed.window().point, 2);
         }
     }
 
     #[test]
     fn open_files_empty_arguments() {
-        let ed = open_files(Editor::new(Config::default()), None, &[]);
+        let ed = open_files(
+            Editor::new(Config::default()),
+            None,
+            &[],
+            &RecoveryPolicy::Disabled,
+        );
         assert_eq!(ed.buffers().len(), 1);
         assert_eq!(ed.buffer().name(), "*scratch*");
         assert_eq!(ed.message(), "");
@@ -140,7 +142,7 @@ mod tests {
         fs::write(&path, "a").unwrap();
         let files = vec![FileArg { path, line: None }];
         let ed = Editor::new(Config::default()).set_message("init.lua: boom");
-        let ed = open_files(ed, None, &files);
+        let ed = open_files(ed, None, &files, &RecoveryPolicy::Disabled);
         assert_eq!(ed.message(), "init.lua: boom");
     }
 
@@ -189,7 +191,7 @@ mod tests {
             },
         ];
         let ed = Editor::new(Config::default()).set_message("init.lua: boom");
-        let ed = open_files_with_recovery_dir(ed, None, &files, &rec_dir);
+        let ed = open_files(ed, None, &files, &RecoveryPolicy::explicit(rec_dir));
         assert!(matches!(ed.mode(), Mode::Confirm { .. }));
         assert!(ed.message().contains("init.lua: boom"));
         assert!(ed.message().contains("Cannot open"));
@@ -214,7 +216,12 @@ mod tests {
         };
         assert_eq!(files.len(), 1);
 
-        let ed = open_files(Editor::new(Config::default()), None, &files);
+        let ed = open_files(
+            Editor::new(Config::default()),
+            None,
+            &files,
+            &RecoveryPolicy::Disabled,
+        );
         assert!(ed.message().contains("path is not valid UTF-8"));
         assert_eq!(ed.buffers().len(), 1);
     }

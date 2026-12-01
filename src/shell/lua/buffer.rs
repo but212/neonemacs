@@ -1,115 +1,8 @@
 //! Lua `buffer` table: reads and edits the selected buffer from Lua.
 
-use super::{active_cell, editor_ref, mutate_editor, text};
+use super::{active_cell, editor_ref, mutate_editor};
 use mlua::{Lua, Table};
-use neonemacs_core::{Doc, Editor, Unit, line_end, line_start};
-use std::ops::ControlFlow;
-
-fn is_word_unit(unit: Unit) -> bool {
-    let Unit::Char(ch) = unit else { return false };
-    if ch.is_ascii() {
-        return ch.is_ascii_alphanumeric() || ch == '_';
-    }
-    !matches!(
-        ch as u32,
-        0x0080..=0x00BF | 0x00D7 | 0x00F7 | 0x2000..=0x206F | 0x2190..=0x27BF
-            | 0x3000..=0x303F | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40
-            | 0xFF5B..=0xFF65
-    )
-}
-
-/// Finds the next word, stopping at its far edge without copying document bytes into Lua.
-fn word_range(doc: &Doc, pos: usize, backward: bool) -> Option<(usize, usize)> {
-    let pos = doc.floor_boundary(pos);
-    let mut word = None;
-    let visit = |at, unit, len| {
-        if is_word_unit(unit) {
-            let end = at + len;
-            word = Some(match word {
-                None => (at, end),
-                Some((_, last)) if backward => (at, last),
-                Some((first, _)) => (first, end),
-            });
-        } else if word.is_some() {
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    };
-    let _ = if backward {
-        doc.try_for_each_unit_rev(0..pos, visit)
-    } else {
-        doc.try_for_each_unit(pos..doc.total_bytes(), visit)
-    }
-    .expect("word scan range is on unit boundaries");
-    word
-}
-
-enum CaseMode {
-    Up,
-    Down,
-    Cap,
-}
-
-impl CaseMode {
-    fn parse(mode: &str) -> mlua::Result<Self> {
-        match mode {
-            "up" => Ok(Self::Up),
-            "down" => Ok(Self::Down),
-            "cap" => Ok(Self::Cap),
-            _ => Err(mlua::Error::RuntimeError(format!(
-                "invalid case mode: {mode}"
-            ))),
-        }
-    }
-}
-
-/// Converts valid UTF-8 chunks, preserving raw non-UTF-8 bytes.
-fn convert_utf8_case(mode: CaseMode, bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut first_char = true;
-    let mut buf = [0u8; 4];
-    for chunk in bytes.utf8_chunks() {
-        let valid = chunk.valid();
-        match mode {
-            CaseMode::Up => out.extend_from_slice(valid.to_uppercase().as_bytes()),
-            CaseMode::Down => out.extend_from_slice(valid.to_lowercase().as_bytes()),
-            CaseMode::Cap => {
-                for ch in valid.chars() {
-                    if first_char {
-                        first_char = false;
-                        for u in ch.to_uppercase() {
-                            out.extend_from_slice(u.encode_utf8(&mut buf).as_bytes());
-                        }
-                    } else {
-                        for l in ch.to_lowercase() {
-                            out.extend_from_slice(l.encode_utf8(&mut buf).as_bytes());
-                        }
-                    }
-                }
-            }
-        }
-        out.extend_from_slice(chunk.invalid());
-    }
-    out
-}
-
-fn transform_word_case(ed: Editor, mode: CaseMode) -> Editor {
-    let doc = ed.buffer().text();
-    let Some((start, end)) = word_range(doc, ed.window().point, false) else {
-        return ed;
-    };
-    let bytes = crate::core::doc_range_bytes(doc, start..end);
-    let converted = convert_utf8_case(mode, &bytes);
-    if bytes == converted {
-        return ed.move_point(end);
-    }
-    let (ed, applied) = ed.replace_range(start, end, &converted);
-    if applied {
-        ed.move_point(start + converted.len())
-    } else {
-        ed
-    }
-}
+use neonemacs_core::{line_end, line_start, word_range};
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
@@ -217,15 +110,6 @@ pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
         })?,
     )?;
     buffer_table.set(
-        "transform_word_case",
-        lua.create_function(|lua, mode: String| {
-            let mode = CaseMode::parse(&mode)?;
-            let cell = active_cell(lua)?;
-            mutate_editor(&cell, |ed| transform_word_case(ed, mode));
-            Ok(())
-        })?,
-    )?;
-    buffer_table.set(
         "mark",
         lua.create_function(|lua, ()| {
             let cell = active_cell(lua)?;
@@ -247,22 +131,6 @@ pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
-    buffer_table.set(
-        "fill_paragraph",
-        lua.create_function(|lua, ()| {
-            let cell = active_cell(lua)?;
-            mutate_editor(&cell, text::fill_paragraph);
-            Ok(())
-        })?,
-    )?;
-    buffer_table.set(
-        "comment_dwim",
-        lua.create_function(|lua, ()| {
-            let cell = active_cell(lua)?;
-            mutate_editor(&cell, text::comment_dwim);
-            Ok(())
-        })?,
-    )?;
     g.set("buffer", buffer_table)?;
     Ok(())
 }
@@ -271,21 +139,9 @@ pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
 mod tests {
     use crate::core::Config;
     use crate::core::Editor;
+    use crate::shell::lua::new_state;
     use crate::shell::lua::tests::script;
-    use crate::shell::lua::{bootstrap, new_state};
-
-    #[test]
-    fn invalid_case_mode_is_rejected_even_without_a_word() {
-        let lua = new_state().unwrap();
-        let (ed, result) = script(&lua, Editor::default(), "buffer.transform_word_case('bad')");
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("invalid case mode: bad")
-        );
-        assert_eq!(ed.buffer().text().total_bytes(), 0);
-    }
+    use crate::shell::test_helpers::bootstrap;
 
     #[test]
     fn set_mark_and_query_from_lua_manage_active_region() {
@@ -421,7 +277,7 @@ mod tests {
         result.unwrap();
         assert_eq!(
             ed.kill_ring().entries(),
-            &[neonemacs::core::Doc::from_bytes(b"hi ")]
+            &[crate::core::Doc::from_bytes(b"hi ")]
         );
     }
 
@@ -465,7 +321,7 @@ mod tests {
     fn replace_is_single_undo_step_and_word_case_commands_work() {
         use crate::core::Doc;
         use crate::core::effect::Event;
-        use crate::shell::handle;
+        use crate::shell::test_helpers::handle;
 
         let lua = new_state().unwrap();
         let ed = bootstrap(Editor::new(Config::default()), &lua);
@@ -510,7 +366,7 @@ mod tests {
     #[test]
     fn upcase_word_handles_a_word_larger_than_the_lua_heap() {
         use crate::core::{Doc, effect::Event};
-        use crate::shell::handle;
+        use crate::shell::test_helpers::handle;
 
         let lua = new_state().unwrap();
         let len = 17 << 20;
@@ -526,7 +382,7 @@ mod tests {
     fn word_case_commands_respect_read_only_and_buffer_end() {
         use crate::core::Doc;
         use crate::core::effect::Event;
-        use crate::shell::handle;
+        use crate::shell::test_helpers::handle;
 
         let lua = new_state().unwrap();
         let ed = bootstrap(Editor::new(Config::default()), &lua);

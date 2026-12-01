@@ -110,6 +110,26 @@ impl Layout {
         self.replace_leaf(i, |_| Self::Leaf(w))
     }
 
+    fn replace_windows<I: Iterator<Item = Window>>(self, mut windows: I) -> (Self, I) {
+        match self {
+            Self::Leaf(_) => (
+                Self::Leaf(windows.next().expect("one replacement per leaf")),
+                windows,
+            ),
+            Self::Split {
+                dir,
+                mut first,
+                mut second,
+            } => {
+                let (left, windows) = (*first).replace_windows(windows);
+                let (right, windows) = (*second).replace_windows(windows);
+                *first = left;
+                *second = right;
+                (Self::Split { dir, first, second }, windows)
+            }
+        }
+    }
+
     /// Applies `f` to every window. Edits use this to move anchors (I-01).
     #[must_use]
     pub fn map_windows(self, f: &impl Fn(Window) -> Window) -> Self {
@@ -166,20 +186,6 @@ impl WindowManager {
         self.layout.windows()
     }
 
-    /// Sets the selected window index.
-    ///
-    /// # Panics
-    /// Panics if `index >= self.layout.leaf_count()` (violating I-19).
-    #[must_use]
-    pub fn set_selected(mut self, index: usize) -> Self {
-        assert!(
-            index < self.layout.leaf_count(),
-            "window index out of range (I-19)"
-        );
-        self.selected = index;
-        self
-    }
-
     #[must_use]
     pub const fn next_window(mut self) -> Self {
         self.selected = (self.selected + 1) % self.layout.leaf_count();
@@ -200,6 +206,14 @@ impl WindowManager {
     #[must_use]
     pub fn set_leaf(mut self, i: usize, w: Window) -> Self {
         self.layout = self.layout.set_leaf(i, w);
+        self
+    }
+
+    /// Replaces each leaf in layout order without changing the split tree shape or selection.
+    pub(crate) fn replace_windows(mut self, windows: impl Iterator<Item = Window>) -> Self {
+        let (layout, mut rest) = self.layout.replace_windows(windows);
+        debug_assert!(rest.next().is_none());
+        self.layout = layout;
         self
     }
 
@@ -264,18 +278,5 @@ mod tests {
         let wm = wm.delete_other_windows();
         assert_eq!(wm.leaf_count(), 1);
         assert_eq!(wm.selected(), 0);
-    }
-
-    #[test]
-    #[should_panic(expected = "I-19")]
-    fn window_manager_out_of_bounds_selected_panics() {
-        let wm = WindowManager::new(Window {
-            buffer: BufferId(0),
-            point: 0,
-            top: 0,
-            left_col: 0,
-            height: 0,
-        });
-        let _ = wm.set_selected(5);
     }
 }

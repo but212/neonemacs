@@ -86,9 +86,11 @@ mod tests {
     use crate::core::effect::Event;
     use crate::core::request_open;
     use crate::core::{Code, Key};
+    use crate::shell::RecoveryPolicy;
+    use crate::shell::lua::new_state;
     use crate::shell::lua::tests::script;
-    use crate::shell::lua::{bootstrap, new_state};
-    use crate::shell::{handle, perform_all};
+    use crate::shell::perform_all;
+    use crate::shell::test_helpers::{bootstrap, handle};
     use std::fs;
 
     #[test]
@@ -130,8 +132,9 @@ mod tests {
         fs::write(&path, b"abc").unwrap();
         let lua = new_state().unwrap();
         let ed = Editor::new(Config::default());
-        let fx = request_open(&ed, path.to_str().unwrap(), None, true, Vec::new());
-        let ed = perform_all(ed, None, fx);
+        let path_arg = ed.resolve_path(path.to_str().unwrap());
+        let (ed, fx) = request_open(ed, path_arg, None, true, Vec::new());
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
         let ed = handle(ed, None, Event::Key(Key::plain(Code::Char('x'))));
 
         let (ed, result) = script(

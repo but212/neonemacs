@@ -4,6 +4,7 @@
 
 use crate::buffer::BufferId;
 use crate::effect::RecoveredFile;
+use crate::file::FilePath;
 use crate::search::Pattern;
 use crate::width::Metrics;
 use alloc::borrow::ToOwned;
@@ -138,7 +139,7 @@ pub enum Confirm {
     /// `write-file` to `path`, where a file already exists (I-04).
     OverwriteFile {
         id: BufferId,
-        path: String,
+        path: FilePath,
     },
     QuitUnsaved,
     KillModified(BufferId),

@@ -1,5 +1,6 @@
 //! C-07, C-08, I-22: Syntax highlighting and styled render without character width or cursor distortion.
 
+use crate::common::{bootstrap, frame};
 use crossterm::queue;
 use crossterm::style::{Color, Print, SetForegroundColor};
 use neonemacs::core::Backing;
@@ -8,14 +9,14 @@ use neonemacs::core::Doc;
 use neonemacs::core::render;
 use neonemacs::core::{Editor, Window};
 use neonemacs::core::{TokenKind, highlight_line};
+use neonemacs::shell::SessionConfig;
 use neonemacs::shell::lua;
-use neonemacs::shell::render as shell_render;
 use neonemacs::shell::session::ShellSession;
 
 #[test]
 fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
     let lua = lua::new_state().unwrap();
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
     let reg = ed.syntax_registry();
 
     // Rust
@@ -79,15 +80,15 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
 #[test]
 fn styled_render_preserves_column_and_cursor_positions() {
     let lua = lua::new_state().unwrap();
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua).with_current_buffer(|b| {
+    let ed = bootstrap(Editor::new(Config::default()), &lua).with_current_buffer(|b| {
         b.set_name("test.rs")
             .with_text(Doc::from_bytes(b"fn main() {\n    let x = 42;\n}\n"))
             .set_backing(Backing::None)
     });
 
     let (cols, rows) = (40, 10);
-    let ed = render::scroll(ed, cols, rows);
-    let frame = shell_render::frame(&ed, cols, rows);
+    let (ed, _) = render::scroll_with_areas(ed, cols, rows);
+    let frame = frame(&ed, cols, rows);
 
     // Rows must be exactly formatted text without ANSI codes embedded
     assert_eq!(frame.row_count(), rows);
@@ -129,7 +130,7 @@ fn shell_session_render_sized_wide_hangul_and_scroll_writeback() {
         });
 
     let lua = lua::new_state().unwrap();
-    let mut session = ShellSession::new(lua::bootstrap(ed, &lua), lua);
+    let mut session = ShellSession::start(bootstrap(ed, &lua), lua, SessionConfig::default());
     let mut out = Vec::new();
 
     // Height 3 (1 body row + 1 status row + 1 echo row): forces vertical scroll to line 4
@@ -175,14 +176,14 @@ fn raw_non_utf8_bytes_do_not_shift_syntax_highlighting() {
     let lua = lua::new_state().unwrap();
     // Raw invalid UTF-8 bytes: \xe4\xb8 inside string literal on the same line
     let src = b"let a = \"\xe4\xb8\"; let x = 7;\n";
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua).with_current_buffer(|b| {
+    let ed = bootstrap(Editor::new(Config::default()), &lua).with_current_buffer(|b| {
         b.set_name("test.rs")
             .with_text(Doc::from_bytes(src))
             .set_backing(Backing::None)
     });
 
     let (cols, rows) = (40, 5);
-    let frame = shell_render::frame(&ed, cols, rows);
+    let frame = frame(&ed, cols, rows);
     let first_row = frame.row(0);
 
     // Find "let x = 7;" in first_row

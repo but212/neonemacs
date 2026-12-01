@@ -9,22 +9,22 @@ use crate::core::effect::{Event as CoreEvent, InitLoad};
 use crate::core::step;
 use crate::core::{BufferId, Doc, Editor, Eol, Mode};
 use crate::shell::recovery::{RecoverySnapshot, RecoveryWorker};
-use crate::shell::render::{Cell, RenderScratch};
+use crate::shell::render::Cell;
 use crate::shell::startup::{InitSource, configure, init_source};
 use crate::shell::terminal::{TerminalGuard, from_terminal};
 use crate::shell::{
-    BUSY_NOTICE, RUNNING, RecoveryPolicy, ShellOutcome, handle, handle_interactive_with_recovery,
-    perform_all_with_recovery,
+    BUSY_NOTICE, RUNNING, RecoveryPolicy, SessionConfig, ShellOutcome, handle_interactive,
+    perform_all,
 };
 use crossterm::event::{self, Event as TermEvent, KeyEventKind};
 use mlua::Lua;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
-const DEFAULT_IDLE_BACKUP_DELAY: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_IDLE_BACKUP_DELAY: Duration = Duration::from_secs(5);
 const MIN_BACKUP_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 struct TrackedBackup {
@@ -42,7 +42,7 @@ enum BackupAttempt {
 }
 
 /// State of an active background shell command.
-pub struct ActiveShell {
+pub(crate) struct ActiveShell {
     pub task: mpsc::Receiver<Result<String, String>>,
     pub(super) tick: usize,
     /// Set when a second command was refused because this one is still running.
@@ -108,7 +108,6 @@ pub struct ShellSession {
     active_shell: Option<ActiveShell>,
     curr_cells: Vec<Cell>,
     prev_cells: Vec<Cell>,
-    render_scratch: RenderScratch,
     screen_size: (usize, usize),
     #[cfg(unix)]
     pending_suspend: bool,
@@ -126,23 +125,10 @@ pub(super) fn update_editor(slot: &mut Editor, f: impl FnOnce(Editor) -> Editor)
 }
 
 impl ShellSession {
-    /// `ed` and `lua` are made together, by `startup::start` or by `lua::bootstrap`.
+    /// Starts a session from an editor, a Lua state, and `config`.
     #[must_use]
-    pub fn new(ed: Editor, lua: Lua) -> Self {
-        Self::start(ed, lua, RecoveryPolicy::from_env())
-    }
-
-    /// Creates a session using an explicit recovery directory (`None` disables backup and probing).
-    #[must_use]
-    pub fn with_recovery_dir(ed: Editor, lua: Lua, dir: Option<PathBuf>) -> Self {
-        Self::start(
-            ed,
-            lua,
-            dir.map_or(RecoveryPolicy::Disabled, RecoveryPolicy::explicit),
-        )
-    }
-
-    fn start(mut ed: Editor, lua: Lua, recovery_probe: RecoveryPolicy) -> Self {
+    pub fn start(mut ed: Editor, lua: Lua, config: SessionConfig) -> Self {
+        let recovery_probe = config.recovery;
         let recovery = match &recovery_probe {
             RecoveryPolicy::Dir {
                 path,
@@ -164,7 +150,6 @@ impl ShellSession {
             active_shell: None,
             curr_cells: Vec::new(),
             prev_cells: Vec::new(),
-            render_scratch: RenderScratch::default(),
             screen_size: (0, 0),
             #[cfg(unix)]
             pending_suspend: false,
@@ -173,30 +158,30 @@ impl ShellSession {
             tracked_backups: BTreeMap::new(),
             backup_notice: String::new(),
             last_activity: Instant::now(),
-            idle_backup_delay: DEFAULT_IDLE_BACKUP_DELAY,
+            idle_backup_delay: config.idle_backup_delay,
         }
-    }
-
-    /// Overrides the idle duration before modified buffers are backed up in the background.
-    pub fn set_idle_backup_delay(&mut self, delay: Duration) {
-        self.idle_backup_delay = delay;
     }
 
     /// Builds the settings and the Lua state again from `source`. They replace the current ones
     /// only when `source` applies whole or is absent; the buffers and windows stay (I-54, I-58).
     pub fn reload_init(&mut self, source: InitSource) {
-        let lua_slot = &mut self.lua;
+        let absent = matches!(source, InitSource::Absent);
+        let candidate = configure(Path::new(self.ed.cwd()), source, &self.recovery_probe);
         let ed = std::mem::take(&mut self.ed);
-        let (ed, load) = match configure(std::path::PathBuf::from(ed.cwd()), source) {
-            Ok((fresh, lua, load @ (InitLoad::Applied | InitLoad::Absent))) => {
-                *lua_slot = lua;
+        let (ed, load) = match candidate {
+            Ok((fresh, lua)) => {
+                self.lua = lua;
+                let load = if absent {
+                    InitLoad::Absent
+                } else {
+                    InitLoad::Applied
+                };
                 (ed.adopt_settings(fresh), load)
             }
-            Ok((_, _, load @ (InitLoad::Rejected(_) | InitLoad::Ignored))) => (ed, load),
-            Err(e) => (ed, InitLoad::Rejected(e.to_string())),
+            Err(error) => (ed, InitLoad::Rejected(error.into_message())),
         };
         let (ed, fx) = step(ed, CoreEvent::InitLoaded(load));
-        self.ed = perform_all_with_recovery(ed, Some(&self.lua), fx, &self.recovery_probe);
+        self.ed = perform_all(ed, Some(&self.lua), fx, &self.recovery_probe);
     }
 
     const fn should_stop_draining(&self) -> bool {
@@ -223,7 +208,7 @@ impl ShellSession {
         {
             self.last_activity = Instant::now();
             let shell_busy = self.active_shell.is_some();
-            let (ed, outcome) = handle_interactive_with_recovery(
+            let (ed, outcome) = handle_interactive(
                 std::mem::take(&mut self.ed),
                 Some(&self.lua),
                 CoreEvent::Key(key),
@@ -268,7 +253,7 @@ impl ShellSession {
             return;
         };
         let retry_delay = self.idle_backup_delay.max(MIN_BACKUP_RETRY_DELAY);
-        for buf in self.ed.buffers().iter() {
+        for buf in self.ed.buffers() {
             if !buf.modified() {
                 continue;
             }
@@ -347,10 +332,10 @@ impl ShellSession {
                 Some(result) => {
                     let owns_message = active.owns(self.ed.message());
                     self.active_shell = None;
-                    let lua = &self.lua;
                     update_editor(&mut self.ed, |ed| {
                         let ed = if owns_message { ed.clear_message() } else { ed };
-                        handle(ed, Some(lua), CoreEvent::ShellDone(result))
+                        let (ed, fx) = step(ed, CoreEvent::ShellDone(result));
+                        perform_all(ed, Some(&self.lua), fx, &self.recovery_probe)
                     });
                     self.sync_clean_and_killed_buffers();
                 }

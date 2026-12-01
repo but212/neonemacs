@@ -96,10 +96,11 @@ fn from_lua(value: &LuaValue) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use crate::core::{
-        Code, Config, Confirm, Edit, Editor, Eol, Key, Mode, Toggles, is_builtin, parse_keys,
+        Code, Config, Confirm, Edit, Editor, Eol, Key, Mode, Toggles, is_builtin, parse_key_seq,
     };
     use crate::shell::lua::tests::script;
-    use crate::shell::lua::{BUNDLED_KEYMAP, COMMANDS, bootstrap, new_state};
+    use crate::shell::lua::{BUNDLED_KEYMAP, COMMANDS, new_state};
+    use crate::shell::test_helpers::bootstrap;
     use mlua::{Function, Table};
 
     #[test]
@@ -166,7 +167,7 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(
-            ed.keymap().lookup(&parse_keys("C-s").unwrap()),
+            ed.keymap().lookup(&parse_key_seq("C-s").unwrap()),
             Some("isearch-forward-regexp")
         );
         let (_, result) = script(&lua, ed, r#"bind("C-", "undo")"#);
@@ -260,7 +261,7 @@ mod tests {
 
     #[test]
     fn bootstrapped_editor_runs_ctl_x_and_meta_commands_with_jamo() {
-        use crate::test_support::press;
+        use crate::shell::test_helpers::press;
         let lua = new_state().unwrap();
         let ed = bootstrap(Editor::new(Config::default()), &lua);
         let ed = press(press(ed, Key::ctrl('x')), Key::plain(Code::Char('ㅠ')));
@@ -280,7 +281,7 @@ mod tests {
 
     #[test]
     fn bootstrapped_editor_answers_a_question_with_jamo() {
-        use crate::test_support::{press, text, typ};
+        use crate::shell::test_helpers::{press, text, typ};
         let lua = new_state().unwrap();
         let ed = typ(bootstrap(Editor::new(Config::default()), &lua), "x");
         let id = ed.window().buffer;

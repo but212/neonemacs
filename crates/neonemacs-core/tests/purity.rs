@@ -241,7 +241,10 @@ fn weave_tree_imports_no_io_crate() {
 
 fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg") && attr.parse_args::<syn::Path>().is_ok_and(|p| p.is_ident("test"))
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Path>()
+                .is_ok_and(|p| p.is_ident("test"))
     })
 }
 
@@ -419,14 +422,14 @@ fn module_edges_ast_skips_cfg_test_without_truncating_later_items() {
         use {crate::file::Backing, {crate::{eol::Eol, key::Key}}};
 
         pub fn f() -> crate::undo::Edit {
-            let _ = crate::width::str_width("", crate::config::Config::default().metrics());
+            let _ = crate::width::bytes_width(b"", crate::config::Config::default().metrics());
             loop {}
         }
 
         #[cfg(test)]
         mod tests {
             fn helper() {
-                let _ = crate::render::scroll;
+                let _ = crate::render::scroll_with_areas;
             }
         }
     "#;

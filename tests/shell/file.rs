@@ -1,27 +1,24 @@
 //! Commands that touch files: saving, reverting, opening, and quitting with unsaved changes.
 //! They run against real files in a temporary directory.
 
+use crate::common::{keys, parse_keys, perform_all, text, typ};
 use neonemacs::core::Config;
 use neonemacs::core::effect::{Effect, Event, StatTarget};
-use neonemacs::core::parse_keys;
+use neonemacs::core::request_open;
 use neonemacs::core::step;
 use neonemacs::core::{Backing, FilePath, Setting, Value};
-use neonemacs::core::{Confirm, Editor, Mode, Prefix, Window};
-use neonemacs::core::{confirmed, request_open};
+use neonemacs::core::{Code, Confirm, Editor, Key, Mode, Prefix, Window};
 use neonemacs::shell::file;
-use neonemacs::shell::perform_all;
-use neonemacs::test_support::{editor, keys, point, text, typ};
 use std::fs;
 use std::path::Path;
 
-fn core_path(path: &Path) -> String {
+fn core_path(path: &Path) -> FilePath {
     FilePath::resolve("", path.to_str().unwrap())
-        .as_str()
-        .to_owned()
 }
 
 fn visit(ed: Editor, path: &Path) -> Editor {
-    let fx = request_open(&ed, path.to_str().unwrap(), None, true, Vec::new());
+    let path = ed.resolve_path(path.to_str().unwrap());
+    let (ed, fx) = request_open(ed, path, None, true, Vec::new());
     let ed = perform_all(ed, None, fx);
     ed.with_window(|w| Window { point: 0, ..w })
 }
@@ -31,7 +28,7 @@ fn oversized_file_is_refused_and_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("big.txt");
     fs::write(&path, b"0123456789").unwrap();
-    let ed = editor().set_config(
+    let ed = Editor::default().set_config(
         Config::default()
             .set(Setting::MaxFileSize, Value::Int(4))
             .unwrap(),
@@ -49,7 +46,7 @@ fn external_change_asks_before_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f.txt");
     fs::write(&path, b"one").unwrap();
-    let ed = visit(editor(), &path);
+    let ed = visit(Editor::default(), &path);
     let mut ed = typ(ed, "x");
 
     fs::write(&path, b"external change").unwrap();
@@ -81,7 +78,7 @@ fn own_save_is_not_external() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f.txt");
     fs::write(&path, b"abc").unwrap();
-    let ed = visit(editor(), &path);
+    let ed = visit(Editor::default(), &path);
 
     let mut ed = typ(ed, "d");
     ed = keys(ed, "C-x C-s");
@@ -108,7 +105,7 @@ fn own_save_is_not_external() {
 fn unknown_disk_state_saves_without_asking() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("new.txt");
-    let ed = visit(editor(), &path);
+    let ed = visit(Editor::default(), &path);
     let mut ed = typ(ed, "hi");
     ed = keys(ed, "C-x C-s");
     assert_eq!(
@@ -126,11 +123,11 @@ fn quit_asks_only_with_unsaved_changes() {
     let path = dir.path().join("f.txt");
     fs::write(&path, b"abc").unwrap();
 
-    let clean = visit(editor(), &path);
+    let clean = visit(Editor::default(), &path);
     let clean = keys(clean, "C-x C-c");
     assert!(clean.quit());
 
-    let dirty = visit(editor(), &path);
+    let dirty = visit(Editor::default(), &path);
     let mut dirty = typ(dirty, "x");
     dirty = keys(dirty, "C-x C-c");
     assert!(matches!(
@@ -152,7 +149,7 @@ fn file_commands_find_goto_revert_write() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f.txt");
     fs::write(&path, b"one\ntwo\nthree\n").unwrap();
-    let mut ed = editor();
+    let mut ed = Editor::default();
 
     ed = keys(ed, "C-x C-f");
     ed = typ(ed, &path.display().to_string());
@@ -164,7 +161,7 @@ fn file_commands_find_goto_revert_write() {
     ed = keys(ed, "RET");
     ed = typ(ed, "2");
     ed = keys(ed, "RET");
-    assert_eq!(point(&ed), 4);
+    assert_eq!(ed.window().point, 4);
 
     ed = typ(ed, "x");
     ed = keys(ed, "M-x");
@@ -196,7 +193,7 @@ fn write_file_over_existing_file_asks_first() {
     let other = dir.path().join("other.txt");
     fs::write(&path, b"abc").unwrap();
     fs::write(&other, b"precious").unwrap();
-    let mut ed = visit(editor(), &path);
+    let mut ed = visit(Editor::default(), &path);
 
     ed = keys(ed, "M-x");
     ed = typ(ed, "write-file");
@@ -229,7 +226,7 @@ fn write_file_over_existing_file_asks_first() {
 fn save_detects_file_created_after_opening_missing_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("new.txt");
-    let ed = visit(editor(), &path);
+    let ed = visit(Editor::default(), &path);
     let mut ed = typ(ed, "mine");
 
     fs::write(&path, b"theirs").unwrap();
@@ -249,7 +246,7 @@ fn save_requests_disk_stat_first() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f.txt");
     fs::write(&path, b"abc").unwrap();
-    let ed = visit(editor(), &path);
+    let ed = visit(Editor::default(), &path);
     let id = ed.window().buffer;
     let mut ed = typ(ed, "x");
 
@@ -275,7 +272,7 @@ fn written_records_disk_and_reports_wrote() {
     let path = dir.path().join("f.txt");
     let cp = core_path(&path);
     fs::write(&path, b"abc").unwrap();
-    let ed = visit(editor(), &path);
+    let ed = visit(Editor::default(), &path);
     let id = ed.window().buffer;
     let ed = typ(ed, "x");
     fs::write(&path, b"xabc").unwrap();
@@ -296,7 +293,7 @@ fn written_records_disk_and_reports_wrote() {
         Backing::file(FilePath::resolve("", path.to_str().unwrap()), disk)
     );
     assert_eq!(fx, [] as [Effect; 0]);
-    assert_eq!(ed.message(), format!("Wrote {cp}"));
+    assert_eq!(ed.message(), format!("Wrote {}", cp.as_str()));
 }
 
 #[test]
@@ -304,7 +301,7 @@ fn write_failure_keeps_buffer_modified() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f.txt");
     fs::write(&path, b"abc").unwrap();
-    let ed = visit(editor(), &path);
+    let ed = visit(Editor::default(), &path);
     let id = ed.window().buffer;
     let ed = typ(ed, "x");
 
@@ -326,12 +323,20 @@ fn confirmed_external_writes_without_recheck() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f.txt");
     fs::write(&path, b"abc").unwrap();
-    let ed = visit(editor(), &path);
+    let ed = visit(Editor::default(), &path);
     let id = ed.window().buffer;
     let ed = typ(ed, "x");
     fs::write(&path, b"external").unwrap();
 
-    let (_, fx) = confirmed(ed, Confirm::SaveExternal(id), Vec::new());
+    let ed = keys(ed, "C-x C-s");
+    assert!(matches!(
+        ed.mode(),
+        Mode::Confirm {
+            kind: Confirm::SaveExternal(k),
+            ..
+        } if *k == id
+    ));
+    let (_, fx) = step(ed, Event::Key(Key::plain(Code::Char('y'))));
     assert_eq!(
         fx,
         vec![Effect::WriteFile {

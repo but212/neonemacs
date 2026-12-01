@@ -1,17 +1,18 @@
 //! Crash-safe idle auto-backup persistence (`I-61` ~ `I-66`).
 
+mod format;
+
 use crate::core::effect::{RecoveredFile, RecoveryCleanup, RecoverySnapshotRef};
-pub use crate::core::recovery::{RecoveryMeta, RecoverySnapshot, recovery_file_name};
-#[cfg(test)]
-use crate::core::recovery::{MAX_RECOVERY_HEADER_BYTES, REC_MAGIC, fnv1a_64};
-use crate::core::recovery::{
-    MAX_RECOVERY_BODY_BYTES, REC_HEADER_PREFIX_LEN, RecoveryError, check_body_size, encode_header,
-    encoded_body_len, parse_header_prefix, parse_recovery_header,
-};
 use crate::core::{BufferId, Doc, DocBuilder, Eol, EolStreamDecoder, FilePath};
 use crate::shell::{file, registore, xdg_env_path};
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, DirBuilder, File, Metadata, OpenOptions};
+use format::{
+    MAX_RECOVERY_BODY_BYTES, REC_HEADER_PREFIX_LEN, check_body_size, encode_header,
+    encoded_body_len, parse_header_prefix, parse_recovery_header,
+};
+#[cfg(test)]
+use format::{MAX_RECOVERY_HEADER_BYTES, REC_MAGIC, fnv1a_64};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -22,13 +23,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn recovery_io_error(error: RecoveryError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error.message())
-}
+pub use format::{RecoveryMeta, RecoverySnapshot, recovery_file_name};
 
 #[derive(Debug, Clone)]
 enum BufferBackupOp {
-    Write { name: String, doc: Doc, eol: Eol },
+    Write(RecoverySnapshot),
     Remove,
 }
 
@@ -100,15 +99,6 @@ fn open_recovery_directory(dir: &Path, migrate_legacy: bool) -> io::Result<Dir> 
 }
 
 impl RecoveryWorker {
-    /// Creates `dir` if needed and spawns the background recovery worker.
-    ///
-    /// # Errors
-    /// Returns `io::Error` if preparing `dir` or spawning the thread fails. On Unix,
-    /// the recovery directory must be private and cannot itself be a symlink.
-    pub fn spawn(dir: PathBuf, pid: u32) -> io::Result<Self> {
-        Self::spawn_in(dir, pid, false)
-    }
-
     pub(super) fn spawn_in(dir: PathBuf, pid: u32, migrate_legacy: bool) -> io::Result<Self> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
@@ -136,14 +126,8 @@ impl RecoveryWorker {
 
     /// Enqueues a non-blocking snapshot write, replacing any older pending op for `(buffer_id, path)`.
     pub fn enqueue_write(&self, snapshot: RecoverySnapshot) {
-        let RecoverySnapshot {
-            buffer_id,
-            path,
-            name,
-            doc,
-            eol,
-        } = snapshot;
-        self.enqueue((buffer_id, path), BufferBackupOp::Write { name, doc, eol });
+        let key = (snapshot.buffer_id, snapshot.path.clone());
+        self.enqueue(key, BufferBackupOp::Write(snapshot));
     }
 
     /// Enqueues a non-blocking removal of the recovery artifact for `(buffer_id, path)` (`I-65`).
@@ -224,19 +208,12 @@ fn worker_loop(
         };
 
         match op {
-            BufferBackupOp::Write { name, doc, eol } => {
-                let snap = RecoverySnapshot {
-                    buffer_id,
-                    path,
-                    name,
-                    doc,
-                    eol,
-                };
+            BufferBackupOp::Write(snap) => {
                 let result = reopen_same_directory(dir_path, directory_id)
                     .and_then(|_| write_recovery_snapshot(dir, pid, &snap))
                     .and_then(|_| reopen_same_directory(dir_path, directory_id));
                 if let Ok(mut state) = lock.lock() {
-                    let key = (buffer_id, snap.path.clone());
+                    let key = (buffer_id, path);
                     match result {
                         Ok(_) => {
                             state.failed_writes.remove(&key);
@@ -272,23 +249,28 @@ pub fn recovery_dir() -> Option<PathBuf> {
 fn read_recovery_header(reader: &mut impl Read) -> io::Result<(RecoveryMeta, u64)> {
     let mut prefix = [0; REC_HEADER_PREFIX_LEN];
     reader.read_exact(&mut prefix)?;
-    let header_len = parse_header_prefix(&prefix).map_err(recovery_io_error)?;
+    let header_len = parse_header_prefix(&prefix)?;
     let mut header_bytes = Vec::new();
     header_bytes
         .try_reserve_exact(header_len)
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     header_bytes.resize(header_len, 0);
     reader.read_exact(&mut header_bytes)?;
-    let meta = parse_recovery_header(&header_bytes).map_err(recovery_io_error)?;
+    let meta = parse_recovery_header(&header_bytes)?;
     Ok((meta, (REC_HEADER_PREFIX_LEN + header_len) as u64))
 }
 
-/// Parses a `.rec` recovery file into its metadata header and raw encoded body slice.
+/// Parses a `.rec` recovery file slice into its metadata header and raw encoded body slice.
 ///
 /// # Errors
-/// Returns `io::ErrorKind::InvalidData` if the magic, header length, or fields are malformed.
+/// Returns `io::ErrorKind::UnexpectedEof` if truncated, or `io::ErrorKind::InvalidData` if the
+/// magic, header length, or fields are malformed.
 pub fn parse_recovery_file(bytes: &[u8]) -> io::Result<(RecoveryMeta, &[u8])> {
-    crate::core::recovery::parse_recovery_file(bytes).map_err(recovery_io_error)
+    let (meta, header_len) = read_recovery_header(&mut io::Cursor::new(bytes))?;
+    Ok((
+        meta,
+        &bytes[usize::try_from(header_len).unwrap_or(bytes.len())..],
+    ))
 }
 
 /// Writes one recovery snapshot atomically to `dir` via `registore` (`I-62`, `I-66`).
@@ -301,12 +283,12 @@ pub fn write_recovery_file(dir: &Path, pid: u32, snap: &RecoverySnapshot) -> io:
 }
 
 fn write_recovery_snapshot(dir: &Dir, pid: u32, snap: &RecoverySnapshot) -> io::Result<String> {
-    check_body_size(encoded_body_len(snap), MAX_RECOVERY_BODY_BYTES).map_err(recovery_io_error)?;
+    check_body_size(encoded_body_len(snap), MAX_RECOVERY_BODY_BYTES)?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let header = encode_header(pid, snap, ts).map_err(recovery_io_error)?;
+    let header = encode_header(pid, snap, ts)?;
     let name = recovery_file_name(pid, snap.buffer_id, snap.path.as_deref());
     #[cfg(unix)]
     let perms = {
@@ -315,7 +297,15 @@ fn write_recovery_snapshot(dir: &Dir, pid: u32, snap: &RecoverySnapshot) -> io::
     };
     #[cfg(not(unix))]
     let perms = None;
-    registore::persist_with_header_in(dir, Path::new(&name), &header, &snap.doc, snap.eol, perms)?;
+    registore::persist(
+        dir,
+        Path::new(&name),
+        &header,
+        &snap.doc,
+        snap.eol,
+        perms,
+        None,
+    )?;
     Ok(name)
 }
 
@@ -632,7 +622,7 @@ fn find_latest_recovery_in(
     let Some((_, eol, mut file, body_len)) = best else {
         return Ok(None);
     };
-    check_body_size(body_len, max_body_bytes).map_err(recovery_io_error)?;
+    check_body_size(body_len, max_body_bytes)?;
     let doc = decode_recovery_body(&mut file, eol, body_len)?;
     let cleanup = RecoveryCleanup {
         directory: encode_name(dir_path.as_os_str()),
@@ -693,7 +683,7 @@ mod tests {
     #[test]
     fn worker_coalesces_writes_and_cleans_on_drain() {
         let dir = private_tempdir();
-        let worker = RecoveryWorker::spawn(dir.path().to_path_buf(), 9001).unwrap();
+        let worker = RecoveryWorker::spawn_in(dir.path().to_path_buf(), 9001, false).unwrap();
 
         worker.enqueue_write(RecoverySnapshot {
             buffer_id: BufferId(1),
@@ -733,7 +723,7 @@ mod tests {
     #[test]
     fn worker_keeps_remove_for_old_path_when_write_for_new_path_is_pending() {
         let dir = private_tempdir();
-        let worker = RecoveryWorker::spawn(dir.path().to_path_buf(), 9002).unwrap();
+        let worker = RecoveryWorker::spawn_in(dir.path().to_path_buf(), 9002, false).unwrap();
 
         let old_file = write_recovery_file(
             dir.path(),
@@ -759,11 +749,13 @@ mod tests {
             );
             state.pending.insert(
                 (BufferId(1), Some("b.txt".to_owned())),
-                BufferBackupOp::Write {
+                BufferBackupOp::Write(RecoverySnapshot {
+                    buffer_id: BufferId(1),
+                    path: Some("b.txt".to_owned()),
                     name: "b.txt".to_owned(),
                     doc: Doc::from_bytes(b"new"),
                     eol: Eol::Lf,
-                },
+                }),
             );
             cvar.notify_one();
         }
@@ -832,12 +824,13 @@ mod tests {
         let older_file = dir
             .path()
             .join(recovery_file_name(101, BufferId(2), Some(target_path)));
-        registore::persist_with_header_in(
+        registore::persist(
             &directory,
             Path::new(older_file.file_name().unwrap()),
             &encode_header(101, &older_snap, 10).unwrap(),
             &older_snap.doc,
             older_snap.eol,
+            None,
             None,
         )
         .unwrap();
@@ -853,12 +846,13 @@ mod tests {
         let newer_file = dir
             .path()
             .join(recovery_file_name(102, BufferId(3), Some(target_path)));
-        registore::persist_with_header_in(
+        registore::persist(
             &directory,
             Path::new(newer_file.file_name().unwrap()),
             &encode_header(102, &newer_snap, 20).unwrap(),
             &newer_snap.doc,
             newer_snap.eol,
+            None,
             None,
         )
         .unwrap();
@@ -966,10 +960,10 @@ mod tests {
         assert_eq!(meta.path.as_deref(), Some("dir\rname\\file.txt"));
         assert_eq!(body, b"body");
 
-        // Short buffers (< REC_MAGIC.len() + 4) return InvalidData rather than panicking.
+        // Short buffers (< REC_MAGIC.len() + 4) return UnexpectedEof rather than panicking.
         for short in [&b"NEONREC1"[..], &b"NEONREC1\x01\x00\x00"[..]] {
             let err = parse_recovery_file(short).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         }
 
         // Cleanup removes only `<pid>-*.rec` and preserves other extensions or PIDs.
@@ -1001,7 +995,7 @@ mod tests {
         .unwrap();
         assert!(rec_file.exists());
 
-        let worker = RecoveryWorker::spawn(dir.path().to_path_buf(), 4321).unwrap();
+        let worker = RecoveryWorker::spawn_in(dir.path().to_path_buf(), 4321, false).unwrap();
         worker.drain_and_stop();
         assert!(!rec_file.exists());
     }
@@ -1100,12 +1094,13 @@ mod tests {
         let big_file = dir
             .path()
             .join(recovery_file_name(102, BufferId(2), Some(target_path)));
-        registore::persist_with_header_in(
+        registore::persist(
             &directory,
             Path::new(big_file.file_name().unwrap()),
             &encode_header(102, &big_snap, 50).unwrap(),
             &big_snap.doc,
             big_snap.eol,
+            None,
             None,
         )
         .unwrap();
@@ -1121,12 +1116,13 @@ mod tests {
         let small_file = dir
             .path()
             .join(recovery_file_name(103, BufferId(3), Some(target_path)));
-        registore::persist_with_header_in(
+        registore::persist(
             &directory,
             Path::new(small_file.file_name().unwrap()),
             &encode_header(103, &small_snap, 10).unwrap(),
             &small_snap.doc,
             small_snap.eol,
+            None,
             None,
         )
         .unwrap();
@@ -1180,7 +1176,7 @@ mod tests {
 
         let base = tempfile::tempdir().unwrap();
         let rec_dir = base.path().join("recovery");
-        let worker = RecoveryWorker::spawn(rec_dir.clone(), 1234).unwrap();
+        let worker = RecoveryWorker::spawn_in(rec_dir.clone(), 1234, false).unwrap();
         let dir_mode = fs::metadata(&rec_dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
 
@@ -1268,8 +1264,8 @@ mod tests {
         let link = base.path().join("recovery");
         symlink(&shared, &link).unwrap();
 
-        assert!(RecoveryWorker::spawn(shared.clone(), 1234).is_err());
-        assert!(RecoveryWorker::spawn(link.clone(), 1234).is_err());
+        assert!(RecoveryWorker::spawn_in(shared.clone(), 1234, false).is_err());
+        assert!(RecoveryWorker::spawn_in(link.clone(), 1234, false).is_err());
         assert!(probe_directory(&shared, "/work/note.txt", 1234, false).is_err());
         assert!(probe_directory(&link.join("."), "/work/note.txt", 1234, true).is_err());
         assert_eq!(
@@ -1278,9 +1274,9 @@ mod tests {
         );
 
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(RecoveryWorker::spawn(link.join("."), 1234).is_err());
-        assert!(RecoveryWorker::spawn(link, 1234).is_err());
-        RecoveryWorker::spawn(shared, 1234)
+        assert!(RecoveryWorker::spawn_in(link.join("."), 1234, false).is_err());
+        assert!(RecoveryWorker::spawn_in(link, 1234, false).is_err());
+        RecoveryWorker::spawn_in(shared, 1234, false)
             .unwrap()
             .drain_and_stop();
     }
@@ -1291,7 +1287,7 @@ mod tests {
         let base = private_tempdir();
         let path = base.path().join("recovery");
         let moved = base.path().join("moved");
-        let worker = RecoveryWorker::spawn(path.clone(), 9003).unwrap();
+        let worker = RecoveryWorker::spawn_in(path.clone(), 9003, false).unwrap();
         assert!(fs::rename(&path, &moved).is_err());
         worker.drain_and_stop();
         fs::rename(path, moved).unwrap();
@@ -1307,7 +1303,7 @@ mod tests {
         let path = base.path().join("recovery");
         let moved = base.path().join("moved");
         let other = private_tempdir();
-        let worker = RecoveryWorker::spawn(path.clone(), 9003).unwrap();
+        let worker = RecoveryWorker::spawn_in(path.clone(), 9003, false).unwrap();
         let target = "/work/note.txt";
         let mut snap = RecoverySnapshot {
             buffer_id: BufferId(1),

@@ -4,12 +4,9 @@
 use crate::commands;
 use crate::editor::{Buffer, CANCEL_MESSAGE, Confirm, Editor, Mode, Prefix};
 use crate::effect::{Effect, Effects};
-use crate::keymap::{Code, Key, KeyAliases};
+use crate::keymap::{Code, Key, KeyAliases, KeySeq};
 use alloc::borrow::ToOwned;
 use alloc::format;
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
 
 /// Handles one key press: resolves prefixes, then runs a bound command or inserts text.
 #[must_use]
@@ -93,53 +90,40 @@ pub fn handle_normal_key(
             .set_message(CANCEL_MESSAGE);
         return (ed, fx);
     }
-    let keys = match prefix {
-        Prefix::None => {
-            if key == Key::plain(Code::Esc) {
-                ed = ed.set_mode(Mode::Normal {
-                    prefix: Prefix::Meta,
-                });
-                return (ed, fx);
-            }
-            if key == Key::ctrl('x') {
-                ed = ed.set_mode(Mode::Normal {
-                    prefix: Prefix::CtlX,
-                });
-                return (ed, fx);
-            }
-            vec![key]
+    if prefix == Prefix::None {
+        let next = if key == Key::plain(Code::Esc) {
+            Prefix::Meta
+        } else if key == Key::ctrl('x') {
+            Prefix::CtlX
+        } else {
+            Prefix::None
+        };
+        if next != Prefix::None {
+            return (ed.set_mode(Mode::Normal { prefix: next }), fx);
         }
-        Prefix::CtlX => vec![Key::ctrl('x'), key],
-        Prefix::Meta => vec![key.with_meta()],
+    }
+    let sequence = |key: Key| match prefix {
+        Prefix::None => KeySeq::Single(key),
+        Prefix::CtlX => KeySeq::CtlX(key),
+        Prefix::Meta => KeySeq::Single(key.with_meta()),
     };
-    if let Some(name) = lookup_binding(&ed, prefix, key, &keys) {
+    let keys = sequence(key);
+    // An explicit binding wins; plain text never falls back through an alias (I-48).
+    let binding = ed.keymap().lookup(&keys).or_else(|| {
+        if prefix == Prefix::None && key.text().is_some() {
+            return None;
+        }
+        ed.keymap()
+            .lookup(&sequence(ed.key_aliases().rewrite(key)?))
+    });
+    if let Some(name) = binding.map(str::to_owned) {
         run_named(ed, &name, fx)
     } else if let (Prefix::None, Some(c)) = (prefix, key.text()) {
         command(ed, fx, |e, fx| (e.self_insert(c), fx))
     } else {
-        let seq: Vec<String> = keys.iter().map(|k| k.describe()).collect();
-        ed = ed.set_message(format!("{} is undefined", seq.join(" ")));
+        ed = ed.set_message(format!("{} is undefined", keys.describe()));
         (ed, fx)
     }
-}
-
-/// The command bound to `keys`, whose last key is `key`. An explicit binding wins. Failing that,
-/// a prefixed or modified `key` is looked up again through its alias. Plain text never is (I-48).
-fn lookup_binding(ed: &Editor, prefix: Prefix, key: Key, keys: &[Key]) -> Option<String> {
-    let keymap = ed.keymap();
-    keymap.lookup(keys).map(str::to_owned).or_else(|| {
-        if prefix == Prefix::None && key.text().is_some() {
-            return None;
-        }
-        let alias = ed.key_aliases().rewrite(key)?;
-        let mut aliased = keys.to_vec();
-        *aliased.last_mut()? = if prefix == Prefix::Meta {
-            alias.with_meta()
-        } else {
-            alias
-        };
-        keymap.lookup(&aliased).map(str::to_owned)
-    })
 }
 
 /// Runs the command `name`. A built-in runs now. Any other name is sent to Lua as `RunLua`;
@@ -177,10 +161,10 @@ mod tests {
     use super::*;
     use crate::editor::Confirm;
     use crate::keymap::AliasTarget;
-    use crate::test_support::{editor, press, text, typ};
+    use crate::test_support::{press, text, typ};
 
     fn asking() -> Editor {
-        let ed = typ(editor(), "x");
+        let ed = typ(Editor::default(), "x");
         let id = ed.window().buffer;
         ed.confirm(Confirm::KillModified(id), "Kill? (y or n)")
     }
@@ -194,7 +178,7 @@ mod tests {
     }
 
     fn hangul() -> Editor {
-        editor()
+        Editor::default()
             .with_keymap(|k| k.bind_str("C-x b", "switch-to-buffer").unwrap())
             .with_key_aliases(|a| a.alias('ㅠ', to("b")).alias('ㅌ', to("x")))
     }
@@ -256,7 +240,7 @@ mod tests {
 
     #[test]
     fn alias_does_not_change_self_insert() {
-        let ed = editor().with_key_aliases(|a| a.alias('ㅛ', to("y")));
+        let ed = Editor::default().with_key_aliases(|a| a.alias('ㅛ', to("y")));
         assert_eq!(text(&typ(ed, "ㅛ")), "ㅛ", "I-48");
     }
 

@@ -7,29 +7,42 @@ use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
 use core::num::NonZeroU8;
-use neobit::neobit;
 
-neobit! {
-    /// The on/off settings of `Config`, one bit each.
-    pub struct Toggles: u8 {
-        /// TAB inserts spaces up to the next tab stop instead of a tab character.
-        const EXPAND_TABS = 1 << 0;
-        const CASE_FOLD_SEARCH = 1 << 1;
-        const SYNTAX_HIGHLIGHT = 1 << 2;
-        /// A failed repeated C-s or C-r restarts at the other end of the buffer.
-        const ISEARCH_WRAP = 1 << 3;
-        /// A pending prefix key (`C-x-`, `ESC-`) replaces the echo-area message.
-        const ECHO_PREFIX = 1 << 4;
-        /// East Asian ambiguous characters take 2 columns (Lua `ambiguous-width` 2) instead of 1.
-        const CJK_AMBIGUOUS = 1 << 5;
-    }
-}
+/// The on/off settings of `Config`, one bit each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Toggles(u8);
 
 impl Toggles {
-    pub const DEFAULT: Self = Self::CASE_FOLD_SEARCH
-        .union(Self::SYNTAX_HIGHLIGHT)
-        .union(Self::ISEARCH_WRAP)
-        .union(Self::ECHO_PREFIX);
+    /// TAB inserts spaces up to the next tab stop instead of a tab character.
+    pub const EXPAND_TABS: Self = Self(1 << 0);
+    pub const CASE_FOLD_SEARCH: Self = Self(1 << 1);
+    pub const SYNTAX_HIGHLIGHT: Self = Self(1 << 2);
+    /// A failed repeated C-s or C-r restarts at the other end of the buffer.
+    pub const ISEARCH_WRAP: Self = Self(1 << 3);
+    /// A pending prefix key (`C-x-`, `ESC-`) replaces the echo-area message.
+    pub const ECHO_PREFIX: Self = Self(1 << 4);
+    /// East Asian ambiguous characters take 2 columns (Lua `ambiguous-width` 2) instead of 1.
+    pub const CJK_AMBIGUOUS: Self = Self(1 << 5);
+    pub const DEFAULT: Self = Self(
+        Self::CASE_FOLD_SEARCH.0
+            | Self::SYNTAX_HIGHLIGHT.0
+            | Self::ISEARCH_WRAP.0
+            | Self::ECHO_PREFIX.0,
+    );
+
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[must_use]
+    pub const fn with(self, flag: Self, on: bool) -> Self {
+        if on {
+            Self(self.0 | flag.0)
+        } else {
+            Self(self.0 & !flag.0)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,7 +320,7 @@ impl Config {
             let Value::Bool(b) = value else {
                 return Err(format!("{name} takes a boolean"));
             };
-            next.toggles.set(flag, b);
+            next.toggles = next.toggles.with(flag, b);
             return Ok(next);
         }
         match (setting, value) {
@@ -330,7 +343,7 @@ impl Config {
             }
             (Setting::AmbiguousWidth, Value::Int(n)) => {
                 let wide = bounded::<u8>(name, n, 1, 2)? == 2;
-                next.toggles.set(Toggles::CJK_AMBIGUOUS, wide);
+                next.toggles = next.toggles.with(Toggles::CJK_AMBIGUOUS, wide);
             }
             (Setting::ShellFileName, Value::Str(s)) => {
                 next.shell.program = non_empty(name, s)?;

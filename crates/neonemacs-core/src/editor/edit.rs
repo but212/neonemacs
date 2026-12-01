@@ -28,7 +28,7 @@ impl Editor {
         let mut dropped_res = None;
         let undo_limit = self.settings.config.undo_limit();
         self.buffers = self.buffers.with_buffer(id, |buf| {
-            let (buf, dropped) = buf.apply_recorded(edit, |a| span.remap(a), undo_limit);
+            let (buf, dropped) = buf.apply_recorded(edit, undo_limit);
             dropped_res = dropped;
             buf
         });

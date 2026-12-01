@@ -8,6 +8,3 @@
 
 pub use neonemacs_core as core;
 pub mod shell;
-
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support;

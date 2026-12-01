@@ -146,8 +146,9 @@ mod tests {
     use crate::core::Config;
     use crate::core::Editor;
     use crate::core::SyntaxRegistry;
+    use crate::shell::lua::new_state;
     use crate::shell::lua::tests::script;
-    use crate::shell::lua::{bootstrap, new_state};
+    use crate::shell::test_helpers::bootstrap;
 
     fn lang_of<'a>(reg: &'a SyntaxRegistry, file: &str) -> Option<&'a str> {
         reg.find_by_filename(file).map(crate::core::SyntaxDef::name)
@@ -355,7 +356,7 @@ mod tests {
 
     #[test]
     fn rust_comment_text_does_not_start_a_multiline_raw_string() {
-        use crate::core::{Backing, Doc, TokenKind, render::scroll, switch_to};
+        use crate::core::{Backing, Doc, TokenKind, render::scroll_with_areas, switch_to};
 
         let lua = new_state().unwrap();
         let ed = bootstrap(Editor::default(), &lua);
@@ -364,7 +365,7 @@ mod tests {
             Doc::from_bytes(b"/* r#\" */\nfn main() {}"),
             Backing::None,
         );
-        let ed = scroll(switch_to(ed, id), 80, 5);
+        let (ed, _) = scroll_with_areas(switch_to(ed, id), 80, 5);
         let frame = crate::shell::render::frame(&ed, 80, 5);
         assert_eq!(frame.row(1)[0].style, TokenKind::Keyword);
     }

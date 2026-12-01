@@ -2,11 +2,13 @@
 //! `scroll` lives in `neonemacs_core::render`; this module assembles styled cells into a
 //! reusable flat grid (`render_into`) or a standalone `Frame` (`frame`).
 
-use crate::core::render::{HUGE_FILE_SYNTAX_BYTES, Rect, areas};
+#[cfg(test)]
+use crate::core::render::windows_with_areas;
+use crate::core::render::{HUGE_FILE_SYNTAX_BYTES, Rect};
 use crate::core::width::{Metrics, column, pos_and_column, unit_width};
 use crate::core::{
     Buffer, Doc, Editor, LexState, Mode, Prefix, SyntaxDef, Toggles, TokenKind, Unit, Window,
-    highlight_line, highlight_line_with_state, line_at, line_to_offset, total_lines, unit_char,
+    highlight_line, highlight_line_with_state, line_at, unit_char,
 };
 
 /// Inline-first UTF-8 cell glyph storage (avoids heap allocation for ASCII/single chars,
@@ -162,44 +164,33 @@ impl Cell {
     }
 }
 
-/// Reusable scratch storage for `render_into` to avoid per-frame allocations.
-#[derive(Debug, Default)]
-pub struct RenderScratch {
-    reversed: Vec<(usize, usize)>,
-}
-
 /// Byte ranges drawn in reverse video in the selected window: the active region, and the current
 /// search or query-replace match.
-fn fill_reversed_ranges(ed: &Editor, out: &mut Vec<(usize, usize)>) {
-    out.clear();
+fn reversed_ranges(ed: &Editor) -> [Option<(usize, usize)>; 2] {
     let buf = ed.buffer();
-    if buf.mark_active()
-        && let Some(mark) = buf.mark()
-    {
+    let region = buf.mark().filter(|_| buf.mark_active()).map(|mark| {
         let point = ed.window().point;
-        out.push((mark.min(point), mark.max(point)));
-    }
-    match ed.mode() {
-        Mode::Isearch(s) => out.extend(s.found()),
-        Mode::QueryReplace(q) => out.push(q.current),
-        _ => {}
-    }
+        (mark.min(point), mark.max(point))
+    });
+    let matched = match ed.mode() {
+        Mode::Isearch(s) => s.found(),
+        Mode::QueryReplace(q) => Some(q.current),
+        _ => None,
+    };
+    [region, matched]
 }
 
 /// A screen as a flat row-major cell grid (`cells.len() == cols * rows`, I-60), and the cursor as `(x, y)`.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Frame {
+pub(crate) struct Frame {
     cells: Vec<Cell>,
     cols: usize,
-    pub cursor: (usize, usize),
+    pub(crate) cursor: (usize, usize),
 }
 
+#[cfg(test)]
 impl Frame {
-    #[must_use]
-    pub fn row_count(&self) -> usize {
-        self.cells.len().checked_div(self.cols).unwrap_or(0)
-    }
-
     #[must_use]
     pub fn row(&self, y: usize) -> &[Cell] {
         if self.cols == 0 {
@@ -224,12 +215,18 @@ impl Frame {
     }
 }
 
-/// Builds the screen into a new `Frame`. Pure: call `core::render::scroll` first to bring point into view.
+/// Builds the screen into a new `Frame`. Pure: call `core::render::scroll_with_areas` first to bring point into view.
+#[cfg(test)]
 #[must_use]
-pub fn frame(ed: &Editor, cols: usize, rows: usize) -> Frame {
+pub(crate) fn frame(ed: &Editor, cols: usize, rows: usize) -> Frame {
     let mut cells = Vec::new();
-    let mut scratch = RenderScratch::default();
-    let cursor = render_into(ed, cols, rows, &mut cells, &mut scratch);
+    let cursor = render_windows_into(
+        ed,
+        cols,
+        rows,
+        windows_with_areas(ed, cols, rows),
+        &mut cells,
+    );
     Frame {
         cells,
         cols,
@@ -237,14 +234,14 @@ pub fn frame(ed: &Editor, cols: usize, rows: usize) -> Frame {
     }
 }
 
-/// Renders the screen into `grid` in-place (`grid.len() == cols * rows`), returning the cursor `(x, y)`.
+/// Renders `windows` into `grid` in-place (`grid.len() == cols * rows`), returning the cursor `(x, y)`.
 /// Reuses `grid`'s allocation when `cols * rows` is unchanged.
-pub fn render_into(
+pub fn render_windows_into(
     ed: &Editor,
     cols: usize,
     rows: usize,
+    windows: Vec<(Window, Rect)>,
     grid: &mut Vec<Cell>,
-    scratch: &mut RenderScratch,
 ) -> (usize, usize) {
     let len = cols * rows;
     if grid.len() == len {
@@ -255,11 +252,10 @@ pub fn render_into(
     }
 
     let m = ed.config().metrics();
-    let leaves = ed.windows().windows();
     let mut cursor = (0, 0);
-    fill_reversed_ranges(ed, &mut scratch.reversed);
+    let reversed = reversed_ranges(ed);
 
-    for (i, (w, area)) in leaves.into_iter().zip(areas(ed, cols, rows)).enumerate() {
+    for (i, (w, area)) in windows.into_iter().enumerate() {
         let buf = ed.buffer_by_id(w.buffer);
         let syntax = ed
             .config()
@@ -268,14 +264,14 @@ pub fn render_into(
             .then(|| ed.syntax_registry().find_by_filename(buf.name()))
             .flatten();
         let marks = if i == ed.windows().selected() {
-            scratch.reversed.as_slice()
+            reversed.as_slice()
         } else {
             &[]
         };
         let point = w.point.min(buf.text().total_bytes());
         let point_col = column(buf.text(), point, m);
         let (row, col) =
-            window_cells_into(grid, cols, rows, syntax, buf, w, area, m, marks, point_col);
+            window_cells_into(grid, cols, rows, syntax, buf, &w, area, m, marks, point_col);
         let status_row = area.y + area.h.saturating_sub(1);
         if status_row < rows && area.x < cols {
             let max_w = area.w.min(cols - area.x);
@@ -329,20 +325,20 @@ fn window_cells_into(
     window: &Window,
     area: Rect,
     metrics: Metrics,
-    marks: &[(usize, usize)],
+    marks: &[Option<(usize, usize)>],
     point_col: usize,
 ) -> (usize, usize) {
     let text = buf.text();
     let height = area.h.saturating_sub(1);
     let total = text.total_bytes();
-    let total_lines = total_lines(text);
+    let total_lines = text.total_lines();
     let point = window.point.min(total);
     let mut cursor = (0, 0);
     let first_line = line_at(text, window.top);
-    let mut start = line_to_offset(text, first_line).expect("line exists");
+    let mut start = text.line_to_offset(first_line).expect("line exists");
     for (drawn_rows, line) in (first_line..total_lines).take(height).enumerate() {
         let next = if line + 1 < total_lines {
-            Some(line_to_offset(text, line + 1).expect("next line exists"))
+            Some(text.line_to_offset(line + 1).expect("next line exists"))
         } else {
             None
         };
@@ -396,7 +392,7 @@ fn line_cells_into(
     line: std::ops::Range<usize>,
     left: usize,
     metrics: Metrics,
-    marks: &[(usize, usize)],
+    marks: &[Option<(usize, usize)>],
 ) {
     let (start, end) = (line.start, line.end);
     let width = cells.len();
@@ -468,7 +464,10 @@ fn line_cells_into(
                 .copied()
                 .unwrap_or(TokenKind::Normal)
         });
-        let reverse = marks.iter().any(|&(from, to)| from <= pos && pos < to);
+        let reverse = marks
+            .iter()
+            .flatten()
+            .any(|&(from, to)| from <= pos && pos < to);
         if width_of_unit == 0 {
             if base_visible {
                 append_combining_mark(&mut cells[..col - left], unit_char(unit));
@@ -629,20 +628,17 @@ fn fit_into(grid: &mut [Cell], start: usize, width: usize, s: &str, fill: char, 
         }
         col += w;
     }
-    let fill_cell = Cell::plain(CellGlyph::from_char(fill));
-    for slot in &mut out[col..] {
-        *slot = fill_cell.clone();
-    }
+    out[col..].fill(Cell::plain(CellGlyph::from_char(fill)));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::render::scroll;
-    use crate::core::width::str_width;
+    use crate::core::render::scroll_with_areas;
+    use crate::core::width::bytes_width;
     use crate::core::{Backing, Config, DocBuilder, Eol, MAX_SLICE_BYTES, Replace, Setting, Value};
     use crate::shell::lua;
-    use crate::test_support::{keys, typ};
+    use crate::shell::test_helpers::{keys, typ};
     use std::num::NonZeroU8;
 
     const M8: Metrics = Metrics::new(NonZeroU8::new(8).unwrap(), false);
@@ -654,14 +650,14 @@ mod tests {
 
     fn bootstrapped() -> Editor {
         let lua = lua::new_state().unwrap();
-        lua::bootstrap(Editor::new(Config::default()), &lua)
+        crate::shell::test_helpers::bootstrap(Editor::new(Config::default()), &lua)
     }
 
     fn screen(text: &str, point: usize, cols: usize, rows: usize) -> Frame {
         let ed = Editor::new(Config::default())
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(text.as_bytes())))
             .with_window(|w| Window { point, ..w });
-        let ed = scroll(ed, cols, rows);
+        let (ed, _) = scroll_with_areas(ed, cols, rows);
         frame(&ed, cols, rows)
     }
 
@@ -674,7 +670,7 @@ mod tests {
     }
 
     fn drawn(ed: Editor, cols: usize, rows: usize) -> Frame {
-        frame(&scroll(ed, cols, rows), cols, rows)
+        frame(&scroll_with_areas(ed, cols, rows).0, cols, rows)
     }
 
     #[test]
@@ -781,6 +777,16 @@ mod tests {
     }
 
     #[test]
+    fn active_region_and_search_match_are_both_reversed() {
+        let ed = keys(typ(Editor::new(Config::default()), "abc def"), "C-a C-s");
+        let ed = typ(ed, "de")
+            .with_current_buffer(|b| b.set_mark(Some(0)))
+            .with_window(|w| Window { point: 2, ..w });
+        let want: Vec<bool> = (0..10).map(|i| i < 2 || (4..6).contains(&i)).collect();
+        assert_eq!(reversed(&drawn(ed, 10, 4), 0), want);
+    }
+
+    #[test]
     fn the_query_replace_match_is_reversed() {
         let ed = keys(typ(bootstrapped(), "abc def"), "C-a M-%");
         let ed = keys(typ(ed, "def"), "RET");
@@ -859,7 +865,7 @@ mod tests {
     fn frame_control_and_c1_glyphs() {
         let ed = Editor::new(Config::default())
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(&[0x01, b'x', 0x85])));
-        let ed = scroll(ed, 10, 3);
+        let ed = scroll_with_areas(ed, 10, 3).0;
         let f = frame(&ed, 10, 3);
         assert_eq!(f.row_strings()[0], "^Ax\\85    ");
     }
@@ -872,7 +878,7 @@ mod tests {
                 .set_view_only(true)
                 .set_name("f.txt")
         });
-        let ed = scroll(ed, 40, 3);
+        let ed = scroll_with_areas(ed, 40, 3).0;
         let f = frame(&ed, 40, 3);
         let r = f.row_strings();
         assert!(r[1].starts_with("-**-  f.txt (view)  LF  1:1  0%"));
@@ -896,7 +902,7 @@ mod tests {
             (Eol::Crlf, 19, format!("{:-<19}", "----  f.txt  1:1")),
         ];
         for (eol, width, expected) in cases {
-            let ed = scroll(status_editor(eol), width, 3);
+            let ed = scroll_with_areas(status_editor(eol), width, 3).0;
             assert_eq!(frame(&ed, width, 3).row_strings()[1], expected);
         }
     }
@@ -1465,8 +1471,8 @@ mod tests {
                 "echo row {:?} missing {expected}",
                 rows[2]
             );
-            assert_eq!(str_width(&rows[1], M8), 48);
-            assert_eq!(str_width(&rows[2], M8), 48);
+            assert_eq!(bytes_width(rows[1].as_bytes(), M8), 48);
+            assert_eq!(bytes_width(rows[2].as_bytes(), M8), 48);
         }
     }
 
@@ -1481,22 +1487,22 @@ mod tests {
     fn wide_character_viewport_clipping_at_both_edges() {
         let right_clipped = cells_of("a가b", 0, 3);
         assert_eq!(right_clipped, ["a", " ", "$"]);
-        assert_eq!(str_width(&right_clipped.concat(), M8), 3);
+        assert_eq!(bytes_width(right_clipped.concat().as_bytes(), M8), 3);
 
         let left_clipped = cells_of("가b", 1, 3);
         assert_eq!(left_clipped, [" ", "b", " "]);
-        assert_eq!(str_width(&left_clipped.concat(), M8), 3);
+        assert_eq!(bytes_width(left_clipped.concat().as_bytes(), M8), 3);
     }
 
     #[test]
     fn three_column_glyph_is_cleared_completely_when_clipped() {
         let right = cells_of("\u{17D8}x", 0, 3);
         assert_eq!(right, [" ", " ", "$"]);
-        assert_eq!(str_width(&right.concat(), M8), 3);
+        assert_eq!(bytes_width(right.concat().as_bytes(), M8), 3);
 
         let left = cells_of("\u{17D8}x", 1, 3);
         assert_eq!(left, [" ", " ", "x"]);
-        assert_eq!(str_width(&left.concat(), M8), 3);
+        assert_eq!(bytes_width(left.concat().as_bytes(), M8), 3);
     }
 
     #[test]
@@ -1511,7 +1517,7 @@ mod tests {
             0..text.total_bytes(),
             0,
             M8,
-            &[(0, 2)],
+            &[Some((0, 2))],
         );
         assert_eq!(
             full.iter().map(|c| c.glyph.as_str()).collect::<Vec<_>>(),
@@ -1531,7 +1537,7 @@ mod tests {
             0..text.total_bytes(),
             4,
             M8,
-            &[(0, 2)],
+            &[Some((0, 2))],
         );
         assert_eq!(
             clipped.iter().map(|c| c.glyph.as_str()).collect::<Vec<_>>(),
@@ -1551,7 +1557,7 @@ mod tests {
             0..text.total_bytes(),
             2,
             M8,
-            &[(0, 2)],
+            &[Some((0, 2))],
         );
         assert_eq!(
             clipped_both

@@ -7,10 +7,9 @@
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
-mod documents;
 mod edit;
 mod interaction;
-mod settings;
+mod kill_ring;
 
 use crate::Doc;
 use crate::buffer::BufferPool;
@@ -19,13 +18,36 @@ use crate::file::{Backing, FilePath};
 use crate::keymap::{KeyAliases, Keymap};
 use crate::syntax::SyntaxRegistry;
 use crate::window::WindowManager;
-pub use documents::KillRing;
 pub(crate) use interaction::SearchProgress;
 pub use interaction::{
     Confirm, Direction, Isearch, LastCommand, MatchKind, Mode, Prefix, Prompt, Purpose,
     QueryReplace,
 };
-use settings::Settings;
+pub use kill_ring::KillRing;
+
+#[derive(Debug, Clone)]
+struct Settings {
+    config: Config,
+    keymap: Keymap,
+    key_aliases: KeyAliases,
+    syntax_registry: SyntaxRegistry,
+    commands: BTreeSet<String>,
+    /// Directory that relative file paths resolve against (I-37). Empty until the shell sets it.
+    cwd: String,
+}
+
+impl Settings {
+    fn new(config: Config) -> Self {
+        Self {
+            config,
+            keymap: Keymap::survival(),
+            key_aliases: KeyAliases::default(),
+            syntax_registry: SyntaxRegistry::new(),
+            commands: BTreeSet::new(),
+            cwd: String::new(),
+        }
+    }
+}
 
 pub use crate::buffer::{Buffer, BufferId};
 pub use crate::window::{Dir, Layout, Window};
@@ -192,12 +214,8 @@ impl Editor {
     }
 
     #[must_use]
-    pub fn set_config(self, config: Config) -> Self {
-        self.update_settings(|settings| Settings { config, ..settings })
-    }
-
-    fn update_settings(mut self, f: impl FnOnce(Settings) -> Settings) -> Self {
-        self.settings = f(self.settings);
+    pub fn set_config(mut self, config: Config) -> Self {
+        self.settings.config = config;
         self
     }
 
@@ -216,10 +234,10 @@ impl Editor {
     /// Takes the settings of `from` and keeps everything else: buffers, windows, kill ring, and
     /// the interaction state (I-58).
     #[must_use]
-    pub fn adopt_settings(self, from: Self) -> Self {
-        let mut ed = self.update_settings(|_| from.settings);
-        ed.buffers = ed.buffers.clear_syntax_caches();
-        ed
+    pub fn adopt_settings(mut self, from: Self) -> Self {
+        self.settings = from.settings;
+        self.buffers = self.buffers.clear_syntax_caches();
+        self
     }
 
     /// The absolute path that `input` names, resolved against the working directory (I-37).
@@ -375,11 +393,6 @@ impl Editor {
     }
 
     #[must_use]
-    pub const fn leaf_count(&self) -> usize {
-        self.windows.leaf_count()
-    }
-
-    #[must_use]
     pub fn buffer(&self) -> &Buffer {
         self.buffers.get_by_id(self.window().buffer)
     }
@@ -396,14 +409,6 @@ impl Editor {
     pub fn with_current_buffer(self, f: impl FnOnce(Buffer) -> Buffer) -> Self {
         let id = self.window().buffer;
         self.with_buffer(id, f)
-    }
-
-    /// Replaces the text of buffer `id` outside `apply`. The undo history restarts (I-34), and the
-    /// windows showing it are snapped to the new text (I-01).
-    #[must_use]
-    pub fn replace_text(self, id: BufferId, text: Doc) -> Self {
-        self.with_buffer(id, |b| b.with_text(text))
-            .snap_windows_for_buffer(id)
     }
 
     /// Snaps `point` and resets `top` for every window displaying buffer `id` (I-01).
@@ -651,7 +656,7 @@ mod tests {
                     .with_text(Doc::from_bytes(b"/* open\nx"))
             });
         use crate::syntax::LexState;
-        let ed = render::scroll(ed, 20, 6);
+        let ed = render::scroll_with_areas(ed, 20, 6).0;
         assert_eq!(
             ed.buffer().syntax_start_state(1),
             Some(LexState::BlockComment {
@@ -661,14 +666,14 @@ mod tests {
 
         // Replacing syntax definition via with_syntax_registry clears cached LexState.
         let ed = ed.with_syntax_registry(|reg| reg.register(pascal_style));
-        let ed = render::scroll(ed, 20, 6);
+        let ed = render::scroll_with_areas(ed, 20, 6).0;
         assert_eq!(ed.buffer().syntax_start_state(1), Some(LexState::Normal));
 
         // Replacing settings via adopt_settings also clears cached LexState.
         let fresh =
             Editor::new(Config::default()).with_syntax_registry(|reg| reg.register(c_style));
         let ed = ed.adopt_settings(fresh);
-        let ed = render::scroll(ed, 20, 6);
+        let ed = render::scroll_with_areas(ed, 20, 6).0;
         assert_eq!(
             ed.buffer().syntax_start_state(1),
             Some(LexState::BlockComment {

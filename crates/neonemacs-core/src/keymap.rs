@@ -126,27 +126,59 @@ pub fn parse_single_char(s: &str) -> Option<char> {
 ///
 /// # Errors
 /// Returns an error message if any token cannot be recognized as a valid key.
-pub fn parse_keys(s: &str) -> Result<Vec<Key>, String> {
+#[cfg(test)]
+pub(crate) fn parse_keys(s: &str) -> Result<Vec<Key>, String> {
     s.split_whitespace().map(parse_key).collect()
+}
+
+/// A binding is a single key or a key following `C-x` (I-12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeySeq {
+    Single(Key),
+    CtlX(Key),
+}
+
+impl KeySeq {
+    #[must_use]
+    pub fn describe(self) -> String {
+        match self {
+            Self::Single(key) => key.describe(),
+            Self::CtlX(key) => format!("C-x {}", key.describe()),
+        }
+    }
 }
 
 /// Parses a binding key sequence. Only single keys or C-x 2-key sequences are valid bindings (I-12).
 ///
 /// # Errors
 /// Returns an error message if `s` is empty, contains unrecognized keys, or is an unsupported sequence.
-pub fn parse_key_seq(s: &str) -> Result<Vec<Key>, String> {
-    let keys = parse_keys(s)?;
-    match keys.as_slice() {
-        [] => Err("empty key sequence".to_owned()),
-        [_] => Ok(keys),
-        [k1, _] if *k1 == Key::ctrl('x') => Ok(keys),
-        _ => Err(format!(
+pub fn parse_key_seq(s: &str) -> Result<KeySeq, String> {
+    let mut keys = s.split_whitespace().map(parse_key);
+    let Some(first) = keys.next().transpose()? else {
+        return Err("empty key sequence".to_owned());
+    };
+    let Some(second) = keys.next().transpose()? else {
+        return Ok(KeySeq::Single(first));
+    };
+    let extra = keys.next().transpose()?.is_some();
+    // Preserve token errors even in a sequence that has too many keys.
+    for key in keys {
+        key?;
+    }
+    if first == Key::ctrl('x') && !extra {
+        Ok(KeySeq::CtlX(second))
+    } else {
+        Err(format!(
             "unsupported key binding: '{s}' (only single keys or C-x prefix supported)"
-        )),
+        ))
     }
 }
 
-fn parse_key(tok: &str) -> Result<Key, String> {
+/// Parses a single key token such as `"C-x"`, `"M-x"`, `"C-SPC"`, or `"left"`.
+///
+/// # Errors
+/// Returns an error message if `tok` cannot be recognized as a valid key.
+pub fn parse_key(tok: &str) -> Result<Key, String> {
     let mut rest = tok;
     let mut ctrl = false;
     let mut meta = false;
@@ -262,12 +294,12 @@ impl KeyAliases {
 /// Maps key sequences to command names.
 #[derive(Debug, Default, Clone)]
 pub struct Keymap {
-    bindings: BTreeMap<Vec<Key>, String>,
+    bindings: BTreeMap<KeySeq, String>,
 }
 
 impl Keymap {
     #[must_use]
-    pub fn bind(mut self, keys: Vec<Key>, name: &str) -> Self {
+    pub fn bind(mut self, keys: KeySeq, name: &str) -> Self {
         self.bindings.insert(keys, name.to_owned());
         self
     }
@@ -281,7 +313,7 @@ impl Keymap {
     }
 
     #[must_use]
-    pub fn unbind(mut self, keys: &[Key]) -> Self {
+    pub fn unbind(mut self, keys: &KeySeq) -> Self {
         self.bindings.remove(keys);
         self
     }
@@ -293,18 +325,13 @@ impl Keymap {
             .bindings
             .iter()
             .filter(|(_, n)| n.as_str() == name)
-            .map(|(seq, _)| {
-                seq.iter()
-                    .map(|k| k.describe())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
+            .map(|(seq, _)| seq.describe())
             .collect();
         keys.sort();
         keys
     }
 
-    pub fn lookup(&self, keys: &[Key]) -> Option<&str> {
+    pub fn lookup(&self, keys: &KeySeq) -> Option<&str> {
         self.bindings.get(keys).map(String::as_str)
     }
 
@@ -383,11 +410,11 @@ mod tests {
     fn survival_bindings_resolve() {
         let map = Keymap::survival();
         assert_eq!(
-            map.lookup(&parse_keys("C-x C-s").unwrap()),
+            map.lookup(&parse_key_seq("C-x C-s").unwrap()),
             Some("save-buffer")
         );
-        assert_eq!(map.lookup(&parse_keys("C-_").unwrap()), Some("undo"));
-        assert_eq!(map.lookup(&parse_keys("C-/").unwrap()), Some("undo"));
+        assert_eq!(map.lookup(&parse_key_seq("C-_").unwrap()), Some("undo"));
+        assert_eq!(map.lookup(&parse_key_seq("C-/").unwrap()), Some("undo"));
     }
 
     #[test]

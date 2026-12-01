@@ -24,13 +24,8 @@ neonemacs-core = { path = "crates/neonemacs-core" }
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["signal", "user"] }
 
-[features]
-# Exposes `test_support` to integration tests. Off by default, so release builds do not carry it.
-test-support = []
-
 [dev-dependencies]
 criterion = "0.8"
-neonemacs = { path = ".", features = ["test-support"] }
 portable-pty = "0.9.0"
 tempfile = "3"
 

@@ -1,5 +1,4 @@
-//! Documents group: the buffers, the window layout, and the kill ring (I-32).
-//! Fields are visible only to `editor`.
+//! The kill ring: killed text history and ring rotation for `yank-pop`.
 
 use crate::{Doc, Replace};
 use alloc::vec::Vec;
