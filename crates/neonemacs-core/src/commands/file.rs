@@ -211,9 +211,9 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::Doc;
     use crate::eol::Eol;
     use crate::test_support::{file_buffer, saved_bytes};
+    use crate::{Doc, Mode};
 
     fn known(size: u64) -> DiskState {
         DiskState::Known {
@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(fx, [] as [Effect; 0]);
         assert!(matches!(
             ed.mode(),
-            crate::editor::Mode::Confirm { kind, .. } if *kind == Confirm::OverwriteFile {
+            Mode::Confirm { kind, .. } if *kind == Confirm::OverwriteFile {
                 id,
                 path: FilePath::resolve("", "other.txt")
             }
@@ -426,14 +426,14 @@ mod tests {
         // Unchanged on disk: written without asking.
         let (same, fx) = disk_checked(ed.clone(), target, path.clone(), known(3), Vec::new());
         assert!(matches!(fx.as_slice(), [Effect::WriteFile { .. }]));
-        assert!(matches!(same.mode(), crate::editor::Mode::Normal { .. }));
+        assert!(matches!(same.mode(), Mode::Normal { .. }));
 
         // Changed on disk: the external-change question, not the overwrite one.
         let (changed, fx) = disk_checked(ed, target, path, known(4), Vec::new());
         assert_eq!(fx, [] as [Effect; 0]);
         assert!(matches!(
             changed.mode(),
-            crate::editor::Mode::Confirm {
+            Mode::Confirm {
                 kind: Confirm::SaveExternal(_),
                 ..
             }
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(fx, [] as [Effect; 0]);
         assert!(matches!(
             asked.mode(),
-            crate::editor::Mode::Confirm {
+            Mode::Confirm {
                 kind: Confirm::SaveExternal(_),
                 ..
             }

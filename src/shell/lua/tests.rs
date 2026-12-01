@@ -1,24 +1,19 @@
-pub(super) fn script(
-    lua: &mlua::Lua,
-    ed: crate::core::Editor,
-    src: &str,
-) -> (crate::core::Editor, mlua::Result<()>) {
-    crate::shell::run_source(
-        ed,
-        lua,
-        "=test",
-        src,
-        &crate::shell::RecoveryPolicy::Disabled,
-    )
+pub(super) fn script(lua: &mlua::Lua, ed: Editor, src: &str) -> (Editor, mlua::Result<()>) {
+    run_source(ed, lua, "=test", src)
 }
-use super::*;
-use crate::core::Config;
-use crate::core::effect::Event;
-use crate::shell::test_helpers::{bootstrap, handle};
 use mlua::Table;
 
+use crate::core::effect::Event;
+use crate::core::{
+    Backing, Buffer, Config, Doc, DocBuilder, Setting, Value, Window, doc_range_bytes, step,
+    switch_to,
+};
+use crate::shell::{perform_all, run_source as shell_run_source};
+
+use super::*;
+
 fn run_source(ed: Editor, lua: &mlua::Lua, name: &str, src: &str) -> (Editor, mlua::Result<()>) {
-    crate::shell::run_source(ed, lua, name, src, &crate::shell::RecoveryPolicy::Disabled)
+    shell_run_source(ed, lua, name, src, &RecoveryPolicy::Disabled)
 }
 
 #[test]
@@ -32,7 +27,6 @@ fn mutate_editor_preserves_cell_on_error() {
 
 #[test]
 fn string_reads_release_app_data_before_lua_gc() {
-    use crate::core::{Doc, Setting, Value};
     use std::{cell::Cell, rc::Rc};
 
     let payload = "a".repeat(1 << 20);
@@ -165,38 +159,45 @@ fn an_error_names_its_chunk_and_line() {
 #[test]
 fn word_and_comment_commands_preserve_raw_non_utf8_bytes() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let ed = ed.with_current_buffer(|b| {
         b.set_name("test.rs")
-            .with_text(crate::core::Doc::from_bytes(b"hello\nworld \xff tail\n"))
+            .with_text(Doc::from_bytes(b"hello\nworld \xff tail\n"))
     });
 
     // M-f from pos 0
-    let ed = ed.with_window(|w| crate::core::Window { point: 0, ..w });
-    let ed = handle(ed, Some(&lua), Event::Run("forward-word".to_owned()));
+    let ed = ed.with_window(|w| Window { point: 0, ..w });
+    let (ed, fx) = step(ed, Event::Run("forward-word".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert!(ed.message().is_empty(), "M-f failed: {}", ed.message());
     assert_eq!(ed.window().point, 5);
 
     // M-f again: moves past 'world'
-    let ed = handle(ed, Some(&lua), Event::Run("forward-word".to_owned()));
+    let (ed, fx) = step(ed, Event::Run("forward-word".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert!(ed.message().is_empty(), "M-f 2 failed: {}", ed.message());
     assert_eq!(ed.window().point, 11);
 
     // M-f past \xff to 'tail'
-    let ed = handle(ed, Some(&lua), Event::Run("forward-word".to_owned()));
+    let (ed, fx) = step(ed, Event::Run("forward-word".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert!(ed.message().is_empty(), "M-f 3 failed: {}", ed.message());
 
     // comment-dwim on the line containing \xff
-    let ed = ed.with_window(|w| crate::core::Window { point: 13, ..w });
-    let ed = handle(ed, Some(&lua), Event::Run("comment-dwim".to_owned()));
+    let ed = ed.with_window(|w| Window { point: 13, ..w });
+    let (ed, fx) = step(ed, Event::Run("comment-dwim".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert!(
         ed.message().is_empty(),
         "comment-dwim failed: {}",
         ed.message()
     );
     assert!(
-        crate::core::doc_range_bytes(ed.buffer().text(), 0..ed.buffer().text().total_bytes())
-            .contains(&0xff),
+        doc_range_bytes(ed.buffer().text(), 0..ed.buffer().text().total_bytes()).contains(&0xff),
         "Raw byte 0xff was lost or corrupted!"
     );
 }
@@ -204,13 +205,17 @@ fn word_and_comment_commands_preserve_raw_non_utf8_bytes() {
 #[test]
 fn text_fill_paragraph_in_lua() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let (ed, id) = ed.add_buffer(
         "test",
-        crate::core::Doc::from_bytes(b"  hello world foo bar"),
-        crate::core::Backing::None,
+        Doc::from_bytes(b"  hello world foo bar"),
+        Backing::None,
     );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: 0,
         ..w
@@ -218,10 +223,7 @@ fn text_fill_paragraph_in_lua() {
     let cfg = ed
         .config()
         .clone()
-        .set(
-            crate::core::Setting::FillColumn,
-            crate::core::Value::Int(12),
-        )
+        .set(Setting::FillColumn, Value::Int(12))
         .unwrap();
     let ed = ed.set_config(cfg);
 
@@ -229,20 +231,20 @@ fn text_fill_paragraph_in_lua() {
     res.unwrap();
     assert_eq!(
         *ed.buffer().text(),
-        crate::core::Doc::from_bytes(b"  hello\n  world foo\n  bar")
+        Doc::from_bytes(b"  hello\n  world foo\n  bar")
     );
 }
 
 #[test]
 fn text_word_and_buffer_motion() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
-    let (ed, id) = ed.add_buffer(
-        "test",
-        crate::core::Doc::from_bytes(b"hello world neon"),
-        crate::core::Backing::None,
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
     );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let (ed, id) = ed.add_buffer("test", Doc::from_bytes(b"hello world neon"), Backing::None);
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: 0,
         ..w
@@ -275,14 +277,14 @@ fn text_word_and_buffer_motion() {
 #[test]
 fn text_word_motion_stops_at_cjk_punctuation_and_symbols() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
-    let text = "안녕，세계！※★끝";
-    let (ed, id) = ed.add_buffer(
-        "test",
-        crate::core::Doc::from_bytes(text.as_bytes()),
-        crate::core::Backing::None,
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
     );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let text = "안녕，세계！※★끝";
+    let (ed, id) = ed.add_buffer("test", Doc::from_bytes(text.as_bytes()), Backing::None);
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: 0,
         ..w
@@ -308,14 +310,18 @@ fn text_word_motion_stops_at_cjk_punctuation_and_symbols() {
 #[test]
 fn text_kill_word_and_backward() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
 
     let (ed, id) = ed.add_buffer(
         "test_kill",
-        crate::core::Doc::from_bytes(b"hello world and neon"),
-        crate::core::Backing::None,
+        Doc::from_bytes(b"hello world and neon"),
+        Backing::None,
     );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: 0,
         ..w
@@ -324,10 +330,7 @@ fn text_kill_word_and_backward() {
     // kill-word from point 0
     let (ed, res) = script(&lua, ed, r#"run("kill-word")"#);
     res.unwrap();
-    assert_eq!(
-        *ed.buffer().text(),
-        crate::core::Doc::from_bytes(b" world and neon")
-    );
+    assert_eq!(*ed.buffer().text(), Doc::from_bytes(b" world and neon"));
     assert_eq!(ed.window().point, 0);
 
     // move to end and backward-kill-word
@@ -335,23 +338,24 @@ fn text_kill_word_and_backward() {
     let ed = ed.move_point(len);
     let (ed, res) = script(&lua, ed, r#"run("backward-kill-word")"#);
     res.unwrap();
-    assert_eq!(
-        *ed.buffer().text(),
-        crate::core::Doc::from_bytes(b" world and ")
-    );
+    assert_eq!(*ed.buffer().text(), Doc::from_bytes(b" world and "));
     assert_eq!(ed.window().point, ed.buffer().text().total_bytes());
 }
 
 #[test]
 fn text_word_backward_stops_at_line_start() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let (ed, id) = ed.add_buffer(
         "test_multiline",
-        crate::core::Doc::from_bytes(b"hello\nworld"),
-        crate::core::Backing::None,
+        Doc::from_bytes(b"hello\nworld"),
+        Backing::None,
     );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: 11, // at end of "world"
         ..w
@@ -366,13 +370,17 @@ fn text_word_backward_stops_at_line_start() {
 #[test]
 fn text_kill_word_backward_at_line_start() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let (ed, id) = ed.add_buffer(
         "test_kill_multiline",
-        crate::core::Doc::from_bytes(b"hello\nworld"),
-        crate::core::Backing::None,
+        Doc::from_bytes(b"hello\nworld"),
+        Backing::None,
     );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: 11, // at end of "world"
         ..w
@@ -381,23 +389,24 @@ fn text_kill_word_backward_at_line_start() {
     // backward-kill-word: should kill only "world", leaving "hello\n"
     let (ed, res) = script(&lua, ed, r#"run("backward-kill-word")"#);
     res.unwrap();
-    assert_eq!(
-        *ed.buffer().text(),
-        crate::core::Doc::from_bytes(b"hello\n")
-    );
+    assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"hello\n"));
     assert_eq!(ed.window().point, 6);
 }
 
 #[test]
 fn text_word_forward_across_empty_lines() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let (ed, id) = ed.add_buffer(
         "test_empty_lines",
-        crate::core::Doc::from_bytes(b"hello\n\n\nworld"),
-        crate::core::Backing::None,
+        Doc::from_bytes(b"hello\n\n\nworld"),
+        Backing::None,
     );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: 5, // at end of "hello"
         ..w
@@ -412,15 +421,15 @@ fn text_word_forward_across_empty_lines() {
 #[test]
 fn text_word_multibyte_backward_at_line_start() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let text_bytes = "안녕\n세상".as_bytes();
     let len = text_bytes.len();
-    let (ed, id) = ed.add_buffer(
-        "test_multibyte",
-        crate::core::Doc::from_bytes(text_bytes),
-        crate::core::Backing::None,
-    );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let (ed, id) = ed.add_buffer("test_multibyte", Doc::from_bytes(text_bytes), Backing::None);
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: len, // at end of "세상"
         ..w
@@ -436,13 +445,17 @@ fn text_word_multibyte_backward_at_line_start() {
 #[test]
 fn test_comment_dwim_integration() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let (ed, id) = ed.add_buffer(
         "test.rs",
-        crate::core::Doc::from_bytes(b"    let x = 1;\n    let y = 2;"),
-        crate::core::Backing::None,
+        Doc::from_bytes(b"    let x = 1;\n    let y = 2;"),
+        Backing::None,
     );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: 4,
         ..w
@@ -453,7 +466,7 @@ fn test_comment_dwim_integration() {
     res.unwrap();
     assert_eq!(
         *ed.buffer().text(),
-        crate::core::Doc::from_bytes(b"    // let x = 1;\n    let y = 2;")
+        Doc::from_bytes(b"    // let x = 1;\n    let y = 2;")
     );
 
     // Uncommenting single line with comment-dwim
@@ -461,7 +474,7 @@ fn test_comment_dwim_integration() {
     res.unwrap();
     assert_eq!(
         *ed.buffer().text(),
-        crate::core::Doc::from_bytes(b"    let x = 1;\n    let y = 2;")
+        Doc::from_bytes(b"    let x = 1;\n    let y = 2;")
     );
 
     // Region multi-line comment
@@ -472,7 +485,7 @@ fn test_comment_dwim_integration() {
     res.unwrap();
     assert_eq!(
         *ed.buffer().text(),
-        crate::core::Doc::from_bytes(b"    // let x = 1;\n    // let y = 2;")
+        Doc::from_bytes(b"    // let x = 1;\n    // let y = 2;")
     );
 
     // Region multi-line uncomment (re-activate mark after previous edit deactivated it)
@@ -481,39 +494,40 @@ fn test_comment_dwim_integration() {
     res.unwrap();
     assert_eq!(
         *ed.buffer().text(),
-        crate::core::Doc::from_bytes(b"    let x = 1;\n    let y = 2;")
+        Doc::from_bytes(b"    let x = 1;\n    let y = 2;")
     );
 
     // Missing syntax error message
     let (ed, id2) = ed.add_buffer(
         "notes.md",
-        crate::core::Doc::from_bytes(b"plain markdown text"),
-        crate::core::Backing::None,
+        Doc::from_bytes(b"plain markdown text"),
+        Backing::None,
     );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let ed = ed.with_window(|w| Window {
         buffer: id2,
         point: 0,
         ..w
     });
     let (ed, res) = script(&lua, ed, r#"run("comment-dwim")"#);
     res.unwrap();
-    assert_eq!(
-        *ed.buffer().text(),
-        crate::core::Doc::from_bytes(b"plain markdown text")
-    );
+    assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"plain markdown text"));
     assert_eq!(ed.message(), "No comment syntax defined for buffer");
 }
 
 #[test]
 fn comment_dwim_preserves_remapped_mark_across_lines() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let (ed, id) = ed.add_buffer(
         "test.rs",
-        crate::core::Doc::from_bytes(b"aaa\nbbb\nccc\n"),
-        crate::core::Backing::None,
+        Doc::from_bytes(b"aaa\nbbb\nccc\n"),
+        Backing::None,
     );
-    let ed = crate::core::switch_to(ed, id);
+    let ed = switch_to(ed, id);
     // Point at 0, mark at 8 (start of "ccc\n")
     let ed = ed
         .move_point(0)
@@ -529,15 +543,19 @@ fn comment_dwim_preserves_remapped_mark_across_lines() {
 #[test]
 fn test_mark_whole_buffer() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
 
     // Multi-line non-empty buffer
     let (ed, id) = ed.add_buffer(
         "test.txt",
-        crate::core::Doc::from_bytes(b"hello world\nline 2"),
-        crate::core::Backing::None,
+        Doc::from_bytes(b"hello world\nline 2"),
+        Backing::None,
     );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: 5,
         ..w
@@ -550,12 +568,8 @@ fn test_mark_whole_buffer() {
     assert_eq!(ed.message(), "Mark set");
 
     // Empty buffer
-    let (ed, empty_id) = ed.add_buffer(
-        "empty.txt",
-        crate::core::Doc::from_bytes(b""),
-        crate::core::Backing::None,
-    );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let (ed, empty_id) = ed.add_buffer("empty.txt", Doc::from_bytes(b""), Backing::None);
+    let ed = ed.with_window(|w| Window {
         buffer: empty_id,
         point: 0,
         ..w
@@ -570,16 +584,22 @@ fn test_mark_whole_buffer() {
 #[test]
 fn edit_after_yank_invalidates_yank_pop() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
-    let ed = ed.with_kill_ring(|kr| kr.push(crate::core::Doc::from_bytes(b"hello"), 120));
-    let ed = handle(ed, Some(&lua), Event::Run("yank".to_owned()));
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
+    let ed = ed.with_kill_ring(|kr| kr.push(Doc::from_bytes(b"hello"), 120));
+    let (ed, fx) = step(ed, Event::Run("yank".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
 
     // An edit after the yank means the yank is no longer the last command (I-38).
     let (ed, result) = script(&lua, ed, r#"buffer.insert(0, "  ")"#);
     result.unwrap();
     let before = ed.buffer().text().clone();
 
-    let ed = handle(ed, Some(&lua), Event::Run("yank-pop".to_owned()));
+    let (ed, fx) = step(ed, Event::Run("yank-pop".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert_eq!(*ed.buffer().text(), before);
     assert_eq!(ed.message(), "Previous command was not a yank");
 }
@@ -587,15 +607,15 @@ fn edit_after_yank_invalidates_yank_pop() {
 #[test]
 fn test_kill_line_lua_command() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
 
     // 1. Mid-line kill and consecutive kills merge (I-09)
-    let (ed, id) = ed.add_buffer(
-        "test.txt",
-        crate::core::Doc::from_bytes(b"one\ntwo"),
-        crate::core::Backing::None,
-    );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let (ed, id) = ed.add_buffer("test.txt", Doc::from_bytes(b"one\ntwo"), Backing::None);
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: 0,
         ..w
@@ -604,52 +624,46 @@ fn test_kill_line_lua_command() {
     // First kill-line: kills "one" up to newline
     let (ed, res) = script(&lua, ed, r#"run("kill-line")"#);
     res.unwrap();
-    assert_eq!(*ed.buffer().text(), crate::core::Doc::from_bytes(b"\ntwo"));
+    assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"\ntwo"));
     assert_eq!(ed.window().point, 0);
 
     // Second kill-line: kills "\n"
     let (ed, res) = script(&lua, ed, r#"run("kill-line")"#);
     res.unwrap();
-    assert_eq!(*ed.buffer().text(), crate::core::Doc::from_bytes(b"two"));
+    assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"two"));
     assert_eq!(ed.window().point, 0);
 
     // Consecutive kills must append into a single kill ring entry (I-09)
-    assert_eq!(
-        ed.kill_ring().entries(),
-        &[crate::core::Doc::from_bytes(b"one\n")]
-    );
+    assert_eq!(ed.kill_ring().entries(), &[Doc::from_bytes(b"one\n")]);
 
     // 2. View-only protection (I-06)
     let ed = ed.with_current_buffer(|b| b.set_view_only(true));
     let (ed, res) = script(&lua, ed, r#"run("kill-line")"#);
     res.unwrap();
     assert_eq!(ed.message(), "Buffer is read-only");
-    assert_eq!(*ed.buffer().text(), crate::core::Doc::from_bytes(b"two"));
-    assert_eq!(
-        ed.kill_ring().entries(),
-        &[crate::core::Doc::from_bytes(b"one\n")]
-    );
+    assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"two"));
+    assert_eq!(ed.kill_ring().entries(), &[Doc::from_bytes(b"one\n")]);
 
     // 3. Boundary & empty buffer
     let ed = ed.with_current_buffer(|b| b.set_view_only(false));
-    let ed = ed.with_window(|w| crate::core::Window { point: 9999, ..w });
+    let ed = ed.with_window(|w| Window { point: 9999, ..w });
     let (ed, res) = script(&lua, ed, r#"run("kill-line")"#);
     res.unwrap();
-    assert_eq!(*ed.buffer().text(), crate::core::Doc::from_bytes(b"two"));
+    assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"two"));
 }
 
 #[test]
 fn test_exchange_point_and_mark_lua_command() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
 
     // 1. Without mark set: reports message
-    let (ed, id) = ed.add_buffer(
-        "test.txt",
-        crate::core::Doc::from_bytes(b"hello world"),
-        crate::core::Backing::None,
-    );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let (ed, id) = ed.add_buffer("test.txt", Doc::from_bytes(b"hello world"), Backing::None);
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: 0,
         ..w
@@ -669,7 +683,7 @@ fn test_exchange_point_and_mark_lua_command() {
     assert!(ed.buffer().mark_active());
 
     // 3. Inactive mark retention and reactivation (I-47)
-    let ed = ed.with_current_buffer(crate::core::Buffer::deactivate_mark);
+    let ed = ed.with_current_buffer(Buffer::deactivate_mark);
     assert!(!ed.buffer().mark_active());
     assert_eq!(ed.buffer().mark(), Some(0));
     let (ed, res) = script(&lua, ed, r#"run("exchange-point-and-mark")"#);
@@ -682,7 +696,11 @@ fn test_exchange_point_and_mark_lua_command() {
 #[test]
 fn infinite_loop_errors_cleanly_and_leaves_lua_usable() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
 
     let (ed, res) = run_source(ed, &lua, "=init.lua", "while true do end");
     let err = res.expect_err("infinite loop must hit instruction limit");
@@ -756,24 +774,24 @@ fn metatables_allow_index_but_reject_gc_finalizers() {
 
 #[test]
 fn word_navigation_does_not_copy_a_long_line_into_lua() {
-    use crate::core::Doc;
-
     let lua = new_state().unwrap();
     let mut bytes = b"hello ".to_vec();
     bytes.resize(17 * 1024 * 1024, b' ');
     bytes.push(0xFF); // Raw bytes separate words, like punctuation.
     bytes.extend_from_slice("끝".as_bytes());
     let end = bytes.len();
-    let ed = bootstrap(Editor::new(Config::default()), &lua)
-        .with_current_buffer(|b| b.with_text(Doc::from_bytes(&bytes)));
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    )
+    .with_current_buffer(|b| b.with_text(Doc::from_bytes(&bytes)));
 
-    let ed = handle(ed, Some(&lua), Event::Run("forward-word".to_owned()));
+    let (ed, fx) = step(ed, Event::Run("forward-word".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert_eq!(ed.window().point, 5, "{}", ed.message());
-    let ed = handle(
-        ed.move_point(end),
-        Some(&lua),
-        Event::Run("backward-word".to_owned()),
-    );
+    let (ed, fx) = step(ed.move_point(end), Event::Run("backward-word".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert_eq!(ed.window().point, end - "끝".len(), "{}", ed.message());
 }
 
@@ -798,7 +816,11 @@ fn memory_bomb_hits_memory_limit_cleanly() {
 #[test]
 fn overwriting_neonemacs_commands_global_does_not_break_dispatch() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
 
     let (ed, res) = run_source(
         ed,
@@ -812,14 +834,19 @@ fn overwriting_neonemacs_commands_global_does_not_break_dispatch() {
     res.unwrap();
     assert!(lua.globals().get::<mlua::Value>(COMMANDS).unwrap().is_nil());
 
-    let ed = handle(ed, Some(&lua), Event::Run("greet".to_owned()));
+    let (ed, fx) = step(ed, Event::Run("greet".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert_eq!(ed.message(), "hi from registry");
 }
 
 #[test]
 fn cached_api_functions_survive_across_init_and_command_dispatch() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
 
     let (ed, res) = run_source(
         ed,
@@ -833,27 +860,31 @@ fn cached_api_functions_survive_across_init_and_command_dispatch() {
     );
     res.unwrap();
 
-    let ed = ed.with_current_buffer(|b| b.with_text(crate::core::Doc::from_bytes(b"hello")));
-    let ed = handle(ed, Some(&lua), Event::Run("len".to_owned()));
+    let ed = ed.with_current_buffer(|b| b.with_text(Doc::from_bytes(b"hello")));
+    let (ed, fx) = step(ed, Event::Run("len".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert_eq!(ed.message(), "5");
 }
 
 #[test]
 fn bundled_commands_recover_from_shadowed_api_globals() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua)
-        .with_current_buffer(|b| b.with_text(crate::core::Doc::from_bytes(b"hello")));
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    )
+    .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"hello")));
     let (ed, res) = run_source(ed, &lua, "=init.lua", "buffer.point = nil; buffer = nil");
     res.unwrap();
 
-    let ed = handle(ed, Some(&lua), Event::Run("forward-word".to_owned()));
+    let (ed, fx) = step(ed, Event::Run("forward-word".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert_eq!(ed.window().point, 5, "{}", ed.message());
 }
 
 #[test]
 fn fill_paragraph_handles_a_line_larger_than_the_lua_heap() {
-    use crate::core::DocBuilder;
-
     let lua = new_state().unwrap();
     let long_word = vec![b'a'; 17 << 20];
     let paragraph = |separator| {
@@ -863,57 +894,57 @@ fn fill_paragraph_handles_a_line_larger_than_the_lua_heap() {
             .push_bytes(b"b")
             .finish()
     };
-    let ed =
-        bootstrap(Editor::default(), &lua).with_current_buffer(|b| b.with_text(paragraph(b"   ")));
-    let ed = handle(ed, Some(&lua), Event::Run("fill-paragraph".to_owned()));
+    let ed = bootstrap(Editor::default(), &lua, &RecoveryPolicy::Disabled)
+        .with_current_buffer(|b| b.with_text(paragraph(b"   ")));
+    let (ed, fx) = step(ed, Event::Run("fill-paragraph".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert_eq!(ed.message(), "");
-    assert!(*ed.buffer().text() == paragraph(b"\n"));
+    assert_eq!(*ed.buffer().text(), paragraph(b"\n"));
 }
 
 #[test]
 fn comment_dwim_handles_a_region_larger_than_the_lua_instruction_budget() {
-    use crate::core::{Backing, Doc, switch_to};
-
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::default(), &lua);
+    let ed = bootstrap(Editor::default(), &lua, &RecoveryPolicy::Disabled);
     let blank_lines = "\n".repeat(150_000);
     let original = Doc::from_bytes(format!("first{blank_lines}last\n").as_bytes());
     let (ed, id) = ed.add_buffer("large.rs", original.clone(), Backing::None);
     let ed = switch_to(ed, id).with_current_buffer(|b| b.set_mark(Some(original.total_bytes())));
-    let ed = handle(ed, Some(&lua), Event::Run("comment-dwim".to_owned()));
+    let (ed, fx) = step(ed, Event::Run("comment-dwim".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert_eq!(ed.message(), "");
-    assert!(
-        *ed.buffer().text()
-            == Doc::from_bytes(format!("// first{blank_lines}// last\n").as_bytes())
+    assert_eq!(
+        *ed.buffer().text(),
+        Doc::from_bytes(format!("// first{blank_lines}// last\n").as_bytes())
     );
-    let ed = handle(ed, Some(&lua), Event::Run("undo".to_owned()));
-    assert!(*ed.buffer().text() == original);
+    let (ed, fx) = step(ed, Event::Run("undo".to_owned()));
+    let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
+    assert_eq!(*ed.buffer().text(), original);
 }
 
 #[test]
 fn fill_paragraph_and_comment_dwim_preserve_point_when_view_only() {
-    use crate::core::Doc;
-
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let cfg = ed
         .config()
         .clone()
-        .set(
-            crate::core::Setting::FillColumn,
-            crate::core::Value::Int(10),
-        )
+        .set(Setting::FillColumn, Value::Int(10))
         .unwrap();
     let ed = ed.set_config(cfg);
 
     let (ed, id) = ed.add_buffer(
         "test.rs",
         Doc::from_bytes(b"    hello world foo bar"),
-        crate::core::Backing::None,
+        Backing::None,
     );
     let ed = ed
         .with_buffer(id, |b| b.set_view_only(true))
-        .with_window(|w| crate::core::Window {
+        .with_window(|w| Window {
             buffer: id,
             point: 12,
             ..w
@@ -940,16 +971,18 @@ fn fill_paragraph_and_comment_dwim_preserve_point_when_view_only() {
 
 #[test]
 fn comment_dwim_preserves_cursor_in_indentation_and_multiline_uncomment() {
-    use crate::core::Doc;
-
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let (ed, id) = ed.add_buffer(
         "test.rs",
         Doc::from_bytes(b"    let x = 1;\n    let y = 2;"),
-        crate::core::Backing::None,
+        Backing::None,
     );
-    let ed = ed.with_window(|w| crate::core::Window {
+    let ed = ed.with_window(|w| Window {
         buffer: id,
         point: 2,
         ..w
@@ -991,17 +1024,19 @@ fn comment_dwim_preserves_cursor_in_indentation_and_multiline_uncomment() {
 
 #[test]
 fn comment_dwim_ignores_inactive_mark() {
-    use crate::core::Doc;
-
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let (ed, id) = ed.add_buffer(
         "test.rs",
         Doc::from_bytes(b"let x = 1;\nlet y = 2;"),
-        crate::core::Backing::None,
+        Backing::None,
     );
     let ed = ed
-        .with_window(|w| crate::core::Window {
+        .with_window(|w| Window {
             buffer: id,
             point: 15,
             ..w

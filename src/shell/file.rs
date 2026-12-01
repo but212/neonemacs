@@ -1,6 +1,7 @@
 //! File I/O for the shell: reads, atomic saves, and disk state (§8, A2, A12).
 
 use crate::core::{DiskState, Doc, Eol, EolStreamDecoder, ReadOutcome};
+use crate::shell::registore::persist_with;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -81,14 +82,14 @@ fn read_streamed(file: &mut File, n: u64) -> io::Result<(Doc, Option<Eol>)> {
 ///
 /// # Errors
 /// Returns `io::Error` if canonicalization or atomic file writing fails.
-pub fn save_doc(path: &Path, eol: Eol, doc: &crate::core::Doc) -> io::Result<DiskState> {
+pub fn save_doc(path: &Path, eol: Eol, doc: &Doc) -> io::Result<DiskState> {
     let target = if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
         fs::canonicalize(path)?
     } else {
         path.to_path_buf()
     };
     let permissions = fs::metadata(&target).ok().map(|m| m.permissions());
-    crate::shell::registore::persist_with(&target, doc, eol, permissions)?;
+    persist_with(&target, doc, eol, permissions)?;
     Ok(disk_state(&target))
 }
 
@@ -142,7 +143,7 @@ mod tests {
     fn save_leaves_no_temp_file_and_reports_disk_state() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.txt");
-        let state = save_doc(&path, Eol::Lf, &crate::core::Doc::from_bytes(b"hi")).unwrap();
+        let state = save_doc(&path, Eol::Lf, &Doc::from_bytes(b"hi")).unwrap();
         assert!(matches!(state, DiskState::Known { size: 2, .. }));
         let names: Vec<_> = fs::read_dir(dir.path())
             .unwrap()

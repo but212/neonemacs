@@ -193,10 +193,15 @@ impl Backing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eol::EolStreamDecoder;
+    use crate::{encode_doc_eol, eol::EolStreamDecoder};
     use memchr::memchr_iter;
 
     impl ReadOutcome {
+        /// Decodes `raw` bytes into a `ReadOutcome::Loaded` for tests.
+        ///
+        /// # Panics
+        ///
+        /// Panics if decoding or allocation fails.
         #[must_use]
         pub fn from_bytes(disk: DiskState, raw: &[u8]) -> Self {
             let (doc, eol) = EolStreamDecoder::new()
@@ -315,7 +320,7 @@ mod tests {
                     .try_finish()
                     .unwrap();
                 let mut encoded = Vec::with_capacity(doc.total_bytes());
-                let Ok(()) = crate::eol::encode_doc_eol::<core::convert::Infallible>(
+                let Ok(()) = encode_doc_eol::<core::convert::Infallible>(
                     &doc,
                     eol.unwrap_or(Eol::Lf),
                     |chunk| {

@@ -21,7 +21,7 @@ impl InlineBytes {
         let mut bytes = [0u8; 16];
         bytes[..src.len()].copy_from_slice(src);
         Some(Self {
-            len: src.len() as u8,
+            len: u8::try_from(src.len()).expect("len <= 16"),
             bytes,
         })
     }
@@ -367,7 +367,7 @@ mod tests {
         let (log, _) = UndoLog::new().record(insert(0, "12345"), 4, None);
         assert_eq!(log.groups().len(), 1);
         let log = log.close_with_limit(4);
-        assert!(log.groups().is_empty());
+        assert_eq!(log.groups(), []);
 
         let (exact, _) = UndoLog::new().record(insert(0, "1234"), 4, None);
         let exact = exact.close_with_limit(4);

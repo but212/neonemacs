@@ -56,7 +56,7 @@ fn streaming_traverses_multi_slice_tree() {
         if i % 100 == 99 {
             raw.push(b'\n');
         } else {
-            raw.push(b'a' + (i % 26) as u8);
+            raw.push(b'a' + u8::try_from(i % 26).expect("mod 26 < 256"));
         }
     }
     raw.extend_from_slice("한글😀".as_bytes());
@@ -94,7 +94,7 @@ proptest! {
             let collected = collect_range(&next, 0..next.total_bytes());
             prop_assert_eq!(&collected, &oracle);
 
-            let expected_lines = 1 + oracle.iter().filter(|&&b| b == b'\n').count();
+            let expected_lines = 1 + memchr::memchr_iter(b'\n', &oracle).count();
             prop_assert_eq!(next.total_lines(), expected_lines);
 
             let (restored, _) = next.clone().apply(inv).unwrap();

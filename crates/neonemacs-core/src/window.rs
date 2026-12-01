@@ -211,8 +211,14 @@ impl WindowManager {
 
     /// Replaces each leaf in layout order without changing the split tree shape or selection.
     pub(crate) fn replace_windows(mut self, windows: impl Iterator<Item = Window>) -> Self {
-        let (layout, mut rest) = self.layout.replace_windows(windows);
-        debug_assert!(rest.next().is_none());
+        let (layout, rest) = self.layout.replace_windows(windows);
+        #[cfg(debug_assertions)]
+        {
+            let mut rest = rest;
+            assert!(rest.next().is_none());
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = rest;
         self.layout = layout;
         self
     }

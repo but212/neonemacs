@@ -105,6 +105,11 @@ impl Default for ShellSpec {
 }
 
 impl Config {
+    /// Creates a `Config` with default settings.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if internal default constants are invalid.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -340,6 +345,10 @@ impl Config {
     ///
     /// # Errors
     /// Returns an error if `value` is out of bounds or has the wrong type.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if internal range invariants are violated.
     pub fn set(&self, setting: Setting, value: Value) -> Result<Self, String> {
         let name = setting.name();
         let mut next = self.clone();
@@ -352,27 +361,28 @@ impl Config {
         }
         match setting {
             Setting::FillColumn => {
-                next.fill_column = bounded(name, expect_int(name, value)?, 1, i64::from(u16::MAX))?;
+                next.fill_column =
+                    bounded(name, expect_int(name, &value)?, 1, i64::from(u16::MAX))?;
             }
             Setting::TabWidth => {
-                let width: u8 = bounded(name, expect_int(name, value)?, 1, 16)?;
+                let width: u8 = bounded(name, expect_int(name, &value)?, 1, 16)?;
                 next.tab_width = NonZeroU8::new(width).expect("1..=16 is non-zero");
             }
             Setting::MaxFileSize => {
-                next.max_file_size = bounded(name, expect_int(name, value)?, 1, i64::MAX)?;
+                next.max_file_size = bounded(name, expect_int(name, &value)?, 1, i64::MAX)?;
             }
             Setting::UndoLimit => {
-                next.undo_limit = bounded(name, expect_int(name, value)?, 0, i64::MAX)?;
+                next.undo_limit = bounded(name, expect_int(name, &value)?, 0, i64::MAX)?;
             }
             Setting::KillRingMax => {
-                next.kill_ring_max = bounded(name, expect_int(name, value)?, 1, i64::MAX)?;
+                next.kill_ring_max = bounded(name, expect_int(name, &value)?, 1, i64::MAX)?;
             }
             Setting::AmalgamatingUndoLimit => {
                 next.amalgamating_undo_limit =
-                    bounded(name, expect_int(name, value)?, 1, i64::MAX)?;
+                    bounded(name, expect_int(name, &value)?, 1, i64::MAX)?;
             }
             Setting::AmbiguousWidth => {
-                let wide = bounded::<u8>(name, expect_int(name, value)?, 1, 2)? == 2;
+                let wide = bounded::<u8>(name, expect_int(name, &value)?, 1, 2)? == 2;
                 next.toggles = next.toggles.with(Toggles::CJK_AMBIGUOUS, wide);
             }
             Setting::ShellFileName => {
@@ -395,9 +405,9 @@ impl Config {
     }
 }
 
-fn expect_int(name: &str, value: Value) -> Result<i64, String> {
+fn expect_int(name: &str, value: &Value) -> Result<i64, String> {
     match value {
-        Value::Int(n) => Ok(n),
+        Value::Int(n) => Ok(*n),
         _ => Err(format!("{name} takes an integer")),
     }
 }

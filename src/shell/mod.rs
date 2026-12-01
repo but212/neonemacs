@@ -14,10 +14,8 @@ pub mod session;
 pub mod startup;
 pub mod terminal;
 
-use crate::core::Editor;
-use crate::core::ShellSpec;
 use crate::core::effect::{Effect, Effects, Event};
-use crate::core::step;
+use crate::core::{Editor, ShellSpec, step};
 use mlua::Lua;
 use std::cell::RefCell;
 use std::env;
@@ -319,14 +317,15 @@ fn perform(
         Effect::RunShell { command, shell } => {
             Event::ShellDone(run_shell_capped(&command, &shell, MAX_SHELL_OUTPUT))
         }
-        Effect::RunLua { name } => Event::LuaDone(match lua {
-            None => Err(format!("No command named {name}")),
-            // Nested Lua commands call `call_lua` directly; only dispatch from the core binds the API here.
-            Some(lua) => lua::with_api(lua, Rc::clone(cell), Rc::new(probe.clone()), |lua| {
-                lua::call_lua(lua, &name)
-            })
-            .map_err(|e| e.to_string()),
-        }),
+        Effect::RunLua { name } => Event::LuaDone(lua.map_or_else(
+            || Err(format!("No command named {name}")),
+            |lua| {
+                lua::with_api(lua, Rc::clone(cell), Rc::new(probe.clone()), |lua| {
+                    lua::call_lua(lua, &name)
+                })
+                .map_err(|e| e.to_string())
+            },
+        )),
         // Reached from a Lua command, which runs inside the state that a reload would replace.
         Effect::ReloadInit | Effect::Suspend => {
             let message = if matches!(effect, Effect::ReloadInit) {
@@ -399,7 +398,7 @@ fn run_shell_capped(command: &str, shell: &ShellSpec, cap: usize) -> Result<Stri
 mod tests {
     use super::*;
     use crate::core::effect::{ReadTarget, StatTarget};
-    use crate::core::{DiskState, FilePath};
+    use crate::core::{DiskState, FilePath, ReadOutcome};
 
     #[test]
     fn effect_round_trip_yields_one_event_each() {
@@ -444,7 +443,7 @@ mod tests {
         assert!(matches!(
             read,
             Some(Event::FileRead {
-                result: Ok(crate::core::ReadOutcome::Loaded { .. }),
+                result: Ok(ReadOutcome::Loaded { .. }),
                 ..
             })
         ));
@@ -566,7 +565,8 @@ mod tests {
         assert!(matches!(outcome, ShellOutcome::ReloadInit));
         assert_eq!(ed.message(), "");
 
-        let ed = super::test_helpers::handle(ed, None, Event::Run("reload-init".to_owned()));
+        let (ed, fx) = step(ed, Event::Run("reload-init".to_owned()));
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
         assert_eq!(ed.message(), "reload-init: not available from Lua");
     }
 
@@ -584,7 +584,8 @@ mod tests {
         assert!(matches!(outcome, ShellOutcome::Suspend));
         assert_eq!(ed.message(), "");
 
-        let ed = super::test_helpers::handle(ed, None, Event::Run("suspend-emacs".to_owned()));
+        let (ed, fx) = step(ed, Event::Run("suspend-emacs".to_owned()));
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
         assert_eq!(ed.message(), "suspend-emacs: not available from Lua");
     }
 
@@ -650,56 +651,5 @@ mod tests {
                 ed.message()
             );
         }
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod test_helpers {
-    use super::{RecoveryPolicy, perform_all};
-    use crate::core::effect::Event;
-    use crate::core::{Code, Editor, Key, doc_range_bytes, parse_key, parse_key_seq, step};
-    use mlua::Lua;
-
-    pub fn bootstrap(ed: Editor, lua: &Lua) -> Editor {
-        super::lua::bootstrap(ed, lua, &RecoveryPolicy::Disabled)
-    }
-
-    pub fn handle(ed: Editor, lua: Option<&Lua>, event: Event) -> Editor {
-        let (ed, effects) = step(ed, event);
-        perform_all(ed, lua, effects, &RecoveryPolicy::Disabled)
-    }
-
-    pub fn press(ed: Editor, key: Key) -> Editor {
-        handle(ed, None, Event::Key(key))
-    }
-
-    pub fn keys(mut ed: Editor, s: &str) -> Editor {
-        for token in s.split_whitespace() {
-            ed = press(ed, parse_key(token).unwrap());
-        }
-        ed
-    }
-
-    pub fn typ(mut ed: Editor, s: &str) -> Editor {
-        for c in s.chars() {
-            let code = if c == '\n' {
-                Code::Enter
-            } else {
-                Code::Char(c)
-            };
-            ed = press(ed, Key::plain(code));
-        }
-        ed
-    }
-
-    pub fn text(ed: &Editor) -> String {
-        let doc = ed.buffer().text();
-        String::from_utf8_lossy(&doc_range_bytes(doc, 0..doc.total_bytes())).into_owned()
-    }
-
-    pub fn bound(ed: &Editor, keys: &str) -> Option<String> {
-        ed.keymap()
-            .lookup(&parse_key_seq(keys).unwrap())
-            .map(str::to_owned)
     }
 }

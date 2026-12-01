@@ -2,10 +2,10 @@
 //! to a buffer goes through it, so the read-only check, undo, and anchor moves stay in one place.
 
 use super::{Buffer, Editor, LastCommand, Window};
-use crate::Unit;
 use crate::effect::Effects;
 use crate::undo::{Edit, RecordedEdit};
 use crate::width::{column, unit_width};
+use crate::{BufferId, Doc, Unit};
 use alloc::borrow::ToOwned;
 use alloc::vec::Vec;
 
@@ -68,7 +68,7 @@ impl Editor {
         if delete_len == 0 && bytes.is_empty() {
             return (self, true);
         }
-        let insert = crate::Doc::from_bytes(bytes);
+        let insert = Doc::from_bytes(bytes);
         let (ed, applied) = self.apply(Edit::replace(start, delete_len, insert));
         (ed, applied.is_some())
     }
@@ -181,11 +181,7 @@ impl Editor {
         ed
     }
 
-    fn apply_undo_group(
-        mut self,
-        id: crate::buffer::BufferId,
-        idx: usize,
-    ) -> (Self, Option<usize>) {
+    fn apply_undo_group(mut self, id: BufferId, idx: usize) -> (Self, Option<usize>) {
         let (clean_epoch, inverses) = {
             let group = &self.buffer_by_id(id).undo().groups()[idx];
             let inverses: Vec<_> = group.edits().iter().rev().cloned().collect();
@@ -276,10 +272,9 @@ impl Editor {
             return (ed.preserve_undo_chain(), fx);
         };
         let mut ed = ed;
-        let (next, remaining) = match target.checked_sub(1 + dropped) {
-            Some(next) => (next, (prev_rem - 1).min(next + 1)),
-            None => (0, 0),
-        };
+        let (next, remaining) = target
+            .checked_sub(1 + dropped)
+            .map_or((0, 0), |next| (next, (prev_rem - 1).min(next + 1)));
         ed.last = LastCommand::Redo { next, remaining };
         (ed, fx)
     }
@@ -291,9 +286,18 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::Doc;
+    use crate::Backing;
+    use crate::DiskState;
     use crate::config::Config;
+    use crate::dispatch::command;
+    use crate::effect::Effect;
+    use crate::effect::Event;
+    use crate::effect::Event::ShellDone;
     use crate::keymap::{Code, Key};
+    use crate::step;
+    use crate::switch_to;
+    use crate::test_support::keys;
+    use crate::test_support::typ;
     use crate::test_support::{editor_with, press, run_command, text};
 
     fn type_char(ed: Editor, c: char) -> Editor {
@@ -413,7 +417,7 @@ mod tests {
     }
 
     fn undo_fx(ed: Editor) -> (Editor, Effects) {
-        crate::dispatch::command(ed, Vec::new(), Editor::undo)
+        command(ed, Vec::new(), Editor::undo)
     }
 
     #[test]
@@ -421,17 +425,17 @@ mod tests {
         let ed = type_char(saved(""), 'a');
         assert!(ed.buffer().modified());
         let (ed, fx) = undo_fx(ed);
-        assert!(fx.is_empty());
+        assert_eq!(fx, [] as [Effect; 0]);
         assert!(!ed.buffer().modified());
         // A command in between breaks the undo chain, so this undo redoes "a".
         let ed = run_command(ed, |e, fx| (e.move_point(0), fx));
         let (ed, fx) = undo_fx(ed);
-        assert!(fx.is_empty());
+        assert_eq!(fx, [] as [Effect; 0]);
         assert_eq!(text(&ed), "a");
         assert!(ed.buffer().modified());
         // The chained undo removes "a" through the group opened on the clean text.
         let (ed, fx) = undo_fx(ed);
-        assert!(fx.is_empty());
+        assert_eq!(fx, [] as [Effect; 0]);
         assert_eq!(text(&ed), "");
         assert!(!ed.buffer().modified());
     }
@@ -447,8 +451,7 @@ mod tests {
     #[test]
     fn a_save_after_the_edit_makes_undo_modified() {
         let ed = type_char(saved(""), 'a');
-        let ed =
-            ed.with_current_buffer(|b| b.record_saved(crate::file::DiskState::Unknown, 1 << 20));
+        let ed = ed.with_current_buffer(|b| b.record_saved(DiskState::Unknown, 1 << 20));
         let ed = undo(ed);
         assert_eq!(text(&ed), "");
         assert!(ed.buffer().modified());
@@ -505,7 +508,7 @@ mod tests {
         assert_eq!(ed.window().point, 2);
         assert_eq!(ed.last, LastCommand::Yank { start: 0, end: 2 });
         assert!(!ed.buffer().modified());
-        assert!(ed.buffer().undo().groups().is_empty());
+        assert_eq!(ed.buffer().undo().groups(), []);
     }
 
     #[test]
@@ -611,7 +614,7 @@ mod tests {
         let (ed, id) = ed.add_buffer(
             "test",
             Doc::from_bytes(b"hello wonderful world"),
-            crate::editor::Backing::None,
+            Backing::None,
         );
         let ed = ed.with_window(|w| Window {
             buffer: id,
@@ -640,10 +643,10 @@ mod tests {
                 .set(Setting::AmalgamatingUndoLimit, Value::Int(2))
                 .unwrap(),
         );
-        let ed = crate::test_support::typ(ed, "abcde");
-        let ed = crate::test_support::keys(ed, "C-/");
+        let ed = typ(ed, "abcde");
+        let ed = keys(ed, "C-/");
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"abcd"));
-        let ed = crate::test_support::keys(ed, "C-/");
+        let ed = keys(ed, "C-/");
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"ab"));
     }
 
@@ -654,7 +657,7 @@ mod tests {
                 .set(Setting::KillRingMax, Value::Int(1))
                 .unwrap(),
         );
-        let (ed, id) = ed.add_buffer("test", Doc::from_bytes(b"ab"), crate::editor::Backing::None);
+        let (ed, id) = ed.add_buffer("test", Doc::from_bytes(b"ab"), Backing::None);
         let ed = ed.with_window(|w| Window {
             buffer: id,
             point: 0,
@@ -840,44 +843,38 @@ mod tests {
 
     #[test]
     fn undo_after_shell_done_replacement_does_not_panic() {
-        let (ed, _) = crate::step(
-            editor_with(""),
-            crate::effect::Event::ShellDone(Ok("init1\ninit2\n".to_owned())),
-        );
+        let (ed, _) = step(editor_with(""), ShellDone(Ok("init1\ninit2\n".to_owned())));
         let out_id = ed
             .buffers()
             .find_by_name("*Shell Command Output*")
             .expect("output buffer")
             .id();
-        let ed = crate::commands::switch_to(ed, out_id);
-        let ed = crate::test_support::keys(crate::test_support::typ(ed, "a"), "C-a");
-        let ed = crate::test_support::keys(crate::test_support::typ(ed, "b"), "C-a");
-        let ed = crate::test_support::typ(ed, "c");
-        let ed = crate::test_support::keys(ed, "C-/");
-        let (ed, _) = crate::step(ed, crate::effect::Event::ShellDone(Ok("x\ny\n".to_owned())));
-        let ed = crate::test_support::keys(ed, "C-/");
+        let ed = switch_to(ed, out_id);
+        let ed = keys(typ(ed, "a"), "C-a");
+        let ed = keys(typ(ed, "b"), "C-a");
+        let ed = typ(ed, "c");
+        let ed = keys(ed, "C-/");
+        let (ed, _) = step(ed, ShellDone(Ok("x\ny\n".to_owned())));
+        let ed = keys(ed, "C-/");
         assert_eq!(text(&ed), "x\ny");
         assert_eq!(ed.message(), "No further undo information");
     }
 
     #[test]
     fn redo_bounds_safety_after_replacement() {
-        let (ed, _) = crate::step(
-            editor_with(""),
-            crate::effect::Event::ShellDone(Ok("init1\ninit2\n".to_owned())),
-        );
+        let (ed, _) = step(editor_with(""), ShellDone(Ok("init1\ninit2\n".to_owned())));
         let out_id = ed
             .buffers()
             .find_by_name("*Shell Command Output*")
             .expect("output buffer")
             .id();
-        let ed = crate::commands::switch_to(ed, out_id);
-        let ed = crate::test_support::keys(crate::test_support::typ(ed, "a"), "C-a");
-        let ed = crate::test_support::keys(crate::test_support::typ(ed, "b"), "C-a");
-        let ed = crate::test_support::typ(ed, "c");
+        let ed = switch_to(ed, out_id);
+        let ed = keys(typ(ed, "a"), "C-a");
+        let ed = keys(typ(ed, "b"), "C-a");
+        let ed = typ(ed, "c");
         let ed = undo(undo(undo(ed)));
         let ed = redo(ed);
-        let (ed, _) = crate::step(ed, crate::effect::Event::ShellDone(Ok("x\ny\n".to_owned())));
+        let (ed, _) = step(ed, ShellDone(Ok("x\ny\n".to_owned())));
         let ed = redo(ed);
         assert_eq!(text(&ed), "x\ny");
         assert_eq!(ed.message(), "No further redo information");
@@ -898,22 +895,16 @@ mod tests {
             kr.push(Doc::from_bytes(b"first"), 120)
                 .push(Doc::from_bytes(b"second"), 120)
         });
-        let (ed, _) = crate::step(
-            ed,
-            crate::effect::Event::ShellDone(Ok("init1\ninit2\n".to_owned())),
-        );
+        let (ed, _) = step(ed, ShellDone(Ok("init1\ninit2\n".to_owned())));
         let out_id = ed
             .buffers()
             .find_by_name("*Shell Command Output*")
             .expect("output buffer")
             .id();
-        let ed = crate::commands::switch_to(ed, out_id);
-        let ed = crate::test_support::keys(ed, "C-y");
-        let (ed, _) = crate::step(
-            ed,
-            crate::effect::Event::ShellDone(Ok("line1\nline2\n".to_owned())),
-        );
-        let (ed, _) = crate::step(ed, crate::effect::Event::Run("yank-pop".to_owned()));
+        let ed = switch_to(ed, out_id);
+        let ed = keys(ed, "C-y");
+        let (ed, _) = step(ed, ShellDone(Ok("line1\nline2\n".to_owned())));
+        let (ed, _) = step(ed, Event::Run("yank-pop".to_owned()));
         assert_eq!(text(&ed), "line1\nline2");
         assert_eq!(ed.message(), "Previous command was not a yank");
     }
@@ -923,8 +914,8 @@ mod tests {
         let ed = saved("12345");
         let (ed, _) = ed.apply(Edit::delete(0, 5));
         assert_eq!(ed.buffer().undo().groups().len(), 1);
-        let ed = ed.with_current_buffer(|b| b.record_saved(crate::file::DiskState::Unknown, 4));
-        assert!(ed.buffer().undo().groups().is_empty());
+        let ed = ed.with_current_buffer(|b| b.record_saved(DiskState::Unknown, 4));
+        assert_eq!(ed.buffer().undo().groups(), []);
         let ed = undo(ed);
         assert_eq!(ed.message(), "No further undo information");
     }

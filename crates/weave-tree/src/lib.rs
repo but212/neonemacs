@@ -141,6 +141,10 @@ impl WeaveTreeBuilder {
         Self::default()
     }
 
+    /// Appends `bytes` into the builder.
+    ///
+    /// # Panics
+    /// Panics if slice allocation fails.
     #[must_use]
     pub fn push_bytes(self, bytes: &[u8]) -> Self {
         self.try_push_bytes(bytes)
@@ -155,6 +159,10 @@ impl WeaveTreeBuilder {
         Ok(self)
     }
 
+    /// Fallibly appends `bytes` into the builder.
+    ///
+    /// # Errors
+    /// Returns `AllocError` if slice or buffer allocation fails.
     pub fn try_push_bytes(mut self, mut bytes: &[u8]) -> Result<Self, AllocError> {
         while !bytes.is_empty() {
             if self.pending.is_empty() && bytes.len() >= MAX_SLICE_BYTES {
@@ -191,11 +199,19 @@ impl WeaveTreeBuilder {
         Ok(self)
     }
 
+    /// Finalizes the builder into a `WeaveTree`.
+    ///
+    /// # Panics
+    /// Panics if tree allocation fails.
     #[must_use]
     pub fn finish(self) -> WeaveTree {
         self.try_finish().expect("cannot allocate document tree")
     }
 
+    /// Fallibly finalizes the builder into a `WeaveTree`.
+    ///
+    /// # Errors
+    /// Returns `AllocError` if tree allocation fails.
     pub fn try_finish(self) -> Result<WeaveTree, AllocError> {
         let slices = if self.pending.is_empty() {
             self.slices
@@ -210,6 +226,9 @@ impl WeaveTreeBuilder {
 
 impl WeaveTree {
     /// Constructs a `WeaveTree` from a raw byte slice (`root: None` if empty).
+    ///
+    /// # Panics
+    /// Panics if tree allocation fails.
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let slices = try_append_slices(Vec::new(), bytes).expect("cannot allocate document tree");
@@ -219,6 +238,10 @@ impl WeaveTree {
     }
 
     /// Pure structural transition: consumes `self` and returns `(next_tree, inverse_edit)`.
+    ///
+    /// # Errors
+    /// Returns `(self, DocError)` if the edit range is out of bounds, crosses a `Unit`
+    /// boundary, or exceeds document size limits.
     pub fn apply(self, edit: Replace) -> Result<(Self, Replace), (Self, DocError)> {
         self.apply_inner(
             edit.offset,
@@ -228,6 +251,10 @@ impl WeaveTree {
     }
 
     /// Byte-slice adapter sharing the same transition engine as `apply`.
+    ///
+    /// # Errors
+    /// Returns `(self, DocError)` if the edit range is out of bounds, crosses a `Unit`
+    /// boundary, or exceeds document size limits.
     pub fn replace(
         self,
         offset: usize,
@@ -416,6 +443,9 @@ impl WeaveTree {
     }
 
     /// Extracts a `CoW` subdocument in $O(\log P)$ worst-case time for $P$ slices.
+    ///
+    /// # Errors
+    /// Returns `DocError` if `range` is out of bounds or not aligned to `Unit` boundaries.
     pub fn slice(&self, range: Range<usize>) -> Result<Self, DocError> {
         self.validate_range(&range)?;
         if range.start == range.end {
@@ -452,11 +482,10 @@ impl WeaveTree {
         if line == 0 {
             return Ok(0);
         }
-        let root = self
+        Ok(self
             .root
             .as_ref()
-            .expect("line >= 1 implies line_breaks >= 1");
-        Ok(line_to_byte(root, line))
+            .map_or(0, |root| line_to_byte(root, line)))
     }
 
     /// Maps a valid `Unit`-boundary byte offset to its 0-based line index.
@@ -485,6 +514,9 @@ impl WeaveTree {
     }
 
     /// Zero-copy forward `Unit` streaming over `range` (`D-01` / `D-05` compatible).
+    ///
+    /// # Errors
+    /// Returns `DocError` if `range` is out of bounds or not aligned to `Unit` boundaries.
     pub fn try_for_each_unit<B>(
         &self,
         range: Range<usize>,
@@ -505,6 +537,12 @@ impl WeaveTree {
     }
 
     /// Zero-copy reverse `Unit` streaming over `range` (`D-01` / `D-05` compatible).
+    ///
+    /// # Errors
+    /// Returns `DocError` if `range` is out of bounds or not aligned to `Unit` boundaries.
+    ///
+    /// # Panics
+    /// Panics if an internal slice violates the `D-01` unit boundary invariant.
     pub fn try_for_each_unit_rev<B>(
         &self,
         range: Range<usize>,
@@ -527,6 +565,9 @@ impl WeaveTree {
     }
 
     /// Zero-copy forward streaming over `range` (`ControlFlow`-based, `D-05` compatible).
+    ///
+    /// # Errors
+    /// Returns `DocError` if `range` is out of bounds or not aligned to `Unit` boundaries.
     pub fn try_for_each_slice<B>(
         &self,
         range: Range<usize>,
@@ -536,6 +577,9 @@ impl WeaveTree {
     }
 
     /// Zero-copy reverse streaming over `range` (`ControlFlow`-based, `D-05` compatible).
+    ///
+    /// # Errors
+    /// Returns `DocError` if `range` is out of bounds or not aligned to `Unit` boundaries.
     pub fn try_for_each_slice_rev<B>(
         &self,
         range: Range<usize>,

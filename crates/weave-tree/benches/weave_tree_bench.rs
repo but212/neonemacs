@@ -14,7 +14,7 @@ fn make_lines_bytes(total_bytes: usize, line_len: usize) -> Vec<u8> {
             buf.push(b'\n');
             col = 0;
         } else {
-            buf.push(b'a' + (col % 26) as u8);
+            buf.push(b'a' + u8::try_from(col % 26).expect("mod 26 < 256"));
             col += 1;
         }
     }
@@ -36,6 +36,7 @@ fn make_fragmented_doc(slices: usize, slice_bytes: usize) -> Doc {
     doc
 }
 
+#[allow(clippy::too_many_lines)]
 fn bench_weave_tree_core(c: &mut Criterion) {
     let mut group = c.benchmark_group("weave_tree_core");
 

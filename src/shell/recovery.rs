@@ -428,6 +428,7 @@ fn encode_name(name: &OsStr) -> Vec<u8> {
     name.as_encoded_bytes().to_vec()
 }
 
+#[cfg_attr(windows, allow(clippy::needless_pass_by_value))]
 fn decode_name(bytes: Vec<u8>) -> io::Result<OsString> {
     #[cfg(windows)]
     {
@@ -752,6 +753,7 @@ mod tests {
                     eol: Eol::Lf,
                 }),
             );
+            drop(state);
             cvar.notify_one();
         }
 

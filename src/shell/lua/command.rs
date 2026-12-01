@@ -1,11 +1,13 @@
 //! Lua `command`, `message`, and `run`: registers Lua commands and runs built-in or Lua commands by name.
 
 use super::{COMMANDS, LuaContext, active_context, mutate_editor};
-use crate::core::effect::Event;
-use crate::core::is_builtin;
-use crate::shell::{perform_effects, with_editor_cell};
-use mlua::{Function, Lua, Table};
 use std::rc::Rc;
+
+use mlua::{Function, Lua, Table};
+
+use crate::core::effect::Event;
+use crate::core::{is_builtin, step};
+use crate::shell::{perform_effects, with_editor_cell};
 
 /// Most nested `run` calls allowed. A command that runs itself stops with an error here, before the native stack runs out.
 const MAX_RUN_DEPTH: usize = 50;
@@ -52,7 +54,7 @@ pub(super) fn install_command_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
                 )
             };
             let result = if let Some(probe) = probe {
-                let effects = with_editor_cell(&cell, |ed| crate::core::step(ed, Event::Run(name)));
+                let effects = with_editor_cell(&cell, |ed| step(ed, Event::Run(name)));
                 perform_effects(&cell, Some(lua), effects, &probe);
                 Ok(())
             } else {
@@ -83,16 +85,10 @@ pub fn call_lua(lua: &Lua, name: &str) -> mlua::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::COMMANDS;
-    use crate::core::Config;
-    use crate::core::Editor;
-    use crate::core::effect::Event;
-    use crate::core::request_open;
-    use crate::core::{Code, Key};
-    use crate::shell::RecoveryPolicy;
-    use crate::shell::lua::new_state;
+    use crate::core::{Code, Config, Editor, Key, effect::Event, request_open, step};
     use crate::shell::lua::tests::script;
-    use crate::shell::perform_all;
-    use crate::shell::test_helpers::{bootstrap, handle};
+    use crate::shell::lua::{bootstrap, new_state};
+    use crate::shell::{RecoveryPolicy, perform_all};
     use mlua::{Function, Table};
     use std::fs;
 
@@ -105,7 +101,8 @@ mod tests {
             r#"command("wide", function() set("fill-column", 33); run("undo") end)"#,
         );
         result.unwrap();
-        let ed = handle(ed, Some(&lua), Event::Run("wide".to_owned()));
+        let (ed, fx) = step(ed, Event::Run("wide".to_owned()));
+        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
         assert_eq!(ed.config().fill_column(), 33);
         let (ed, result) = script(&lua, ed, r#"command("undo", function() end)"#);
         assert!(result.is_err());
@@ -134,7 +131,8 @@ mod tests {
         );
         result.unwrap();
         assert!(lua.app_data_ref::<bool>().is_some_and(|value| *value));
-        let ed = handle(ed, Some(&lua), Event::Run("test-command".to_owned()));
+        let (ed, fx) = step(ed, Event::Run("test-command".to_owned()));
+        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
         assert_eq!(ed.message(), "registered");
     }
 
@@ -148,7 +146,8 @@ mod tests {
                command("outer", function() run("inner"); assert(get("fill-column") == 40) end)"#,
         );
         result.unwrap();
-        let ed = handle(ed, Some(&lua), Event::Run("outer".to_owned()));
+        let (ed, fx) = step(ed, Event::Run("outer".to_owned()));
+        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
         assert_eq!(ed.message(), "");
         assert_eq!(ed.config().fill_column(), 40);
     }
@@ -163,7 +162,8 @@ mod tests {
         let path_arg = ed.resolve_path(path.to_str().unwrap());
         let (ed, fx) = request_open(ed, path_arg, None, true, Vec::new());
         let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
-        let ed = handle(ed, None, Event::Key(Key::plain(Code::Char('x'))));
+        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('x'))));
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
 
         let (ed, result) = script(
             &lua,
@@ -171,7 +171,8 @@ mod tests {
             r#"command("finish", function() run("save-buffer"); run("save-buffers-kill-emacs") end)"#,
         );
         result.unwrap();
-        let ed = handle(ed, Some(&lua), Event::Run("finish".to_owned()));
+        let (ed, fx) = step(ed, Event::Run("finish".to_owned()));
+        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
         assert!(ed.quit());
         assert_eq!(fs::read(&path).unwrap(), b"xabc");
     }
@@ -185,7 +186,8 @@ mod tests {
             r#"command("again", function() run("again") end)"#,
         );
         result.unwrap();
-        let ed = handle(ed, Some(&lua), Event::Run("again".to_owned()));
+        let (ed, fx) = step(ed, Event::Run("again".to_owned()));
+        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
         assert_ne!(ed.message(), "");
         assert!(!ed.quit());
     }
@@ -193,7 +195,11 @@ mod tests {
     #[test]
     fn test_pruned_commands_unregistered() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let pruned = [
             "what-cursor-position",
             "what-line",
@@ -229,7 +235,11 @@ mod tests {
     #[test]
     fn test_kill_line_and_exchange_point_and_mark_override_allowed() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
 
         // Unlike BUILTINS which are protected from Lua redefinition,
         // bundled text.lua commands can be cleanly overridden in user init.lua
@@ -257,7 +267,11 @@ mod tests {
     #[test]
     fn sequential_run_calls_restore_recursion_depth() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let (ed, res) = script(
             &lua,
             ed,

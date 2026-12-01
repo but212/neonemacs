@@ -55,6 +55,10 @@ pub fn unit_char(unit: Unit) -> char {
 }
 
 /// 0-based line index containing `pos` (clamped and floored to a `Unit` boundary).
+///
+/// # Panics
+///
+/// Panics only if internal `Doc` line-offset invariants are violated.
 #[must_use]
 pub fn line_at(doc: &Doc, pos: usize) -> usize {
     let p = doc.floor_boundary(pos.min(doc.total_bytes()));
@@ -62,6 +66,10 @@ pub fn line_at(doc: &Doc, pos: usize) -> usize {
 }
 
 /// Starting byte offset of the line containing `pos` (clamped and floored to a `Unit` boundary).
+///
+/// # Panics
+///
+/// Panics only if internal `Doc` line-offset invariants are violated.
 #[must_use]
 pub fn line_start(doc: &Doc, pos: usize) -> usize {
     doc.line_to_offset(line_at(doc, pos))
@@ -69,6 +77,10 @@ pub fn line_start(doc: &Doc, pos: usize) -> usize {
 }
 
 /// Ending byte offset (excluding `'\n'`) of the line containing `pos`.
+///
+/// # Panics
+///
+/// Panics only if internal `Doc` line-offset invariants are violated.
 #[must_use]
 pub fn line_end(doc: &Doc, pos: usize) -> usize {
     let total = doc.total_bytes();

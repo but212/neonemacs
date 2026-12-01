@@ -123,8 +123,10 @@ pub fn init_loaded(ed: Editor, load: InitLoad) -> Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::find;
     use crate::test_support::typ;
     use crate::window::Window;
+    use crate::{doc_range_bytes, switch_to};
     use alloc::vec::Vec;
 
     #[test]
@@ -139,7 +141,7 @@ mod tests {
                 Value::Str("-Command".to_owned()),
             )
             .unwrap();
-        let ed = crate::editor::Editor::new(config);
+        let ed = Editor::new(config);
         let fx = run_shell(&ed, "echo hi", Vec::new());
         assert_eq!(
             fx,
@@ -172,11 +174,11 @@ b
             .iter()
             .find(|b| b.name() == "*Shell Command Output*")
             .expect("output buffer");
-        assert_eq!(*out.text(), crate::Doc::from_bytes(b"a\nb"));
+        assert_eq!(*out.text(), Doc::from_bytes(b"a\nb"));
         assert_eq!(ed.windows().leaf_count(), 2);
     }
 
-    fn output_id(ed: &Editor) -> crate::editor::BufferId {
+    fn output_id(ed: &Editor) -> BufferId {
         ed.buffers()
             .iter()
             .find(|b| b.name() == "*Shell Command Output*")
@@ -194,7 +196,7 @@ b
             .to_owned()),
         );
         let out = output_id(&ed);
-        let ed = crate::commands::switch_to(ed, out);
+        let ed = switch_to(ed, out);
         let ed = typ(ed, "X");
 
         let ed = shell_done(
@@ -208,7 +210,7 @@ d
         assert_eq!(ed.message(), "No further undo information");
         assert_eq!(
             *ed.buffers().get_by_id(output_id(&ed)).text(),
-            crate::Doc::from_bytes(b"c\nd")
+            Doc::from_bytes(b"c\nd")
         );
     }
 
@@ -222,7 +224,7 @@ b
             .to_owned()),
         );
         let out = output_id(&ed);
-        let ed = crate::commands::switch_to(ed, out);
+        let ed = switch_to(ed, out);
         let ed = ed.with_window(|w| Window {
             point: 12,
             top: 1,
@@ -244,7 +246,7 @@ d
     fn init_log(ed: &Editor) -> Option<Vec<u8>> {
         ed.buffers()
             .find_by_name("*init-log*")
-            .map(|b| crate::doc_range_bytes(b.text(), 0..b.text().total_bytes()))
+            .map(|b| doc_range_bytes(b.text(), 0..b.text().total_bytes()))
     }
 
     #[test]
@@ -315,7 +317,7 @@ more"
         let ed = record_init_error(ed, "bad");
         let ed = init_loaded(ed, InitLoad::Applied);
         let kept = ed.buffers().get_by_id(file);
-        assert_eq!(*kept.text(), crate::Doc::from_bytes(b"mine"));
+        assert_eq!(*kept.text(), Doc::from_bytes(b"mine"));
         assert!(kept.modified());
         let logs = ed
             .buffers()
@@ -327,7 +329,7 @@ more"
 
     #[test]
     fn reload_init_asks_the_shell() {
-        let (_, fx) = crate::commands::find("reload-init").unwrap()(Editor::default(), Vec::new());
+        let (_, fx) = find("reload-init").unwrap()(Editor::default(), Vec::new());
         assert_eq!(fx, [Effect::ReloadInit]);
     }
 
@@ -359,7 +361,7 @@ more"
                 .buffers()
                 .iter()
                 .find(|b| b.name() == "*Shell Command Output*")
-                .map(|b| crate::doc_range_bytes(b.text(), 0..b.text().total_bytes())),
+                .map(|b| doc_range_bytes(b.text(), 0..b.text().total_bytes())),
             Some(b"line 1\nline 2".to_vec())
         );
 

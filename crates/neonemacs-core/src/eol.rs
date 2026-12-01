@@ -34,6 +34,10 @@ impl Eol {
 ///
 /// # Errors
 /// Returns the first error produced by `emit`.
+///
+/// # Panics
+///
+/// Panics only if internal `Doc` full-range invariants are violated.
 pub fn encode_doc_eol<E>(
     doc: &Doc,
     eol: Eol,
@@ -87,7 +91,11 @@ impl EolStreamDecoder {
         Self::default()
     }
 
-    /// Decodes a chunk, returning an error if normalization or slice allocation fails.
+    /// Decodes a chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AllocError` if normalization or slice allocation fails.
     pub fn try_push_chunk(mut self, chunk: &[u8]) -> Result<Self, AllocError> {
         if chunk.is_empty() {
             return Ok(self);
@@ -138,7 +146,11 @@ impl EolStreamDecoder {
         Ok(self)
     }
 
-    /// Finalizes the decoded document, returning an error if allocation fails.
+    /// Finalizes the decoded document.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AllocError` if document allocation fails.
     pub fn try_finish(mut self) -> Result<(Doc, Option<Eol>), AllocError> {
         if self.pending_cr {
             self.builder = self.builder.try_push_bytes(b"\r")?;

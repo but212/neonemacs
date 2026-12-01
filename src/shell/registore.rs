@@ -1,6 +1,6 @@
 //! Registore: Zero-Overhead Single-Pass Atomic Persistence (`1x` sequential write).
 
-use crate::core::{Doc, Eol};
+use crate::core::{Doc, Eol, encode_doc_eol};
 use cap_fs_ext::MetadataExt;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
@@ -127,7 +127,7 @@ pub(crate) fn persist(
         if !header.is_empty() {
             w.write_all(header)?;
         }
-        crate::core::encode_doc_eol(doc, eol, |chunk| w.write_all(chunk))?;
+        encode_doc_eol(doc, eol, |chunk| w.write_all(chunk))?;
 
         w.flush()?;
         w.get_ref().sync_data()?;

@@ -976,10 +976,16 @@ mod tests {
     fn empty_or_inverted_range_inside_multibyte_char_returns_empty() {
         let def = heading_def("notes", Some("#"));
         let doc = Doc::from_bytes("가".as_bytes());
-        assert!(highlight_line(None, &doc, 1..1).is_empty());
-        assert!(highlight_line(Some(&def), &doc, 1..1).is_empty());
-        assert!(highlight_line(None, &doc, Range { start: 2, end: 1 }).is_empty());
-        assert!(highlight_line(Some(&def), &doc, Range { start: 2, end: 1 }).is_empty());
+        assert_eq!(highlight_line(None, &doc, 1..1), [] as [TokenKind; 0]);
+        assert_eq!(highlight_line(Some(&def), &doc, 1..1), [] as [TokenKind; 0]);
+        assert_eq!(
+            highlight_line(None, &doc, Range { start: 2, end: 1 }),
+            [] as [TokenKind; 0]
+        );
+        assert_eq!(
+            highlight_line(Some(&def), &doc, Range { start: 2, end: 1 }),
+            [] as [TokenKind; 0]
+        );
     }
 
     #[test]

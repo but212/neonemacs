@@ -14,14 +14,14 @@ mod kill_ring;
 use crate::Doc;
 use crate::buffer::BufferPool;
 use crate::config::Config;
+use crate::effect::RecoveredFile;
 use crate::file::{Backing, FilePath};
 use crate::keymap::{KeyAliases, Keymap};
 use crate::syntax::SyntaxRegistry;
 use crate::window::WindowManager;
-pub use interaction::SearchProgress;
 pub use interaction::{
     Confirm, Direction, Isearch, LastCommand, MatchKind, Mode, Prefix, Prompt, Purpose,
-    QueryReplace,
+    QueryReplace, SearchProgress,
 };
 pub use kill_ring::KillRing;
 
@@ -69,7 +69,7 @@ pub struct Editor {
     message: String,
     quit: bool,
     settings: Settings,
-    pending_recoveries: Vec<(BufferId, crate::effect::RecoveredFile, String)>,
+    pending_recoveries: Vec<(BufferId, RecoveredFile, String)>,
 }
 
 impl Default for Editor {
@@ -159,7 +159,7 @@ impl Editor {
     pub fn enqueue_recovery(
         mut self,
         id: BufferId,
-        rec: crate::effect::RecoveredFile,
+        rec: RecoveredFile,
         message: impl Into<String>,
     ) -> Self {
         let text = message.into();
@@ -171,12 +171,7 @@ impl Editor {
         }
     }
 
-    fn confirm_recovery(
-        self,
-        id: BufferId,
-        rec: crate::effect::RecoveredFile,
-        text: String,
-    ) -> Self {
+    fn confirm_recovery(self, id: BufferId, rec: RecoveredFile, text: String) -> Self {
         self.confirm(Confirm::RecoverFile { id, recovered: rec }, text)
     }
 
@@ -462,9 +457,9 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Eol;
     use crate::keymap::Key;
     use crate::test_support::{editor_with, press, text};
+    use crate::{Eol, Setting, Value, parse_key_seq};
     use alloc::borrow::ToOwned;
 
     #[test]
@@ -499,10 +494,7 @@ mod tests {
     fn new_buffers_take_the_default_eol() {
         let ed = Editor::new(
             Config::default()
-                .set(
-                    crate::Setting::DefaultEol,
-                    crate::Value::Str("crlf".to_owned()),
-                )
+                .set(Setting::DefaultEol, Value::Str("crlf".to_owned()))
                 .unwrap(),
         );
         assert_eq!(ed.buffer().eol(), Eol::Crlf);
@@ -561,7 +553,7 @@ mod tests {
         assert_eq!(ed.kill_ring().last(), Some(&Doc::from_bytes(b"sample")));
 
         let ed = ed.with_keymap(|km| km.bind_str("C-x 2", "split-window-below").unwrap());
-        let key = crate::keymap::parse_key_seq("C-x 2").unwrap();
+        let key = parse_key_seq("C-x 2").unwrap();
         assert_eq!(ed.keymap().lookup(&key), Some("split-window-below"));
     }
 
@@ -580,7 +572,7 @@ mod tests {
         let ed = editor_with("kept").set_message("kept message");
         let from = Editor::new(
             Config::default()
-                .set(crate::Setting::FillColumn, crate::Value::Int(85))
+                .set(Setting::FillColumn, Value::Int(85))
                 .unwrap(),
         )
         .with_cwd("elsewhere".to_owned())
@@ -589,7 +581,7 @@ mod tests {
         let ed = ed.adopt_settings(from);
         assert_eq!(ed.config().fill_column(), 85);
         assert_eq!(ed.cwd(), "elsewhere");
-        let key = crate::keymap::parse_key_seq("C-x 9").unwrap();
+        let key = parse_key_seq("C-x 9").unwrap();
         assert_eq!(ed.keymap().lookup(&key), Some("forward-char"));
         assert_eq!(text(&ed), "kept");
         assert_eq!(ed.message(), "kept message");
@@ -616,7 +608,7 @@ mod tests {
     #[test]
     fn syntax_registry_update_and_adopt_settings_invalidate_buffer_syntax_cache() {
         use crate::render;
-        use crate::syntax::SyntaxDef;
+        use crate::syntax::{LexState, SyntaxDef};
         use alloc::vec;
         use alloc::vec::Vec;
         use core::num::NonZeroUsize;
@@ -650,7 +642,6 @@ mod tests {
                 b.set_name("test.demo")
                     .with_text(Doc::from_bytes(b"/* open\nx"))
             });
-        use crate::syntax::LexState;
         let ed = render::scroll_with_areas(ed, 20, 6).0;
         assert_eq!(
             ed.buffer().syntax_start_state(1),

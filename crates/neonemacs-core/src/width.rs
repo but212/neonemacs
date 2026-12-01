@@ -4,7 +4,7 @@
 use core::num::NonZeroU8;
 use core::ops::ControlFlow;
 
-use crate::{Doc, Unit, line_end, line_start};
+use crate::{Doc, Unit, line_end, line_start, unit_char};
 use unicode_width::UnicodeWidthChar;
 
 /// How wide the terminal draws things: the tab stop distance and whether East Asian ambiguous
@@ -97,34 +97,34 @@ pub fn column(text: &Doc, pos: usize, tab: Metrics) -> usize {
 pub fn pos_and_column(text: &Doc, line: usize, col: usize, tab: Metrics) -> (usize, usize) {
     let line = text.floor_boundary(line);
     let end = line_end(text, line);
-    let (mut p, mut c) = (line, 0);
+    let (mut pos, mut col_acc) = (line, 0);
     let _ = text.try_for_each_slice(line..end, |chunk| {
-        let mut i = 0;
-        while i < chunk.len() {
-            if c < col {
-                let max_ascii = (col - c).min(chunk.len() - i);
-                let run = ascii_printable_run(&chunk[i..i + max_ascii]);
+        let mut idx = 0;
+        while idx < chunk.len() {
+            if col_acc < col {
+                let max_ascii = (col - col_acc).min(chunk.len() - idx);
+                let run = ascii_printable_run(&chunk[idx..idx + max_ascii]);
                 if run > 0 {
-                    p += run;
-                    c += run;
-                    i += run;
+                    pos += run;
+                    col_acc += run;
+                    idx += run;
                     continue;
                 }
             }
-            let Some((unit, n)) = Unit::decode_prefix(&chunk[i..]) else {
+            let Some((unit, unit_len)) = Unit::decode_prefix(&chunk[idx..]) else {
                 return ControlFlow::Break(());
             };
-            let w = unit_width(unit, c, tab);
-            if c + w > col {
+            let width = unit_width(unit, col_acc, tab);
+            if col_acc + width > col {
                 return ControlFlow::Break(());
             }
-            c += w;
-            p += n;
-            i += n;
+            col_acc += width;
+            pos += unit_len;
+            idx += unit_len;
         }
         ControlFlow::Continue(())
     });
-    (p, c)
+    (pos, col_acc)
 }
 
 /// Columns occupied by `unit` when it starts at column `col`.
@@ -135,7 +135,7 @@ pub fn unit_width(unit: Unit, col: usize, m: Metrics) -> usize {
             let tab = usize::from(m.tab.get());
             tab - col % tab
         }
-        _ => m.char(crate::unit_char(unit)),
+        _ => m.char(unit_char(unit)),
     }
 }
 

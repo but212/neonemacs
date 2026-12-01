@@ -33,11 +33,11 @@ use crate::editor::{Dir, Direction, Editor, MatchKind, Purpose};
 use crate::effect::{Effect, Effects};
 
 /// Function signature of a built-in command.
-pub(crate) type BuiltinFn = fn(Editor, Effects) -> (Editor, Effects);
+pub type BuiltinFn = fn(Editor, Effects) -> (Editor, Effects);
 
 /// Every built-in command, by name in alphabetical order (§4).
 /// Kept sorted so lookup is O(log N) via binary search.
-pub(crate) const BUILTINS: &[(&str, BuiltinFn)] = &[
+pub const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("backward-char", backward_char),
     ("capitalize-word", capitalize_word),
     ("comment-dwim", comment_dwim_cmd),

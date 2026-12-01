@@ -2,19 +2,18 @@
 //! transition that asks the shell for anything panics, so such a test belongs in `tests/`,
 //! where the shell performs the effects (I-14, I-15).
 
-use crate::Doc;
+use crate::commands::file::write_buffer;
 use crate::config::Config;
-use crate::dispatch;
 use crate::editor::{BufferId, Editor};
 use crate::effect::{Effect, Effects, Event};
 use crate::eol::Eol;
 use crate::file::{Backing, DiskState, FilePath};
 use crate::keymap::{Code, Key, parse_keys};
-use crate::step;
+use crate::{Doc, dispatch, doc_range_bytes, encode_doc_eol, step};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-fn no_effects(ed: Editor, fx: Effects) -> Editor {
+fn no_effects(ed: Editor, fx: &Effects) -> Editor {
     assert!(fx.is_empty(), "effect needs shell: {fx:?}");
     ed
 }
@@ -27,7 +26,7 @@ fn no_effects(ed: Editor, fx: Effects) -> Editor {
 #[must_use]
 pub fn press(ed: Editor, key: Key) -> Editor {
     let (ed, fx) = step(ed, Event::Key(key));
-    no_effects(ed, fx)
+    no_effects(ed, &fx)
 }
 
 /// Presses each key of `s`, in `parse_keys` notation such as `C-x C-s`.
@@ -74,14 +73,14 @@ pub fn set_mark(ed: Editor) -> Editor {
 /// Panics if the command causes an effect.
 pub fn run_command(ed: Editor, run: impl FnOnce(Editor, Effects) -> (Editor, Effects)) -> Editor {
     let (ed, fx) = dispatch::command(ed, Vec::new(), run);
-    no_effects(ed, fx)
+    no_effects(ed, &fx)
 }
 
 /// The text of the selected buffer.
 #[must_use]
 pub fn text(ed: &Editor) -> String {
     let doc = ed.buffer().text();
-    let bytes = crate::doc_range_bytes(doc, 0..doc.total_bytes());
+    let bytes = doc_range_bytes(doc, 0..doc.total_bytes());
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -108,14 +107,14 @@ pub fn file_buffer(ed: Editor, bytes: &[u8], eol: Eol) -> Editor {
 
 /// The bytes that saving buffer `id` would write.
 pub fn saved_bytes(ed: &Editor, id: BufferId) -> Vec<u8> {
-    let fx = crate::commands::file::write_buffer(ed, id, Vec::new());
+    let fx = write_buffer(ed, id, Vec::new());
     let Effect::WriteFile { id: write_id, .. } = &fx[0] else {
         panic!("expected WriteFile");
     };
     let buf = ed.buffer_by_id(*write_id);
     let doc = buf.text();
     let mut out = Vec::with_capacity(doc.total_bytes());
-    let Ok(()) = crate::eol::encode_doc_eol::<core::convert::Infallible>(doc, buf.eol(), |chunk| {
+    let Ok(()) = encode_doc_eol::<core::convert::Infallible>(doc, buf.eol(), |chunk| {
         out.extend_from_slice(chunk);
         Ok(())
     });

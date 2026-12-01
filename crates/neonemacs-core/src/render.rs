@@ -2,9 +2,9 @@
 //! `scroll` adjusts each window's `top` and `left_col` so point stays visible, and warms
 //! multi-line syntax state caches for the visible viewport.
 
-use crate::Doc;
 use crate::editor::{Dir, Editor, Layout, Window};
 use crate::width::{Metrics, column};
+use crate::{Doc, line_at};
 use alloc::vec::Vec;
 
 pub const HUGE_FILE_SYNTAX_BYTES: usize = 100 << 20;
@@ -89,7 +89,7 @@ pub fn scroll_with_areas(ed: Editor, cols: usize, rows: usize) -> (Editor, Vec<(
                 && let Some(def) = syntax
                 && def.has_multiline_state()
             {
-                let first_line = crate::line_at(buf.text(), w.top);
+                let first_line = line_at(buf.text(), w.top);
                 let through = first_line.saturating_add(area.h.saturating_sub(1));
                 ed = ed.with_buffer(w.buffer, |b| b.ensure_syntax_cache(&def, through));
             }
@@ -105,7 +105,7 @@ fn scroll_window(text: &Doc, mut w: Window, area: Rect, m: Metrics) -> Window {
     let total = text.total_bytes();
     let p = text.floor_boundary(w.point.min(total));
     let p_line = text.offset_to_line(p).expect("floor_boundary is valid");
-    let top_line = crate::line_at(text, w.top);
+    let top_line = line_at(text, w.top);
     if p < w.top || p_line.saturating_sub(top_line) >= height {
         w.top = text.line_to_offset(p_line).expect("p_line < total_lines");
     }

@@ -83,10 +83,10 @@ fn parse_block_comment(spec: &Table) -> mlua::Result<Option<(String, String)>> {
     let Some(delimiters) = parse_optional_string_array(spec, "block_comment", err_msg)? else {
         return Ok(None);
     };
-    let [open, close] = delimiters
+    let pair: [String; 2] = delimiters
         .try_into()
         .map_err(|_| mlua::Error::RuntimeError(err_msg.to_owned()))?;
-    Ok(Some((open, close)))
+    Ok(Some(pair.into()))
 }
 
 fn parse_syntax_def(name: String, spec: &Table) -> mlua::Result<SyntaxDef> {
@@ -144,15 +144,20 @@ fn parse_syntax_def(name: String, spec: &Table) -> mlua::Result<SyntaxDef> {
 
 #[cfg(test)]
 mod tests {
-    use crate::core::Config;
-    use crate::core::Editor;
-    use crate::core::SyntaxRegistry;
-    use crate::shell::lua::new_state;
+    use std::num::NonZeroUsize;
+
+    use crate::core::render::scroll_with_areas;
+    use crate::core::{
+        Backing, Config, Doc, Editor, LexState, SyntaxDef, SyntaxRegistry, TokenKind,
+        highlight_line_with_state, switch_to,
+    };
+    use crate::shell::RecoveryPolicy;
     use crate::shell::lua::tests::script;
-    use crate::shell::test_helpers::bootstrap;
+    use crate::shell::lua::{bootstrap, new_state};
+    use crate::shell::render::frame;
 
     fn lang_of<'a>(reg: &'a SyntaxRegistry, file: &str) -> Option<&'a str> {
-        reg.find_by_filename(file).map(crate::core::SyntaxDef::name)
+        reg.find_by_filename(file).map(SyntaxDef::name)
     }
 
     fn keyword_in(reg: &SyntaxRegistry, file: &str, word: &str) -> bool {
@@ -165,8 +170,7 @@ mod tests {
     }
 
     fn comment_in<'a>(reg: &'a SyntaxRegistry, file: &str) -> Option<&'a str> {
-        reg.find_by_filename(file)
-            .and_then(crate::core::SyntaxDef::line_comment)
+        reg.find_by_filename(file).and_then(SyntaxDef::line_comment)
     }
 
     #[test]
@@ -259,7 +263,11 @@ mod tests {
     #[test]
     fn heading_is_a_syntax_field_and_bundled_markdown_uses_it() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let md = ed.syntax_registry().find_by_filename("README.md").unwrap();
         assert_eq!(md.heading_prefix(), Some("#"));
         let (ed, result) = script(
@@ -280,8 +288,6 @@ mod tests {
 
     #[test]
     fn block_comment_and_raw_strings_register_and_highlight_across_lines() {
-        use crate::core::{Doc, LexState, TokenKind, highlight_line_with_state};
-
         let lua = new_state().unwrap();
         let ed = Editor::new(Config::default());
         let (ed, result) = script(
@@ -300,7 +306,7 @@ mod tests {
         assert_eq!(
             s1,
             LexState::BlockComment {
-                depth: std::num::NonZeroUsize::MIN
+                depth: NonZeroUsize::MIN
             }
         );
         assert!(t1.iter().all(|&t| t == TokenKind::Comment));
@@ -320,9 +326,6 @@ mod tests {
 
     #[test]
     fn opted_in_block_comments_nest_across_lines() {
-        use crate::core::{Doc, LexState, TokenKind, highlight_line_with_state};
-        use std::num::NonZeroUsize;
-
         let lua = new_state().unwrap();
         let (ed, result) = script(
             &lua,
@@ -356,10 +359,8 @@ mod tests {
 
     #[test]
     fn bundled_multiline_strings_do_not_turn_following_code_into_comments() {
-        use crate::core::{Doc, LexState, TokenKind, highlight_line_with_state};
-
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::default(), &lua);
+        let ed = bootstrap(Editor::default(), &lua, &RecoveryPolicy::Disabled);
         for (file, open, close, code) in [
             ("main.rs", "let s = \"", "\";", "let x = 1;"),
             ("main.cpp", "auto s = R\"tag(", ")tag\";", "return 1;"),
@@ -381,26 +382,26 @@ mod tests {
 
     #[test]
     fn rust_comment_text_does_not_start_a_multiline_raw_string() {
-        use crate::core::{Backing, Doc, TokenKind, render::scroll_with_areas, switch_to};
-
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::default(), &lua);
+        let ed = bootstrap(Editor::default(), &lua, &RecoveryPolicy::Disabled);
         let (ed, id) = ed.add_buffer(
             "main.rs",
             Doc::from_bytes(b"/* r#\" */\nfn main() {}"),
             Backing::None,
         );
         let (ed, _) = scroll_with_areas(switch_to(ed, id), 80, 5);
-        let frame = crate::shell::render::frame(&ed, 80, 5);
+        let frame = frame(&ed, 80, 5);
         assert_eq!(frame.row(1)[0].style, TokenKind::Keyword);
     }
 
     #[test]
     fn javascript_regex_literal_does_not_start_a_multiline_comment() {
-        use crate::core::{Doc, LexState, TokenKind, highlight_line_with_state};
-
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let syntax = ed.syntax_registry().find_by_filename("main.js").unwrap();
         let first = b"const slashOrStar = /[/*]/;";
         let second = b"const next = true;";
@@ -419,10 +420,12 @@ mod tests {
 
     #[test]
     fn go_raw_string_does_not_start_a_multiline_comment() {
-        use crate::core::{Doc, LexState, TokenKind, highlight_line_with_state};
-
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let syntax = ed.syntax_registry().find_by_filename("main.go");
         let mut state = LexState::Normal;
         for line in ["const s = `", "/*", "`"] {
@@ -439,7 +442,11 @@ mod tests {
     #[test]
     fn bundled_syntax_loaded_by_default() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let reg = ed.syntax_registry();
         assert_eq!(lang_of(reg, "main.rs"), Some("rust"));
         assert_eq!(lang_of(reg, "script.py"), Some("python"));
@@ -458,7 +465,7 @@ mod tests {
         assert!(keyword_in(reg, "build.sh", "if"));
         assert!(
             reg.find_by_filename("main.rs")
-                .is_some_and(|d| d.single_quote_char_only())
+                .is_some_and(SyntaxDef::single_quote_char_only)
         );
         assert!(
             reg.find_by_filename("script.py")

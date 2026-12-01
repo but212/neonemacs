@@ -7,6 +7,7 @@ use crate::commands::file::write_file;
 use crate::commands::load::find_file;
 use crate::commands::search::start_query_replace;
 use crate::commands::shell_output::run_shell;
+use crate::dispatch::{command, run_named};
 use crate::editor::{Buffer, CANCEL_MESSAGE, Editor, Mode, Prompt, Purpose};
 use crate::effect::Effects;
 use crate::file::Backing;
@@ -158,7 +159,7 @@ pub fn prompt_key(ed: Editor, key: Key, fx: Effects) -> (Editor, Effects) {
 fn submit(ed: Editor, p: Prompt, fx: Effects) -> (Editor, Effects) {
     let input = p.input();
     match p.purpose {
-        Purpose::ExecuteCommand => crate::dispatch::run_named(ed, &input, fx),
+        Purpose::ExecuteCommand => run_named(ed, &input, fx),
         Purpose::FindFile => find_file(ed, &input, fx),
         Purpose::WriteFile => write_file(ed, &input, fx),
         Purpose::SwitchBuffer => (switch_to_named(ed, &input), fx),
@@ -179,7 +180,7 @@ fn submit(ed: Editor, p: Prompt, fx: Effects) -> (Editor, Effects) {
                 )
             }
         }
-        Purpose::QueryTo { kind, from } => crate::dispatch::command(ed, fx, |e, fx| {
+        Purpose::QueryTo { kind, from } => command(ed, fx, |e, fx| {
             let (e, result) = start_query_replace(e, &from, &input, kind);
             let e = match result {
                 Ok(()) => e,
@@ -235,6 +236,7 @@ mod tests {
     use crate::editor::Prefix;
     use crate::effect::Effect;
     use crate::test_support::{keys, typ};
+    use crate::width::Metrics;
 
     #[test]
     fn mx_completes_and_cancels_on_ctrl_g_and_esc() {
@@ -382,10 +384,7 @@ mod tests {
         let ed = keys(ed, "right right C-d");
         assert_eq!(prompt_of(&ed).input(), "가나");
         assert_eq!(
-            prompt_of(&ed).cursor_width(crate::width::Metrics::new(
-                core::num::NonZeroU8::new(8).unwrap(),
-                false
-            )),
+            prompt_of(&ed).cursor_width(Metrics::new(core::num::NonZeroU8::new(8).unwrap(), false)),
             8
         );
     }

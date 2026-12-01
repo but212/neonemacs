@@ -2,6 +2,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::ops::{ControlFlow, Range};
 use triomphe::{AllocError, Arc};
 
@@ -239,7 +240,7 @@ fn can_merge_slices(a: &ByteSlice, b: &ByteSlice) -> bool {
         || combined <= CHUNK_CAP
 }
 
-fn merge_two_slices(a: ByteSlice, b: ByteSlice) -> ByteSlice {
+fn merge_two_slices(a: ByteSlice, b: &ByteSlice) -> ByteSlice {
     let combined = a.len() + b.len();
     if Arc::ptr_eq(&a.buf, &b.buf) && a.end == b.start && combined <= MAX_SLICE_BYTES {
         return ByteSlice {
@@ -398,8 +399,8 @@ fn split_or_single<T>(
 }
 
 fn join_at_height(l: ChildEntry, r: ChildEntry, hl: usize, hr: usize) -> Vec<ChildEntry> {
-    if hl == hr {
-        match (l.node.as_ref(), r.node.as_ref()) {
+    match hl.cmp(&hr) {
+        Ordering::Equal => match (l.node.as_ref(), r.node.as_ref()) {
             (SliceNode::Leaf { slices: ls }, SliceNode::Leaf { slices: rs }) => {
                 let mut all = Vec::with_capacity(ls.len() + rs.len());
                 all.extend_from_slice(ls);
@@ -413,26 +414,28 @@ fn join_at_height(l: ChildEntry, r: ChildEntry, hl: usize, hr: usize) -> Vec<Chi
                 split_or_single(all, summarize_internal)
             }
             _ => unreachable!("hl == hr guarantees matching node variants"),
+        },
+        Ordering::Greater => {
+            let SliceNode::Internal { children } = l.node.as_ref() else {
+                unreachable!("hl > hr guarantees internal node");
+            };
+            let mut all = children.clone();
+            let last = all.pop().expect("non-empty internal");
+            all.extend(join_at_height(last, r, hl - 1, hr));
+            split_or_single(all, summarize_internal)
         }
-    } else if hl > hr {
-        let SliceNode::Internal { children } = l.node.as_ref() else {
-            unreachable!("hl > hr guarantees internal node");
-        };
-        let mut all = children.clone();
-        let last = all.pop().expect("non-empty internal");
-        all.extend(join_at_height(last, r, hl - 1, hr));
-        split_or_single(all, summarize_internal)
-    } else {
-        let SliceNode::Internal { children } = r.node.as_ref() else {
-            unreachable!("hl < hr guarantees internal node");
-        };
-        let mut all = children.clone();
-        let first = all.remove(0);
-        let mid = join_at_height(l, first, hl, hr - 1);
-        let mut combined = Vec::with_capacity(mid.len() + all.len());
-        combined.extend(mid);
-        combined.extend(all);
-        split_or_single(combined, summarize_internal)
+        Ordering::Less => {
+            let SliceNode::Internal { children } = r.node.as_ref() else {
+                unreachable!("hl < hr guarantees internal node");
+            };
+            let mut all = children.clone();
+            let first = all.remove(0);
+            let mid = join_at_height(l, first, hl, hr - 1);
+            let mut combined = Vec::with_capacity(mid.len() + all.len());
+            combined.extend(mid);
+            combined.extend(all);
+            split_or_single(combined, summarize_internal)
+        }
     }
 }
 
@@ -463,7 +466,7 @@ pub fn join(left: Option<ChildEntry>, right: Option<ChildEntry>) -> Option<Child
     if can_merge_slices(edge_slice(&l, true), edge_slice(&r, false)) {
         let (l_rest, a) = pop_edge_slice(&l, true);
         let (r_rest, b) = pop_edge_slice(&r, false);
-        let merged = summarize_leaf(vec![merge_two_slices(a, b)]);
+        let merged = summarize_leaf(vec![merge_two_slices(a, &b)]);
         return join_trees_raw(l_rest, join_trees_raw(Some(merged), r_rest));
     }
     join_trees_raw(Some(l), Some(r))
@@ -1099,13 +1102,13 @@ fn can_skip_shared_subtree(sa: &[CursorFrame<'_>], sb: &[CursorFrame<'_>]) -> bo
             base: bb,
         },
         CursorFrame::Leaf {
-            idx: la_idx,
-            in_slice: la_off,
+            idx: left_idx,
+            in_slice: left_off,
             ..
         },
         CursorFrame::Leaf {
-            idx: lb_idx,
-            in_slice: lb_off,
+            idx: right_idx,
+            in_slice: right_off,
             ..
         },
     ) = (&sa[top_a], &sb[top_b], &sa[top_a + 1], &sb[top_b + 1])
@@ -1113,10 +1116,10 @@ fn can_skip_shared_subtree(sa: &[CursorFrame<'_>], sb: &[CursorFrame<'_>]) -> bo
         return false;
     };
     *ba == *bb
-        && *la_idx == 0
-        && *la_off == 0
-        && *lb_idx == 0
-        && *lb_off == 0
+        && *left_idx == 0
+        && *left_off == 0
+        && *right_idx == 0
+        && *right_off == 0
         && Arc::ptr_eq(&ca[*ia].node, &cb[*ib].node)
 }
 
@@ -1155,13 +1158,13 @@ pub fn entries_eq(a: &ChildEntry, b: &ChildEntry) -> bool {
         else {
             return false;
         };
-        let sa_slice = &la[*ia];
-        let sb_slice = &lb[*ib];
-        let rem_a = sa_slice.len() - *oa;
-        let rem_b = sb_slice.len() - *ob;
+        let slice_a = &la[*ia];
+        let slice_b = &lb[*ib];
+        let rem_a = slice_a.len() - *oa;
+        let rem_b = slice_b.len() - *ob;
         let take = rem_a.min(rem_b);
-        let bytes_a = &sa_slice.bytes()[*oa..*oa + take];
-        let bytes_b = &sb_slice.bytes()[*ob..*ob + take];
+        let bytes_a = &slice_a.bytes()[*oa..*oa + take];
+        let bytes_b = &slice_b.bytes()[*ob..*ob + take];
         if bytes_a != bytes_b {
             return false;
         }

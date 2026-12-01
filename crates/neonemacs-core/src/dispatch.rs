@@ -1,10 +1,10 @@
 //! Key interpretation and command dispatching (§3, §4).
 //! Decouples routing and command execution lifecycle from Editor state management.
 
-use crate::commands;
 use crate::editor::{Buffer, CANCEL_MESSAGE, Confirm, Editor, Mode, Prefix};
 use crate::effect::{Effect, Effects};
 use crate::keymap::{Code, Key, KeyAliases, KeySeq};
+use crate::{LastCommand, commands};
 use alloc::borrow::ToOwned;
 use alloc::format;
 
@@ -130,7 +130,7 @@ pub fn handle_normal_key(
 /// its result comes back as `LuaDone`.
 #[must_use]
 pub fn run_named(ed: Editor, name: &str, mut fx: Effects) -> (Editor, Effects) {
-    let ed = if matches!(ed.last(), crate::editor::LastCommand::Insert { .. }) {
+    let ed = if matches!(ed.last(), LastCommand::Insert { .. }) {
         ed.boundary()
     } else {
         ed

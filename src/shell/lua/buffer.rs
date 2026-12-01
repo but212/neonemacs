@@ -1,8 +1,11 @@
 //! Lua `buffer` table: reads and edits the selected buffer from Lua.
 
-use super::{active_context, editor_ref, mutate_editor};
 use mlua::{Lua, Table};
-use neonemacs_core::{line_end, line_start, word_range};
+
+use crate::core::{doc_range_bytes, line_end, line_start, width::bytes_width, word_range};
+use crate::shell::with_editor_cell;
+
+use super::{active_context, editor_ref, mutate_editor};
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
@@ -36,7 +39,7 @@ pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
             let bytes = {
                 let ctx = active_context(lua)?;
                 let ed = editor_ref(&ctx.cell);
-                neonemacs_core::doc_range_bytes(
+                doc_range_bytes(
                     ed.buffer().text(),
                     start.unwrap_or(0)..end.unwrap_or(usize::MAX),
                 )
@@ -72,7 +75,7 @@ pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
             let ctx = active_context(lua)?;
             let m = editor_ref(&ctx.cell).config().metrics();
             let bytes = s.as_bytes();
-            Ok(crate::core::width::bytes_width(&bytes, m))
+            Ok(bytes_width(&bytes, m))
         })?,
     )?;
     buffer_table.set(
@@ -105,9 +108,7 @@ pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
         lua.create_function(|lua, (start, end, text): (usize, usize, mlua::LuaString)| {
             let ctx = active_context(lua)?;
             let bytes = text.as_bytes();
-            let applied = crate::shell::with_editor_cell(&ctx.cell, |ed| {
-                ed.replace_range(start, end, &bytes)
-            });
+            let applied = with_editor_cell(&ctx.cell, |ed| ed.replace_range(start, end, &bytes));
             Ok(applied)
         })?,
     )?;
@@ -139,17 +140,17 @@ pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::core::Config;
-    use crate::core::Editor;
-    use crate::shell::lua::new_state;
+    use crate::core::effect::Event;
+    use crate::core::{Backing, Config, Doc, Editor, Window, step};
     use crate::shell::lua::tests::script;
-    use crate::shell::test_helpers::bootstrap;
+    use crate::shell::lua::{bootstrap, new_state};
+    use crate::shell::{RecoveryPolicy, perform_all};
 
     #[test]
     fn set_mark_and_query_from_lua_manage_active_region() {
         let lua = new_state().unwrap();
         let ed = Editor::new(Config::default())
-            .with_current_buffer(|b| b.with_text(crate::core::Doc::from_bytes(b"hello world")));
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"hello world")));
         assert_eq!(ed.buffer().mark(), None);
 
         let (ed, res) = script(&lua, ed, "buffer.set_mark(5)");
@@ -174,10 +175,10 @@ mod tests {
         let (ed, res) = script(
             &lua,
             ed.with_current_buffer(|b| b.set_mark(Some(3)).deactivate_mark()),
-            r#"
+            r"
             assert(buffer.mark() == 3)
             assert(buffer.mark_active() == false)
-            "#,
+            ",
         );
         res.unwrap();
         assert_eq!(ed.buffer().mark(), Some(3));
@@ -191,10 +192,10 @@ mod tests {
         let (_, res) = script(
             &lua,
             ed,
-            r#"
+            r"
             assert(buffer.width(string.char(0x85)) == 3)
             assert(buffer.width(string.char(0xF0, 0x9F)) == 4)
-            "#,
+            ",
         );
         res.unwrap();
     }
@@ -203,7 +204,7 @@ mod tests {
     fn set_mark_snaps_to_unit_boundary() {
         let lua = new_state().unwrap();
         let ed = Editor::new(Config::default())
-            .with_current_buffer(|b| b.with_text(crate::core::Doc::from_bytes("가".as_bytes())));
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes("가".as_bytes())));
         let (ed, res) = script(&lua, ed, "buffer.set_mark(1)");
         res.unwrap();
         assert_eq!(ed.buffer().mark(), Some(0));
@@ -217,7 +218,7 @@ mod tests {
     fn get_text_preserves_byte_ranges_inside_utf8_units() {
         let lua = new_state().unwrap();
         let ed = Editor::new(Config::default())
-            .with_current_buffer(|b| b.with_text(crate::core::Doc::from_bytes("é가".as_bytes())));
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes("é가".as_bytes())));
         let (_, result) = script(
             &lua,
             ed,
@@ -238,10 +239,10 @@ mod tests {
         let ed = Editor::new(Config::default());
         let (ed, id) = ed.add_buffer(
             "test",
-            crate::core::Doc::from_bytes(b"hello world\nline two"),
-            crate::core::Backing::None,
+            Doc::from_bytes(b"hello world\nline two"),
+            Backing::None,
         );
-        let ed = ed.with_window(|w| crate::core::Window {
+        let ed = ed.with_window(|w| Window {
             buffer: id,
             point: 0,
             ..w
@@ -277,22 +278,19 @@ mod tests {
         "#,
         );
         result.unwrap();
-        assert_eq!(
-            ed.kill_ring().entries(),
-            &[crate::core::Doc::from_bytes(b"hi ")]
-        );
+        assert_eq!(ed.kill_ring().entries(), &[Doc::from_bytes(b"hi ")]);
     }
 
     #[test]
     fn comment_prefix_message_and_command_sync() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
-        let (ed, id) = ed.add_buffer(
-            "main.rs",
-            crate::core::Doc::default(),
-            crate::core::Backing::None,
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
         );
-        let ed = ed.with_window(|w| crate::core::Window { buffer: id, ..w });
+        let (ed, id) = ed.add_buffer("main.rs", Doc::default(), Backing::None);
+        let ed = ed.with_window(|w| Window { buffer: id, ..w });
 
         // message FFI
         let (ed, res) = script(&lua, ed, r#"message("hello from lua")"#);
@@ -308,7 +306,11 @@ mod tests {
     #[test]
     fn test_count_lines_ffi_removed() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let (_ed, res) = script(
             &lua,
             ed,
@@ -321,18 +323,19 @@ mod tests {
 
     #[test]
     fn replace_is_single_undo_step_and_word_case_commands_work() {
-        use crate::core::Doc;
-        use crate::core::effect::Event;
-        use crate::shell::test_helpers::handle;
-
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let ed =
             ed.with_current_buffer(|b| b.with_text(Doc::from_bytes("  café BAR baz".as_bytes())));
-        let ed = ed.with_window(|w| crate::core::Window { point: 0, ..w });
+        let ed = ed.with_window(|w| Window { point: 0, ..w });
 
         // M-u: skips leading spaces, upcases "café" -> "CAFÉ", moves point to end of word
-        let ed = handle(ed, Some(&lua), Event::Run("upcase-word".to_owned()));
+        let (ed, fx) = step(ed, Event::Run("upcase-word".to_owned()));
+        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
         assert_eq!(
             *ed.buffer().text(),
             Doc::from_bytes("  CAFÉ BAR baz".as_bytes())
@@ -347,8 +350,9 @@ mod tests {
         );
 
         // M-l on "BAR"
-        let ed = ed.with_window(|w| crate::core::Window { point: 8, ..w });
-        let ed = handle(ed, Some(&lua), Event::Run("downcase-word".to_owned()));
+        let ed = ed.with_window(|w| Window { point: 8, ..w });
+        let (ed, fx) = step(ed, Event::Run("downcase-word".to_owned()));
+        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
         assert_eq!(
             *ed.buffer().text(),
             Doc::from_bytes("  café bar baz".as_bytes())
@@ -356,8 +360,9 @@ mod tests {
         assert_eq!(ed.window().point, 11);
 
         // M-c from middle of "baz" (at 'a')
-        let ed = ed.with_window(|w| crate::core::Window { point: 13, ..w });
-        let ed = handle(ed, Some(&lua), Event::Run("capitalize-word".to_owned()));
+        let ed = ed.with_window(|w| Window { point: 13, ..w });
+        let (ed, fx) = step(ed, Event::Run("capitalize-word".to_owned()));
+        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
         assert_eq!(
             *ed.buffer().text(),
             Doc::from_bytes("  café bar bAz".as_bytes())
@@ -367,14 +372,13 @@ mod tests {
 
     #[test]
     fn upcase_word_handles_a_word_larger_than_the_lua_heap() {
-        use crate::core::{Doc, effect::Event};
-        use crate::shell::test_helpers::handle;
-
         let lua = new_state().unwrap();
         let len = 17 << 20;
         let doc = Doc::from_bytes(&vec![b'a'; len]);
-        let ed = bootstrap(Editor::default(), &lua).with_current_buffer(|b| b.with_text(doc));
-        let ed = handle(ed, Some(&lua), Event::Run("upcase-word".to_owned()));
+        let ed = bootstrap(Editor::default(), &lua, &RecoveryPolicy::Disabled)
+            .with_current_buffer(|b| b.with_text(doc));
+        let (ed, fx) = step(ed, Event::Run("upcase-word".to_owned()));
+        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
         assert_eq!(ed.message(), "");
         assert_eq!(ed.window().point, len);
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(&vec![b'A'; len]));
@@ -382,27 +386,29 @@ mod tests {
 
     #[test]
     fn word_case_commands_respect_read_only_and_buffer_end() {
-        use crate::core::Doc;
-        use crate::core::effect::Event;
-        use crate::shell::test_helpers::handle;
-
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let ed = ed.with_current_buffer(|b| {
             b.with_text(Doc::from_bytes(b"hello   "))
                 .set_view_only(true)
         });
-        let ed = ed.with_window(|w| crate::core::Window { point: 0, ..w });
+        let ed = ed.with_window(|w| Window { point: 0, ..w });
 
-        let ed = handle(ed, Some(&lua), Event::Run("upcase-word".to_owned()));
+        let (ed, fx) = step(ed, Event::Run("upcase-word".to_owned()));
+        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"hello   "));
         assert_eq!(ed.window().point, 0);
         assert_eq!(ed.message(), "Buffer is read-only");
 
         // Writable buffer at trailing whitespace -> no-op
         let ed = ed.with_current_buffer(|b| b.set_view_only(false));
-        let ed = ed.with_window(|w| crate::core::Window { point: 5, ..w });
-        let ed = handle(ed, Some(&lua), Event::Run("upcase-word".to_owned()));
+        let ed = ed.with_window(|w| Window { point: 5, ..w });
+        let (ed, fx) = step(ed, Event::Run("upcase-word".to_owned()));
+        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"hello   "));
         assert_eq!(ed.window().point, 5);
     }

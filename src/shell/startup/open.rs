@@ -204,12 +204,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn non_utf8_os_arg_passes_through_parse_args_and_is_rejected_cleanly() {
-        use crate::shell::startup::parse_args;
+        use crate::shell::startup::{Invocation, parse_args};
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
         let raw = OsString::from_vec(vec![b'-', 0xff, b'a']);
-        let crate::shell::startup::Invocation::Run(files) =
+        let Invocation::Run(files) =
             parse_args([raw]).expect("non-UTF-8 arg must not panic or fail parse_args")
         else {
             panic!("expected Invocation::Run");

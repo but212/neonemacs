@@ -4,12 +4,13 @@
 use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::vec::Vec;
+use weave_tree::DocError;
 
-use crate::Doc;
 use crate::eol::Eol;
 use crate::file::{Backing, DiskState};
 use crate::syntax::{LexState, SyntaxDef, highlight_line_with_state};
 use crate::undo::{Edit, RecordedEdit, UndoLog};
+use crate::{Doc, Replace, line_at};
 
 /// The name of the buffer that always exists (I-08, I-42).
 pub const SCRATCH_NAME: &str = "*scratch*";
@@ -311,7 +312,7 @@ impl Buffer {
 
     fn apply_text_edit(
         mut self,
-        f: impl FnOnce(Doc) -> Result<(Doc, crate::Replace), (Doc, crate::DocError)>,
+        f: impl FnOnce(Doc) -> Result<(Doc, Replace), (Doc, DocError)>,
     ) -> (Self, Option<Edit>) {
         match f(self.text) {
             Ok((next, inv)) => {
@@ -355,7 +356,7 @@ impl Buffer {
             }
         };
         if let Some(off) = edit_offset {
-            let line = crate::line_at(&self.text, off.min(self.text.total_bytes()));
+            let line = line_at(&self.text, off.min(self.text.total_bytes()));
             self.syntax_cache.truncate(line);
         }
         let clean_epoch = (!self.modified).then_some(self.epoch);

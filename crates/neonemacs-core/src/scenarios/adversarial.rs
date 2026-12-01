@@ -1,9 +1,14 @@
 //! Adversarial stress and invariant tests for core commands (§3, §4, §6, §8, §9).
 //! Tests edge cases, hostile key sequences, mode transitions, and boundary conditions.
 
+use crate::Doc;
 use crate::commands::BUILTINS;
 use crate::commands::find;
+use crate::dispatch::command;
 use crate::editor::{Editor, Mode, Prefix, Window};
+use crate::search::Pattern;
+use crate::search::find_backward;
+use crate::search::find_forward;
 use crate::test_support::{keys, set_mark, text, typ};
 use alloc::vec::Vec;
 
@@ -181,10 +186,7 @@ fn kill_ring_empty_and_illegal_operations() {
     ed5 = keys(ed5, "C-f C-f C-f C-f C-f"); // mark "hello"
     let (ed5, _) = kill_ring_save(ed5, Vec::new());
     assert_eq!(text(&ed5), "hello world");
-    assert_eq!(
-        ed5.kill_ring().entries(),
-        &[crate::Doc::from_bytes(b"hello")]
-    );
+    assert_eq!(ed5.kill_ring().entries(), &[Doc::from_bytes(b"hello")]);
 }
 
 #[test]
@@ -199,10 +201,7 @@ fn massive_kill_pop_and_undo_reversibility() {
         ed = keys(ed, "C-f");
     }
     ed = keys(ed, "C-w");
-    assert_eq!(
-        ed.kill_ring().entries(),
-        &[crate::Doc::from_bytes(b"The quick ")]
-    );
+    assert_eq!(ed.kill_ring().entries(), &[Doc::from_bytes(b"The quick ")]);
 
     // Move to line 2 (non-kill command breaks kill amalgamation) and kill "Second line.".
     ed = set_mark(keys(ed, "C-n C-a"));
@@ -210,8 +209,8 @@ fn massive_kill_pop_and_undo_reversibility() {
     assert_eq!(
         ed.kill_ring().entries(),
         &[
-            crate::Doc::from_bytes(b"The quick "),
-            crate::Doc::from_bytes(b"Second line."),
+            Doc::from_bytes(b"The quick "),
+            Doc::from_bytes(b"Second line."),
         ]
     );
 
@@ -222,7 +221,7 @@ fn massive_kill_pop_and_undo_reversibility() {
         text(&ed),
         "brown fox jumps over the lazy dog.\nINSERTED Second line.\nThird line."
     );
-    let (next, _) = crate::dispatch::command(ed, Vec::new(), yank_pop);
+    let (next, _) = command(ed, Vec::new(), yank_pop);
     ed = next;
     assert_eq!(
         text(&ed),
@@ -231,14 +230,14 @@ fn massive_kill_pop_and_undo_reversibility() {
     assert_eq!(
         ed.kill_ring().entries(),
         &[
-            crate::Doc::from_bytes(b"Second line."),
-            crate::Doc::from_bytes(b"The quick "),
+            Doc::from_bytes(b"Second line."),
+            Doc::from_bytes(b"The quick "),
         ]
     );
 
     // Undo all operations back to the initial state.
     let mut steps = 0;
-    let initial_doc = crate::Doc::from_bytes(initial_text.as_bytes());
+    let initial_doc = Doc::from_bytes(initial_text.as_bytes());
     while *ed.buffer().text() != initial_doc && steps < 50 {
         ed = keys(ed, "C-/");
         steps += 1;
@@ -386,9 +385,7 @@ fn hostile_fuzz_sequence_no_panic() {
                 Step::Keys(seq) => keys(ed, seq),
                 Step::Mx(cmd) => keys(typ(keys(ed, "M-x"), cmd), "RET"),
                 Step::MxCancel(cmd) => keys(typ(keys(ed, "M-x"), cmd), "RET C-g"),
-                Step::Builtin(cmd) => {
-                    crate::dispatch::command(ed, Vec::new(), find(cmd).unwrap()).0
-                }
+                Step::Builtin(cmd) => command(ed, Vec::new(), find(cmd).unwrap()).0,
             };
             ed = typ(ed, "가a ");
         }
@@ -731,16 +728,16 @@ fn isearch_backward_repeat_ctrl_r_navigates_and_wraps() {
 
 #[test]
 fn find_forward_out_of_bounds_from_does_not_panic() {
-    let t = crate::Doc::from_bytes(b"hello");
-    let pat = crate::search::Pattern::regex("^h").unwrap();
+    let t = Doc::from_bytes(b"hello");
+    let pat = Pattern::regex("^h").unwrap();
     // from is far beyond text length and initial gap buffer capacity
-    let res = crate::search::find_forward(&t, &pat, 100_000, false);
+    let res = find_forward(&t, &pat, 100_000, false);
     assert_eq!(res, None);
 
-    let pat_lit = crate::search::Pattern::literal("h");
-    let res_lit = crate::search::find_forward(&t, &pat_lit, 100_000, false);
+    let pat_lit = Pattern::literal("h");
+    let res_lit = find_forward(&t, &pat_lit, 100_000, false);
     assert_eq!(res_lit, None);
 
-    let res_bkwd = crate::search::find_backward(&t, &pat, 100_000, false);
+    let res_bkwd = find_backward(&t, &pat, 100_000, false);
     assert_eq!(res_bkwd, Some((0, 1)));
 }

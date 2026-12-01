@@ -29,7 +29,7 @@ fn collect_bytes_rev(doc: &Doc) -> Vec<u8> {
 }
 
 fn oracle_total_lines(bytes: &[u8]) -> usize {
-    1 + bytes.iter().filter(|&&b| b == b'\n').count()
+    1 + memchr::memchr_iter(b'\n', bytes).count()
 }
 
 fn oracle_line_to_offset(bytes: &[u8], line: usize) -> Option<usize> {
@@ -49,7 +49,7 @@ fn oracle_line_to_offset(bytes: &[u8], line: usize) -> Option<usize> {
 }
 
 fn oracle_offset_to_line(bytes: &[u8], offset: usize) -> usize {
-    bytes[..offset].iter().filter(|&&b| b == b'\n').count()
+    memchr::memchr_iter(b'\n', &bytes[..offset]).count()
 }
 
 #[test]

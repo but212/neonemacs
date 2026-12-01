@@ -99,11 +99,12 @@ fn from_lua(value: &LuaValue) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use crate::core::{
-        Code, Config, Confirm, Edit, Editor, Eol, Key, Mode, is_builtin, parse_key_seq,
+        Code, Config, Confirm, Doc, Edit, Editor, Eol, Key, Mode, effect::Event, is_builtin,
+        parse_key_seq, step,
     };
     use crate::shell::lua::tests::script;
-    use crate::shell::lua::{BUNDLED_KEYMAP, COMMANDS, new_state};
-    use crate::shell::test_helpers::bootstrap;
+    use crate::shell::lua::{BUNDLED_KEYMAP, COMMANDS, bootstrap, new_state};
+    use crate::shell::{RecoveryPolicy, perform_all};
     use mlua::{Function, Table};
 
     #[test]
@@ -146,7 +147,11 @@ mod tests {
     #[test]
     fn undo_limit_applies_to_existing_buffers() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let (ed, result) = script(&lua, ed, r#"set("undo-limit", 0)"#);
         result.unwrap();
 
@@ -183,7 +188,7 @@ mod tests {
         let ed = Editor::new(Config::default());
         let (ed, result) = script(&lua, ed, r#"bind("C-x 2", "split-window-below")"#);
         result.unwrap();
-        let key = crate::core::parse_key_seq("C-x 2").unwrap();
+        let key = parse_key_seq("C-x 2").unwrap();
         assert_eq!(ed.keymap().lookup(&key), Some("split-window-below"));
 
         let (ed, result) = script(&lua, ed, r#"unbind("C-x 2")"#);
@@ -197,7 +202,11 @@ mod tests {
     #[test]
     fn bundled_keymap_loaded_by_bootstrap() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let keymap = ed.keymap();
 
         for (seq, name) in [
@@ -209,7 +218,7 @@ mod tests {
             ("M-q", "fill-paragraph"),
             ("M-g", "goto-line"),
         ] {
-            let k = crate::core::parse_key_seq(seq).unwrap();
+            let k = parse_key_seq(seq).unwrap();
             assert_eq!(keymap.lookup(&k), Some(name));
         }
     }
@@ -217,7 +226,11 @@ mod tests {
     #[test]
     fn bundled_keymap_commands_all_exist() {
         let lua = new_state().unwrap();
-        let _ed = bootstrap(Editor::new(Config::default()), &lua);
+        let _ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let commands_table: Table = lua.named_registry_value(COMMANDS).unwrap();
 
         for line in BUNDLED_KEYMAP.lines() {
@@ -243,7 +256,11 @@ mod tests {
     #[test]
     fn bundled_keymap_aliases_the_whole_two_set_layout() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let a = ed.key_aliases();
         let table = [
             ("ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔ", "qwertyuiop"),
@@ -264,40 +281,69 @@ mod tests {
 
     #[test]
     fn bootstrapped_editor_runs_ctl_x_and_meta_commands_with_jamo() {
-        use crate::shell::test_helpers::press;
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
-        let ed = press(press(ed, Key::ctrl('x')), Key::plain(Code::Char('ㅠ')));
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
+        let (ed, fx) = step(ed, Event::Key(Key::ctrl('x')));
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
+        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('ㅠ'))));
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
         assert!(matches!(ed.mode(), Mode::Prompt(_)), "C-x ㅠ ran C-x b");
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
-        let ed = press(ed, Key::plain(Code::Char('ㅌ')).with_meta());
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
+        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('ㅌ')).with_meta()));
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
         assert!(matches!(ed.mode(), Mode::Prompt(_)), "Alt+ㅌ ran M-x");
     }
 
     #[test]
     fn answer_alias_is_gone() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let (_, r) = script(&lua, ed, r#"answer_alias("н", "y")"#);
         assert!(r.is_err());
     }
 
     #[test]
     fn bootstrapped_editor_answers_a_question_with_jamo() {
-        use crate::shell::test_helpers::{press, text, typ};
         let lua = new_state().unwrap();
-        let ed = typ(bootstrap(Editor::new(Config::default()), &lua), "x");
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
+        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('x'))));
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
         let id = ed.window().buffer;
         let ed = ed.confirm(Confirm::KillModified(id), "Kill? (y or n)");
-        let ed = press(ed, Key::plain(Code::Char('ㅛ')));
+        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('ㅛ'))));
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
         assert_eq!(ed.mode(), &Mode::normal());
-        assert_eq!(text(&ed), "", "ㅛ confirms after bootstrap");
+        assert_eq!(
+            *ed.buffer().text(),
+            Doc::from_bytes(b""),
+            "ㅛ confirms after bootstrap"
+        );
     }
 
     #[test]
     fn key_alias_registers_replaces_and_unaliases() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let (ed, r) = script(
             &lua,
             ed,
@@ -314,7 +360,11 @@ mod tests {
     #[test]
     fn key_alias_rejects_bad_input_and_changes_nothing() {
         let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::new(Config::default()), &lua);
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
         let before = ed.key_aliases().clone();
         for src in [
             r#"key_alias("ab", "y")"#,

@@ -165,9 +165,10 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
+    use crate::Mode;
     use crate::config::{Config, Setting, Value};
     use crate::eol::Eol;
-    use crate::test_support::{file_buffer, saved_bytes};
+    use crate::test_support::{file_buffer, saved_bytes, typ};
 
     /// An editor whose `max-file-size` is 4 bytes.
     fn small_limit() -> Editor {
@@ -239,10 +240,7 @@ mod tests {
             );
             let id = ed.buffers().iter().last().unwrap().id();
             assert_eq!(ed.buffer_by_id(id).eol(), expected_eol);
-            assert_eq!(
-                *ed.buffer_by_id(id).text(),
-                crate::Doc::from_bytes(expected_doc)
-            );
+            assert_eq!(*ed.buffer_by_id(id).text(), Doc::from_bytes(expected_doc));
             assert!(!ed.buffer_by_id(id).modified());
             assert_eq!(saved_bytes(&ed, id), expected_saved);
         }
@@ -304,7 +302,7 @@ mod tests {
             Ok(read),
             Vec::new(),
         );
-        assert_eq!(*ed.buffer().text(), crate::Doc::from_bytes(b"ab"));
+        assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"ab"));
         assert!(ed.buffer().modified());
         assert_eq!(ed.message(), "File too large: 10 bytes (max-file-size 4)");
         assert_eq!(fx, [] as [Effect; 0]);
@@ -322,7 +320,7 @@ mod tests {
             Ok(read),
             Vec::new(),
         );
-        assert_eq!(*ed.buffer().text(), crate::Doc::from_bytes(b"x\n"));
+        assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"x\n"));
         assert_eq!(fx, [] as [Effect; 0]);
     }
 
@@ -341,12 +339,12 @@ mod tests {
         let count = ed.buffers().len();
         let path = ed.resolve_path("../w/a.txt");
         let (ed, fx) = request_open(ed, path.clone(), Some(2), false, Vec::new());
-        assert!(fx.is_empty());
+        assert_eq!(fx, [] as [Effect; 0]);
         assert_eq!(ed.buffer().saved_point(), 0);
 
         let (ed, fx) = find_file(ed, "../w/a.txt", Vec::new());
         assert_eq!(ed.buffers().len(), count);
-        assert!(fx.is_empty());
+        assert_eq!(fx, [] as [Effect; 0]);
 
         let (ed, fx) = file_read(
             ed,
@@ -359,8 +357,8 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(ed.buffers().len(), count);
-        assert!(ed.message().is_empty());
-        assert!(fx.is_empty());
+        assert_eq!(ed.message(), "");
+        assert_eq!(fx, [] as [Effect; 0]);
     }
 
     #[test]
@@ -418,7 +416,7 @@ mod tests {
             Ok(ReadOutcome::Missing),
             Vec::new(),
         );
-        assert_eq!(*ed.buffer().text(), crate::Doc::from_bytes(b"abc"));
+        assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"abc"));
         assert!(ed.buffer().modified());
         assert_eq!(ed.message(), "Revert failed: f.txt does not exist");
         assert_eq!(fx, [] as [Effect; 0]);
@@ -475,10 +473,10 @@ mod tests {
                 result: Ok(Some(rec)),
             },
         );
-        assert!(fx.is_empty());
+        assert_eq!(fx, [] as [Effect; 0]);
         assert!(matches!(
             ed.mode(),
-            crate::editor::Mode::Confirm {
+            Mode::Confirm {
                 kind: Confirm::RecoverFile { .. },
                 ..
             }
@@ -488,7 +486,7 @@ mod tests {
         let (ed_cancel, fx_cancel) = step(ed.clone(), Event::Key(Key::ctrl('g')));
         assert_eq!(*ed_cancel.buffer().text(), Doc::from_bytes(b"disk"));
         assert!(!ed_cancel.buffer().modified());
-        assert!(fx_cancel.is_empty());
+        assert_eq!(fx_cancel, [] as [Effect; 0]);
 
         // 'n' declines and deletes .rec while keeping disk content.
         let (ed_no, fx_no) = step(ed.clone(), Event::Key(Key::plain(Code::Char('n'))));
@@ -507,12 +505,12 @@ mod tests {
 
     #[test]
     fn revert_buffer_on_modified_unbacked_buffer_does_not_confirm() {
-        let ed = crate::test_support::typ(Editor::default(), "unsaved scratch text");
+        let ed = typ(Editor::default(), "unsaved scratch text");
         assert!(ed.buffer().modified());
         assert!(ed.buffer().file_path().is_none());
         let (ed, fx) = revert_buffer(ed, Vec::new());
-        assert_eq!(ed.mode(), &crate::editor::Mode::normal());
+        assert_eq!(ed.mode(), &Mode::normal());
         assert_eq!(ed.message(), "Buffer has no file to revert to");
-        assert!(fx.is_empty());
+        assert_eq!(fx, [] as [Effect; 0]);
     }
 }

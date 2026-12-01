@@ -1,18 +1,15 @@
 //! C-07, C-08, I-22: Syntax highlighting and styled render without character width or cursor distortion.
 
-use crate::common::bootstrap;
 use crossterm::queue;
 use crossterm::style::{Color, Print, SetForegroundColor};
-use neonemacs::core::Backing;
-use neonemacs::core::Config;
-use neonemacs::core::Doc;
 use neonemacs::core::render;
-use neonemacs::core::{Editor, Window};
-use neonemacs::core::{TokenKind, highlight_line};
+use neonemacs::core::{Backing, Config, Doc, Editor, SyntaxDef, TokenKind, Window, highlight_line};
 use neonemacs::shell::SessionConfig;
 use neonemacs::shell::lua;
 use neonemacs::shell::render::render_windows_into;
 use neonemacs::shell::session::ShellSession;
+
+use crate::common::bootstrap;
 
 #[test]
 fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
@@ -22,7 +19,7 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
 
     // Rust
     assert_eq!(
-        reg.find_by_filename("lib.rs").map(|d| d.name()),
+        reg.find_by_filename("lib.rs").map(SyntaxDef::name),
         Some("rust")
     );
     let rust_line = "let x = 10; // assign";
@@ -37,7 +34,7 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
 
     // Python
     assert_eq!(
-        reg.find_by_filename("script.py").map(|d| d.name()),
+        reg.find_by_filename("script.py").map(SyntaxDef::name),
         Some("python")
     );
     let py_line = "def foo(): # comment";
@@ -50,7 +47,10 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
     assert_eq!(py_tokens[11], TokenKind::Comment); // "# comment"
 
     // C
-    assert_eq!(reg.find_by_filename("main.c").map(|d| d.name()), Some("c"));
+    assert_eq!(
+        reg.find_by_filename("main.c").map(SyntaxDef::name),
+        Some("c")
+    );
     let c_line = "int a = 0; return a;";
     let c_tokens = highlight_line(
         reg.find_by_filename("main.c"),
@@ -64,7 +64,7 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
 
     // Lua
     assert_eq!(
-        reg.find_by_filename("init.lua").map(|d| d.name()),
+        reg.find_by_filename("init.lua").map(SyntaxDef::name),
         Some("lua")
     );
     let lua_line = "local v = 'str' -- comment";

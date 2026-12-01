@@ -4,7 +4,7 @@ use crate::editor::{Buffer, BufferId, Confirm, Dir, Editor, LastCommand, Window}
 use crate::effect::Effects;
 use crate::width::{column, pos_and_column};
 use crate::window::WindowManager;
-use crate::{Doc, line_end, line_start};
+use crate::{Doc, Edit, line_at, line_end, line_start};
 
 /// Helper for region lookup on `Editor`.
 pub fn region(ed: &Editor) -> Option<(usize, usize)> {
@@ -86,7 +86,7 @@ fn vertical(ed: Editor, down: bool) -> Editor {
 pub fn recenter(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let half = (ed.window().height as usize) / 2;
     let text = ed.buffer().text();
-    let line = crate::line_at(text, ed.window().point);
+    let line = line_at(text, ed.window().point);
     let top = text
         .line_to_offset(line.saturating_sub(half))
         .expect("line < total_lines");
@@ -165,7 +165,7 @@ pub fn yank(ed: Editor, fx: Effects) -> (Editor, Effects) {
     };
     let p = ed.buffer().text().floor_boundary(ed.window().point);
     let len = doc.total_bytes();
-    let (ed, applied) = ed.apply(crate::undo::Edit::replace(p, 0, doc));
+    let (ed, applied) = ed.apply(Edit::replace(p, 0, doc));
     let ed = if applied.is_some() {
         ed.move_point(p + len).set_last(LastCommand::Yank {
             start: p,
@@ -196,7 +196,7 @@ pub fn yank_pop(ed: Editor, fx: Effects) -> (Editor, Effects) {
         n => entries[n - 2].clone(),
     };
     let len = next_doc.total_bytes();
-    let (ed, applied) = ed.apply(crate::undo::Edit::replace(start, end - start, next_doc));
+    let (ed, applied) = ed.apply(Edit::replace(start, end - start, next_doc));
     let ed = if applied.is_some() {
         ed.with_kill_ring(|kr| kr.rotate_right(1))
             .move_point(start + len)
@@ -260,7 +260,6 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
-    use crate::Doc;
     use crate::editor::{KillRing, Mode};
     use crate::file::Backing;
     use crate::test_support::{keys, run_command, set_mark, text, typ};

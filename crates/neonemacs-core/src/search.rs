@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
+use weave_tree::DocError;
 
 use crate::{CHUNK_CAP, Doc, unit_char};
 
@@ -18,7 +19,7 @@ fn scan_doc<T>(
     range: Range<usize>,
     reverse: bool,
     scan: impl FnMut(&[u8]) -> ControlFlow<T>,
-) -> Result<Option<T>, crate::DocError> {
+) -> Result<Option<T>, DocError> {
     let flow = if reverse {
         text.try_for_each_slice_rev(range, scan)
     } else {
@@ -694,11 +695,9 @@ fn find_by_unit(
                 .flatten(),
             _ => matches(0, pos),
         };
-        if let Some(end) = end {
+        end.map_or(ControlFlow::Continue(()), |end| {
             ControlFlow::Break((pos, end))
-        } else {
-            ControlFlow::Continue(())
-        }
+        })
     };
     let flow = if reverse {
         text.try_for_each_unit_rev(range, step)
@@ -735,7 +734,7 @@ mod tests {
     use alloc::format;
 
     use super::*;
-    use crate::MAX_SLICE_BYTES;
+    use crate::{DocBuilder, MAX_SLICE_BYTES};
 
     fn text(s: &str) -> Doc {
         Doc::from_bytes(s.as_bytes())
@@ -992,7 +991,7 @@ mod tests {
         left[start..].copy_from_slice(b"abc");
         let mut right = alloc::vec![b' '; MAX_SLICE_BYTES];
         right[..3].copy_from_slice(b"def");
-        let doc = crate::DocBuilder::new()
+        let doc = DocBuilder::new()
             .push_bytes(&left)
             .push_bytes(&right)
             .finish();

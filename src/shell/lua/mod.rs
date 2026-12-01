@@ -14,7 +14,7 @@ mod syntax;
 mod tests;
 
 use crate::core::Editor;
-use crate::shell::RecoveryPolicy;
+use crate::shell::{RecoveryPolicy, run_source, with_editor_cell};
 use buffer::install_buffer_api;
 use command::install_command_api;
 use mlua::{AppDataRef, HookTriggers, Lua, LuaOptions, StdLib, VmState};
@@ -63,8 +63,7 @@ pub const BUNDLED_SCRIPTS: &[(&str, &str)] = &[
 #[must_use]
 pub fn bootstrap(mut ed: Editor, lua: &Lua, probe: &RecoveryPolicy) -> Editor {
     for (name, source) in BUNDLED_SCRIPTS {
-        let (next_ed, result) =
-            crate::shell::run_source(ed, lua, &format!("={name}"), source, probe);
+        let (next_ed, result) = run_source(ed, lua, &format!("={name}"), source, probe);
         if let Err(e) = result {
             panic!("fatal: bundled {name} failed to load: {e}");
         }
@@ -189,7 +188,7 @@ fn editor_ref(cell: &RefCell<Option<Editor>>) -> Ref<'_, Editor> {
 
 /// Applies an infallible transition `f` to the editor inside `cell`.
 fn mutate_editor(cell: &RefCell<Option<Editor>>, f: impl FnOnce(Editor) -> Editor) {
-    crate::shell::with_editor_cell(cell, |ed| (f(ed), ()));
+    with_editor_cell(cell, |ed| (f(ed), ()));
 }
 
 /// Runs `body` with the editor `cell` and bounded execution hook bound for this invocation.

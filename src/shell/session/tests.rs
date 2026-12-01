@@ -1,13 +1,12 @@
 use super::screen::print_styled_row;
 use super::*;
-use crate::core::Config;
-use crate::core::Doc;
-use crate::core::Editor;
-use crate::core::TokenKind;
-use crate::shell::SessionConfig;
-use crate::shell::lua;
+use crate::core::{
+    Backing, Buffer, Config, DiskState, Doc, Editor, FilePath, ShellSpec, TokenKind,
+    doc_range_bytes, parse_key_seq,
+};
+use crate::shell::recovery::write_recovery_file;
 use crate::shell::startup::InitSource;
-use crate::shell::test_helpers::bootstrap;
+use crate::shell::{SessionConfig, lua, spawn_shell};
 use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseEvent,
     MouseEventKind,
@@ -19,7 +18,11 @@ use std::sync::mpsc;
 fn make_session() -> ShellSession {
     let lua = lua::new_state().unwrap();
     ShellSession::start(
-        bootstrap(Editor::new(Config::default()), &lua),
+        lua::bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        ),
         lua,
         SessionConfig::default(),
     )
@@ -220,7 +223,11 @@ fn find_file_probes_configured_directory_even_without_a_worker() {
     let target = dir.path().join("notes.txt");
     fs::write(&target, b"saved").unwrap();
     let lua = lua::new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = lua::bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let mut session = ShellSession::start(
         ed,
         lua,
@@ -240,7 +247,7 @@ fn find_file_probes_configured_directory_even_without_a_worker() {
     #[cfg(not(unix))]
     fs::create_dir(&rec_dir).unwrap();
     let path = target.to_str().unwrap();
-    crate::shell::recovery::write_recovery_file(
+    write_recovery_file(
         &rec_dir,
         0,
         &RecoverySnapshot {
@@ -266,7 +273,7 @@ fn find_file_probes_configured_directory_even_without_a_worker() {
 #[test]
 fn print_styled_row_reverses_exactly_the_marked_cells() {
     use crossterm::style::{Attribute, SetAttribute};
-    let cell = |glyph: &str, reverse: bool| crate::shell::render::Cell {
+    let cell = |glyph: &str, reverse: bool| Cell {
         glyph: glyph.into(),
         style: TokenKind::Normal,
         reverse,
@@ -323,42 +330,42 @@ fn print_styled_row_aligns_wide_hangul_and_combining_marks_without_shifting_colo
     // Cell widths: `"`(1, String), `가`(2, String), `"`(1, String), ` `(1, Normal), `l`(1, Keyword), `e`(1, Keyword), `t`(1, Keyword)
     // Notice `styles` has 8 entries (2 cells for `가`), while `line` has 7 chars!
     let cells = [
-        crate::shell::render::Cell {
+        Cell {
             glyph: "\"".into(),
             style: TokenKind::String,
             reverse: false,
         },
-        crate::shell::render::Cell {
+        Cell {
             glyph: "가".into(),
             style: TokenKind::String,
             reverse: false,
         },
-        crate::shell::render::Cell {
+        Cell {
             glyph: "".into(),
             style: TokenKind::String,
             reverse: false,
         },
-        crate::shell::render::Cell {
+        Cell {
             glyph: "\"".into(),
             style: TokenKind::String,
             reverse: false,
         },
-        crate::shell::render::Cell {
+        Cell {
             glyph: " ".into(),
             style: TokenKind::Normal,
             reverse: false,
         },
-        crate::shell::render::Cell {
+        Cell {
             glyph: "l".into(),
             style: TokenKind::Keyword,
             reverse: false,
         },
-        crate::shell::render::Cell {
+        Cell {
             glyph: "e".into(),
             style: TokenKind::Keyword,
             reverse: false,
         },
-        crate::shell::render::Cell {
+        Cell {
             glyph: "t".into(),
             style: TokenKind::Keyword,
             reverse: false,
@@ -385,17 +392,17 @@ fn print_styled_row_aligns_wide_hangul_and_combining_marks_without_shifting_colo
     // Combining mark (`e` + U+0301 acute accent) inside a Keyword followed by Number `1`:
     // `e\u{0301}` occupies 1 cell in `styles` (`Keyword`), `' '` occupies 1 cell (`Normal`), `'1'` occupies 1 cell (`Number`).
     let comb_cells = [
-        crate::shell::render::Cell {
+        Cell {
             glyph: "e\u{0301}".into(),
             style: TokenKind::Keyword,
             reverse: false,
         },
-        crate::shell::render::Cell {
+        Cell {
             glyph: " ".into(),
             style: TokenKind::Normal,
             reverse: false,
         },
-        crate::shell::render::Cell {
+        Cell {
             glyph: "1".into(),
             style: TokenKind::Number,
             reverse: false,
@@ -422,7 +429,7 @@ fn print_styled_row_aligns_wide_hangul_and_combining_marks_without_shifting_colo
 #[test]
 fn print_styled_row_preserves_reverse_across_syntax_to_normal_transitions() {
     use crossterm::style::{Attribute, SetAttribute};
-    let cell = |glyph: &str, style: TokenKind| crate::shell::render::Cell {
+    let cell = |glyph: &str, style: TokenKind| Cell {
         glyph: glyph.into(),
         style,
         reverse: true,
@@ -595,10 +602,6 @@ fn render_sized_caches_unchanged_rows_redraws_style_changes_and_handles_resize()
     session.render_sized(&mut out_zero, 1, 1).unwrap();
 }
 
-fn bound(session: &ShellSession, keys: &str) -> Option<String> {
-    crate::shell::test_helpers::bound(&session.ed, keys)
-}
-
 fn reload(session: &mut ShellSession, src: &str) {
     session.reload_init(InitSource::Loaded(src.to_owned()));
 }
@@ -616,7 +619,10 @@ fn reload_init_replaces_settings_and_keeps_documents() {
          command(\"hello\", function() message(\"hi\") end)",
     );
     assert_eq!(session.ed.message(), "Loaded init.lua");
-    assert_eq!(bound(&session, "C-x 9").as_deref(), Some("hello"));
+    assert_eq!(
+        session.ed.keymap().lookup(&parse_key_seq("C-x 9").unwrap()),
+        Some("hello")
+    );
     assert_eq!(session.ed.config().fill_column(), 85);
     assert_eq!(*session.ed.buffer().text(), Doc::from_bytes(b"ab"));
     assert!(session.ed.buffer().modified());
@@ -628,10 +634,13 @@ fn reload_init_replaces_settings_and_keeps_documents() {
 
     // A setting that the new file no longer makes is gone, as after a restart.
     reload(&mut session, "");
-    assert_eq!(bound(&session, "C-x 9"), None);
+    assert_eq!(
+        session.ed.keymap().lookup(&parse_key_seq("C-x 9").unwrap()),
+        None
+    );
     assert_eq!(session.ed.config().fill_column(), 70);
     assert_eq!(
-        bound(&session, "C-x 2").as_deref(),
+        session.ed.keymap().lookup(&parse_key_seq("C-x 2").unwrap()),
         Some("split-window-below")
     );
 
@@ -661,15 +670,18 @@ fn a_failed_reload_keeps_the_previous_settings_and_commands() {
         "{}",
         session.ed.message()
     );
-    assert_eq!(bound(&session, "C-x 8"), None);
-    assert_eq!(bound(&session, "C-x 9").as_deref(), Some("hello"));
+    assert_eq!(
+        session.ed.keymap().lookup(&parse_key_seq("C-x 8").unwrap()),
+        None
+    );
+    assert_eq!(
+        session.ed.keymap().lookup(&parse_key_seq("C-x 9").unwrap()),
+        Some("hello")
+    );
     let log = session.ed.buffers().find_by_name("*init-log*").unwrap();
     assert!(
-        String::from_utf8_lossy(&crate::core::doc_range_bytes(
-            log.text(),
-            0..log.text().total_bytes()
-        ))
-        .contains("init.lua:3:")
+        String::from_utf8_lossy(&doc_range_bytes(log.text(), 0..log.text().total_bytes()))
+            .contains("init.lua:3:")
     );
 
     session.handle_event(&press(KeyCode::Char('x'), KeyModifiers::CONTROL));
@@ -680,7 +692,10 @@ fn a_failed_reload_keeps_the_previous_settings_and_commands() {
         reason: "cannot read x".to_owned(),
     });
     assert_eq!(session.ed.message(), "init.lua: cannot read x");
-    assert_eq!(bound(&session, "C-x 9").as_deref(), Some("hello"));
+    assert_eq!(
+        session.ed.keymap().lookup(&parse_key_seq("C-x 9").unwrap()),
+        Some("hello")
+    );
 
     // A later success empties the log.
     reload(&mut session, "");
@@ -698,7 +713,10 @@ fn reload_init_from_lua_is_refused() {
     session.handle_event(&press(KeyCode::Char('x'), KeyModifiers::CONTROL));
     session.handle_event(&press(KeyCode::Char('9'), KeyModifiers::NONE));
     assert_eq!(session.ed.message(), "reload-init: not available from Lua");
-    assert_eq!(bound(&session, "C-x 9").as_deref(), Some("again"));
+    assert_eq!(
+        session.ed.keymap().lookup(&parse_key_seq("C-x 9").unwrap()),
+        Some("again")
+    );
 }
 
 #[test]
@@ -706,7 +724,7 @@ fn suspend_key_and_full_redraw_behavior() {
     let mut session = make_session();
     let mut out = Vec::new();
     session.render_sized(&mut out, 20, 4).unwrap();
-    assert!(!session.prev_cells.is_empty());
+    assert_ne!(session.prev_cells, [] as [Cell; 0]);
 
     session.prev_cells.clear();
     out.clear();
@@ -764,7 +782,7 @@ fn idle_backup_reports_both_first_failures_after_a_prompt() {
             Doc::from_bytes(b"unsaved"),
             Backing::file(path.clone(), DiskState::Unknown),
         );
-        ed = next.with_buffer(id, crate::core::Buffer::mark_modified);
+        ed = next.with_buffer(id, Buffer::mark_modified);
         targets.push((id, path));
     }
     let mut session = ShellSession::start(
@@ -871,7 +889,7 @@ fn idle_backup_retries_an_unchanged_snapshot_after_a_write_failure() {
     );
     assert!(!destination.exists());
     session.tracked_backups.get_mut(&id).unwrap().attempt =
-        BackupAttempt::FailedAt(failed_at - MIN_BACKUP_RETRY_DELAY);
+        BackupAttempt::FailedAt(failed_at.checked_sub(MIN_BACKUP_RETRY_DELAY).unwrap());
     session.tick();
     assert!(matches!(
         session.tracked_backups[&id].attempt,
@@ -902,7 +920,11 @@ fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
     std::fs::write(&file_path, b"init\n").unwrap();
 
     let lua = lua::new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = lua::bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let mut session = ShellSession::start(
         ed,
         lua,
@@ -917,9 +939,9 @@ fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
     let path_str = file_path.to_string_lossy().into_owned();
     session.ed = session.ed.with_current_buffer(|b| {
         b.set_name("note.txt")
-            .set_backing(crate::core::Backing::File {
-                path: crate::core::FilePath::resolve("", &path_str),
-                disk: crate::core::DiskState::Unknown,
+            .set_backing(Backing::File {
+                path: FilePath::resolve("", &path_str),
+                disk: DiskState::Unknown,
             })
             .with_text(Doc::from_bytes(b"init\n"))
     });
@@ -970,7 +992,7 @@ fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
     assert_eq!(meta2.eol, Eol::Crlf);
 
     // Marking buffer clean (as after save) removes tracked backup and deletes .rec file
-    session.ed = session.ed.with_current_buffer(|b| b.mark_clean());
+    session.ed = session.ed.with_current_buffer(Buffer::mark_clean);
     session.sync_clean_and_killed_buffers();
     assert!(session.tracked_backups.is_empty());
 
@@ -986,7 +1008,7 @@ fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
 
 #[test]
 fn active_shell_tracks_spinner_and_typed_notice() {
-    let task = crate::shell::spawn_shell("echo hi".to_owned(), crate::core::ShellSpec::default());
+    let task = spawn_shell("echo hi".to_owned(), ShellSpec::default());
     let mut active = ActiveShell::new(task);
 
     let s1 = active.format_status();

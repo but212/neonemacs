@@ -32,6 +32,11 @@ impl CellGlyph {
         buf: [0; 4],
     });
 
+    /// Creates a `CellGlyph` from an ASCII byte.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `b` is not ASCII.
     #[must_use]
     pub const fn from_ascii(b: u8) -> Self {
         assert!(b.is_ascii(), "CellGlyph::from_ascii requires ASCII byte");
@@ -42,6 +47,7 @@ impl CellGlyph {
     }
 
     #[must_use]
+    #[allow(clippy::cast_possible_truncation)] // `char::encode_utf8` yields at most 4 bytes.
     pub const fn from_char(c: char) -> Self {
         let mut buf = [0u8; 4];
         let len = c.encode_utf8(&mut buf).len();
@@ -51,6 +57,11 @@ impl CellGlyph {
         })
     }
 
+    /// Returns the glyph as a UTF-8 string slice.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if internal inline UTF-8 invariants are violated.
     #[must_use]
     pub fn as_str(&self) -> &str {
         match &self.0 {
@@ -61,6 +72,11 @@ impl CellGlyph {
         }
     }
 
+    /// Appends a character to this glyph.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if internal inline UTF-8 invariants are violated.
     #[must_use]
     pub fn push(self, c: char) -> Self {
         let char_len = c.len_utf8();
@@ -70,7 +86,7 @@ impl CellGlyph {
                 if cur + char_len <= 4 {
                     c.encode_utf8(&mut buf[cur..]);
                     Self(CellGlyphInner::Inline {
-                        len: (cur + char_len) as u8,
+                        len: u8::try_from(cur + char_len).expect("inline len <= 4"),
                         buf,
                     })
                 } else {
@@ -130,7 +146,7 @@ impl From<&str> for CellGlyph {
             let mut buf = [0u8; 4];
             buf[..s.len()].copy_from_slice(s.as_bytes());
             Self(CellGlyphInner::Inline {
-                len: s.len() as u8,
+                len: u8::try_from(s.len()).expect("inline len <= 4"),
                 buf,
             })
         } else {
@@ -382,7 +398,7 @@ fn append_combining_mark(cells: &mut [Cell], mark: char) {
 
 /// Writes cells of one line from `left` across `width` columns into `cells`.
 /// A line cut at the right edge or by the viewport scan limit shows `$` in the last column (A5).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn line_cells_into(
     cells: &mut [Cell],
     syntax: Option<&SyntaxDef>,
@@ -633,11 +649,14 @@ fn fit_into(grid: &mut [Cell], start: usize, width: usize, s: &str, fill: char, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::effect::Event;
     use crate::core::render::scroll_with_areas;
     use crate::core::width::bytes_width;
-    use crate::core::{Backing, Config, DocBuilder, Eol, MAX_SLICE_BYTES, Replace, Setting, Value};
-    use crate::shell::lua;
-    use crate::shell::test_helpers::{keys, typ};
+    use crate::core::{
+        Backing, Code, Config, DocBuilder, Eol, Key, MAX_SLICE_BYTES, Replace, Setting, Value,
+        parse_key, step,
+    };
+    use crate::shell::{RecoveryPolicy, lua, perform_all};
     use std::num::NonZeroU8;
 
     const M8: Metrics = Metrics::new(NonZeroU8::new(8).unwrap(), false);
@@ -649,7 +668,11 @@ mod tests {
 
     fn bootstrapped() -> Editor {
         let lua = lua::new_state().unwrap();
-        crate::shell::test_helpers::bootstrap(Editor::new(Config::default()), &lua)
+        lua::bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        )
     }
 
     fn screen(text: &str, point: usize, cols: usize, rows: usize) -> Frame {
@@ -681,7 +704,10 @@ mod tests {
 
     #[test]
     fn the_active_region_is_reversed_and_only_it() {
-        let ed = set_mark(keys(typ(Editor::new(Config::default()), "abc def"), "C-a"));
+        let ed = set_mark(
+            Editor::new(Config::default())
+                .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def"))),
+        );
         let ed = ed.with_window(|w| Window { point: 4, ..w });
         let f = drawn(ed.clone(), 10, 4);
         let want: Vec<bool> = (0..10).map(|i| (0..4).contains(&i)).collect();
@@ -695,8 +721,12 @@ mod tests {
 
     #[test]
     fn an_inactive_mark_shows_nothing() {
-        let ed = set_mark(keys(typ(Editor::new(Config::default()), "abc def"), "C-a"));
-        let ed = keys(ed, "C-g");
+        let ed = set_mark(
+            Editor::new(Config::default())
+                .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def"))),
+        );
+        let (ed, fx) = step(ed, Event::Key(Key::ctrl('g')));
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
         let f = drawn(ed, 10, 4);
         assert!(f.cells.iter().all(|c| !c.reverse));
     }
@@ -763,9 +793,13 @@ mod tests {
 
     #[test]
     fn only_the_selected_window_shows_the_region() {
-        let ed = set_mark(keys(typ(bootstrapped(), "abc"), "C-a"));
-        let ed = ed.with_window(|w| Window { point: 2, ..w });
-        let ed = keys(ed, "C-x 2");
+        let ed =
+            set_mark(bootstrapped().with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc"))))
+                .with_window(|w| Window { point: 2, ..w });
+        let (ed, fx) = step(ed, Event::Key(Key::ctrl('x')));
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
+        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('2'))));
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
         let f = drawn(ed, 10, 8);
         let with_region = (0..8)
             .filter(|&r| f.row(r).iter().any(|c| c.reverse))
@@ -775,8 +809,16 @@ mod tests {
 
     #[test]
     fn the_current_search_match_is_reversed() {
-        let ed = keys(typ(Editor::new(Config::default()), "abc def"), "C-a C-s");
-        let ed = typ(ed, "de");
+        let mut ed = Editor::new(Config::default())
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def")));
+        for key in [
+            Key::ctrl('s'),
+            Key::plain(Code::Char('d')),
+            Key::plain(Code::Char('e')),
+        ] {
+            let (next, fx) = step(ed, Event::Key(key));
+            ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
+        }
         let f = drawn(ed, 10, 4);
         let want: Vec<bool> = (0..10).map(|i| (4..6).contains(&i)).collect();
         assert_eq!(reversed(&f, 0), want);
@@ -784,8 +826,17 @@ mod tests {
 
     #[test]
     fn active_region_and_search_match_are_both_reversed() {
-        let ed = keys(typ(Editor::new(Config::default()), "abc def"), "C-a C-s");
-        let ed = typ(ed, "de")
+        let mut ed = Editor::new(Config::default())
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def")));
+        for key in [
+            Key::ctrl('s'),
+            Key::plain(Code::Char('d')),
+            Key::plain(Code::Char('e')),
+        ] {
+            let (next, fx) = step(ed, Event::Key(key));
+            ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
+        }
+        let ed = ed
             .with_current_buffer(|b| b.set_mark(Some(0)))
             .with_window(|w| Window { point: 2, ..w });
         let want: Vec<bool> = (0..10).map(|i| i < 2 || (4..6).contains(&i)).collect();
@@ -794,9 +845,20 @@ mod tests {
 
     #[test]
     fn the_query_replace_match_is_reversed() {
-        let ed = keys(typ(bootstrapped(), "abc def"), "C-a M-%");
-        let ed = keys(typ(ed, "def"), "RET");
-        let ed = keys(typ(ed, "x"), "RET");
+        let mut ed =
+            bootstrapped().with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def")));
+        for key in [
+            parse_key("M-%").unwrap(),
+            Key::plain(Code::Char('d')),
+            Key::plain(Code::Char('e')),
+            Key::plain(Code::Char('f')),
+            Key::plain(Code::Enter),
+            Key::plain(Code::Char('x')),
+            Key::plain(Code::Enter),
+        ] {
+            let (next, fx) = step(ed, Event::Key(key));
+            ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
+        }
         let want: Vec<bool> = (0..10).map(|i| (4..7).contains(&i)).collect();
         assert_eq!(reversed(&drawn(ed, 10, 4), 0), want);
     }
@@ -804,6 +866,13 @@ mod tests {
     #[test]
     fn echo_prefix_pending_keys_and_toggle_behavior() {
         let echo = |ed: Editor| drawn(ed, 12, 4).row_strings()[3].trim_end().to_owned();
+        let send = |mut ed: Editor, seq: &str| {
+            for token in seq.split_whitespace() {
+                let (next, fx) = step(ed, Event::Key(parse_key(token).unwrap()));
+                ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
+            }
+            ed
+        };
 
         let off = Editor::new(
             Config::default()
@@ -811,14 +880,14 @@ mod tests {
                 .unwrap(),
         )
         .set_message("Wrote f");
-        assert_eq!(echo(keys(off.clone(), "C-x")), "Wrote f");
-        assert_eq!(echo(keys(off, "ESC")), "Wrote f");
+        assert_eq!(echo(send(off.clone(), "C-x")), "Wrote f");
+        assert_eq!(echo(send(off, "ESC")), "Wrote f");
 
         let on = Editor::new(Config::default()).set_message("Wrote f");
         assert_eq!(echo(on.clone()), "Wrote f");
-        assert_eq!(echo(keys(on.clone(), "C-x")), "C-x-");
-        assert_eq!(echo(keys(on.clone(), "ESC")), "ESC-");
-        assert_eq!(echo(keys(on, "C-x C-g")), "Quit");
+        assert_eq!(echo(send(on.clone(), "C-x")), "C-x-");
+        assert_eq!(echo(send(on.clone(), "ESC")), "ESC-");
+        assert_eq!(echo(send(on, "C-x C-g")), "Quit");
     }
 
     #[test]
@@ -946,18 +1015,33 @@ mod tests {
 
     #[test]
     fn prompt_cursor_scroll_and_note_message_behavior() {
-        let ed = keys(typ(Editor::new(Config::default()), ""), "C-x C-f");
-        let ed = typ(ed, "가a");
+        let open_find_file = || {
+            let mut ed = Editor::new(Config::default());
+            for key in [Key::ctrl('x'), Key::ctrl('f')] {
+                let (next, fx) = step(ed, Event::Key(key));
+                ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
+            }
+            ed
+        };
+
+        let mut ed = open_find_file();
+        for c in ['가', 'a'] {
+            let (next, fx) = step(ed, Event::Key(Key::plain(Code::Char(c))));
+            ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
+        }
         assert_eq!(frame(&ed, 40, 4).cursor, (14, 3));
 
-        let ed = keys(Editor::new(Config::default()), "C-x C-f");
-        let ed = typ(ed, &"x".repeat(30));
+        let mut ed = open_find_file();
+        for _ in 0..30 {
+            let (next, fx) = step(ed, Event::Key(Key::plain(Code::Char('x'))));
+            ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
+        }
         let f = frame(&ed, 20, 4);
         assert_eq!(f.cursor, (19, 3));
         let echo = f.row_strings()[3].clone();
         assert!(echo.starts_with(&"x".repeat(19)), "{echo}");
 
-        let ed = keys(Editor::new(Config::default()), "C-x C-f").set_message("No match");
+        let ed = open_find_file().set_message("No match");
         assert_eq!(frame(&ed, 40, 4).cursor, (0, 0));
     }
 

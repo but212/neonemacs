@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
 
 use crate::effect::Effects;
-use crate::width::unit_width;
+use crate::width::{column, unit_width};
 use crate::{
     Doc, DocBuilder, Edit, Editor, SyntaxDef, Unit, doc_range_bytes, line_end, line_start,
 };
@@ -82,7 +82,7 @@ fn fill_with_growth_limit(ed: Editor, growth_limit: usize) -> Editor {
         matches!(b, b' ' | b'\t')
     });
     let indent = range.start..indent_end;
-    let indent_width = crate::width::column(doc, indent_end, metrics);
+    let indent_width = column(doc, indent_end, metrics);
     let mut remaining = range.len().saturating_add(growth_limit) - indent.len();
     let mut builder = push_range(DocBuilder::new(), doc, indent.clone());
     let mut line_width = indent_width;
@@ -270,6 +270,10 @@ const fn is_word_unit(unit: Unit) -> bool {
 }
 
 /// Finds the next word, stopping at its far edge.
+///
+/// # Panics
+///
+/// Panics only if internal `Doc` unit-boundary invariants are violated.
 #[must_use]
 pub fn word_range(doc: &Doc, pos: usize, backward: bool) -> Option<(usize, usize)> {
     let pos = doc.floor_boundary(pos);
@@ -296,6 +300,7 @@ pub fn word_range(doc: &Doc, pos: usize, backward: bool) -> Option<(usize, usize
     word
 }
 
+#[derive(Clone, Copy)]
 enum CaseMode {
     Up,
     Down,

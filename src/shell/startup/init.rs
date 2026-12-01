@@ -3,15 +3,14 @@
 //! The file is classified once, in `read_init` (I-55). `configure` then applies it whole or not at
 //! all (I-54). A failed candidate is discarded. Only startup builds a bundled fallback.
 
-use crate::core::Buffer;
-use crate::core::Config;
-use crate::core::Editor;
-use crate::core::record_init_error;
-use crate::shell::{RecoveryPolicy, lua, run_source};
-use mlua::Lua;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+
+use mlua::Lua;
+
+use crate::core::{Buffer, Config, Editor, record_init_error};
+use crate::shell::{RecoveryPolicy, lua, run_source, xdg_env_path};
 
 /// What was found at the `init.lua` path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,9 +45,7 @@ fn read_init_path(path: Option<&Path>) -> InitSource {
 /// Reads `init.lua` from the path that the environment gives.
 #[must_use]
 pub fn init_source() -> InitSource {
-    read_init_path(
-        crate::shell::xdg_env_path("XDG_CONFIG_HOME", &[".config"], "init.lua").as_deref(),
-    )
+    read_init_path(xdg_env_path("XDG_CONFIG_HOME", &[".config"], "init.lua").as_deref())
 }
 
 /// The editor and Lua state with only the bundled scripts applied.
@@ -156,11 +153,12 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::Eol;
+    use crate::core::{Eol, doc_range_bytes, parse_key_seq};
+    use crate::shell::xdg_path;
     use std::ffi::OsStr;
 
     fn read_init(xdg: Option<&OsStr>, home: Option<&Path>) -> InitSource {
-        read_init_path(crate::shell::xdg_path(xdg, home, &[".config"], "init.lua").as_deref())
+        read_init_path(xdg_path(xdg, home, &[".config"], "init.lua").as_deref())
     }
 
     fn loaded(src: &str) -> Result<(Editor, Lua), ConfigureError> {
@@ -170,8 +168,6 @@ mod tests {
             &RecoveryPolicy::Disabled,
         )
     }
-
-    use crate::shell::test_helpers::bound;
 
     #[test]
     fn only_a_missing_file_is_absent() {
@@ -213,7 +209,10 @@ mod tests {
         let (ed, _) =
             loaded("set(\"fill-column\", 85)\nbind(\"C-x 9\", \"forward-char\")").unwrap();
         assert_eq!(ed.config().fill_column(), 85);
-        assert_eq!(bound(&ed, "C-x 9").as_deref(), Some("forward-char"));
+        assert_eq!(
+            ed.keymap().lookup(&parse_key_seq("C-x 9").unwrap()),
+            Some("forward-char")
+        );
         assert_eq!(ed.message(), "");
     }
 
@@ -258,10 +257,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ed.config().fill_column(), 70);
-        assert_eq!(bound(&ed, "C-x 9"), None);
+        assert_eq!(ed.keymap().lookup(&parse_key_seq("C-x 9").unwrap()), None);
         assert!(lua::call_lua(&lua, "mine").is_err());
         // The bundled scripts are still there.
-        assert_eq!(bound(&ed, "C-x 2").as_deref(), Some("split-window-below"));
+        assert_eq!(
+            ed.keymap().lookup(&parse_key_seq("C-x 2").unwrap()),
+            Some("split-window-below")
+        );
 
         let syntax_error = loaded("set(\"fill-column\", 85)\nfunction bad_syntax(");
         assert!(
@@ -273,7 +275,10 @@ mod tests {
     fn an_absent_or_unreadable_source_gives_the_bundled_settings() {
         let (ed, _) =
             configure(Path::new(""), InitSource::Absent, &RecoveryPolicy::Disabled).unwrap();
-        assert_eq!(bound(&ed, "C-x 2").as_deref(), Some("split-window-below"));
+        assert_eq!(
+            ed.keymap().lookup(&parse_key_seq("C-x 2").unwrap()),
+            Some("split-window-below")
+        );
 
         let source = InitSource::Unreadable {
             reason: "cannot read x".to_owned(),
@@ -282,7 +287,10 @@ mod tests {
             matches!(configure(Path::new(""), source.clone(), &RecoveryPolicy::Disabled), Err(ConfigureError::Rejected(reason)) if reason == "cannot read x")
         );
         let (ed, _) = start(Path::new(""), source, &RecoveryPolicy::Disabled).unwrap();
-        assert_eq!(bound(&ed, "C-x 2").as_deref(), Some("split-window-below"));
+        assert_eq!(
+            ed.keymap().lookup(&parse_key_seq("C-x 2").unwrap()),
+            Some("split-window-below")
+        );
     }
 
     #[test]
@@ -319,11 +327,8 @@ mod tests {
         assert!(ed.message().contains("init.lua:2:"), "{}", ed.message());
         assert!(!ed.message().contains('\n'));
         let log = ed.buffers().find_by_name("*init-log*").unwrap();
-        let log = String::from_utf8(crate::core::doc_range_bytes(
-            log.text(),
-            0..log.text().total_bytes(),
-        ))
-        .unwrap();
+        let log =
+            String::from_utf8(doc_range_bytes(log.text(), 0..log.text().total_bytes())).unwrap();
         assert!(log.contains("init.lua:2:") && log.contains("boom"), "{log}");
         assert_eq!(ed.buffer().name(), "*scratch*");
 

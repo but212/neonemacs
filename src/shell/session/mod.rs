@@ -13,8 +13,8 @@ use crate::shell::render::Cell;
 use crate::shell::startup::{InitSource, configure, init_source};
 use crate::shell::terminal::{TerminalGuard, from_terminal};
 use crate::shell::{
-    BUSY_NOTICE, RUNNING, RecoveryPolicy, SessionConfig, ShellOutcome, handle_interactive,
-    perform_all,
+    BUSY_MESSAGE, BUSY_NOTICE, RUNNING, RecoveryPolicy, SessionConfig, ShellOutcome,
+    handle_interactive, perform_all,
 };
 use crossterm::event::{self, Event as TermEvent, KeyEventKind};
 use mlua::Lua;
@@ -65,7 +65,7 @@ impl ActiveShell {
     /// Records that a second command was refused. The refusal left its own message (I-24).
     pub fn set_already_running(&mut self) {
         self.already_running = true;
-        self.shown = crate::shell::BUSY_MESSAGE.to_owned();
+        BUSY_MESSAGE.clone_into(&mut self.shown);
     }
 
     /// The command's result, once it has one. A worker that vanished without a result is an error.
@@ -428,7 +428,7 @@ impl ShellSession {
                     self.drain_events_with(event::read, || event::poll(Duration::ZERO))?;
                 }
                 Ok(false) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
         }

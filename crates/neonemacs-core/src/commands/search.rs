@@ -1,6 +1,6 @@
 //! Incremental search and interactive query-replace commands (§9).
 
-use crate::dispatch::answer_char;
+use crate::dispatch::{answer_char, handle_normal_key};
 use crate::editor::{
     CANCEL_MESSAGE, Direction, Editor, Isearch, MatchKind, Mode, Prefix, QueryReplace,
     SearchProgress,
@@ -9,6 +9,7 @@ use crate::effect::Effects;
 use crate::keymap::{Code, Key};
 use crate::search::{self, Pattern};
 use crate::undo::Edit;
+use crate::{Doc, doc_range_bytes};
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
@@ -67,7 +68,7 @@ pub fn isearch_key(ed: Editor, key: Key, fx: Effects) -> (Editor, Effects) {
         isearch_step(ed, s, anchor, false)
     } else {
         let ed = ed.set_mode(Mode::normal()).clear_message();
-        return crate::dispatch::handle_normal_key(ed, Prefix::None, key, fx);
+        return handle_normal_key(ed, Prefix::None, key, fx);
     };
     (ed.set_mode(Mode::Isearch(s)), fx)
 }
@@ -83,8 +84,8 @@ fn compile_pattern(kind: MatchKind, text: &str) -> Result<Pattern, String> {
 
 fn isearch_step(ed: Editor, mut s: Isearch, from: usize, wrap: bool) -> (Editor, Isearch) {
     s.progress = if wrap {
-        s.progress.empty_hit().map_or(
-            SearchProgress::Anchor(s.progress.anchor()),
+        s.progress.empty_hit().map_or_else(
+            || SearchProgress::Anchor(s.progress.anchor()),
             SearchProgress::MissAfterEmptyHit,
         )
     } else {
@@ -244,7 +245,7 @@ fn replace_match(
 ) -> (Editor, Option<usize>) {
     let replacement = match q.kind {
         MatchKind::Regex => {
-            let matched = crate::doc_range_bytes(ed.buffer().text(), start..end);
+            let matched = doc_range_bytes(ed.buffer().text(), start..end);
             search::expand_replacement(&q.replacement, &matched)
         }
         MatchKind::Literal => q.replacement.as_bytes().to_vec(),
@@ -253,7 +254,7 @@ fn replace_match(
     let (ed, applied) = ed.apply(Edit::replace(
         start,
         end - start,
-        crate::Doc::from_bytes(&replacement),
+        Doc::from_bytes(&replacement),
     ));
     if applied.is_none() {
         return (ed, None);
@@ -296,8 +297,10 @@ fn finish(ed: Editor, q: &QueryReplace) -> Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{keys, run_command, text, typ};
-    use crate::{Config, Setting, Value};
+    use crate::commands::find;
+    use crate::render::scroll_with_areas;
+    use crate::test_support::{keys, press, run_command, text, typ};
+    use crate::{Config, Setting, Value, line_at};
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -382,7 +385,7 @@ mod tests {
             (start_query(e, "foo", "qux", MatchKind::Literal), fx)
         });
         for key in [Key::plain(Code::Char('z')), Key::plain(Code::Up)] {
-            let ed = crate::test_support::press(base.clone(), key);
+            let ed = press(base.clone(), key);
             assert!(matches!(ed.mode(), Mode::QueryReplace(_)));
             assert_eq!(ed.message(), "Answer y, n, !, or q");
             assert_eq!(text(&ed), "foo");
@@ -436,7 +439,7 @@ mod tests {
     fn isearch_regexp_extends_pattern() {
         let ed = typ(Editor::default(), "x1 x22");
         let ed = keys(ed, "C-a");
-        let (ed, _) = crate::commands::find("isearch-forward-regexp").unwrap()(ed, Vec::new());
+        let (ed, _) = find("isearch-forward-regexp").unwrap()(ed, Vec::new());
         let ed = typ(ed, "x[0-9]*");
         assert_eq!(ed.window().point, 2);
     }
@@ -502,7 +505,7 @@ mod tests {
     #[test]
     fn query_replace_continues_after_joining_utf8_bytes() {
         let ed = Editor::default()
-            .with_current_buffer(|b| b.with_text(crate::Doc::from_bytes(&[0xC3, b'X', 0xA9, b'X'])))
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(&[0xC3, b'X', 0xA9, b'X'])))
             .move_point(1);
         let ed = start_query(ed, "X*", "", MatchKind::Regex);
         let ed = keys(ed, "!");
@@ -579,27 +582,27 @@ mod tests {
             }
         }
         let ed = Editor::default()
-            .with_current_buffer(|b| b.with_text(crate::Doc::from_bytes(content.as_bytes())))
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(content.as_bytes())))
             .move_point(0);
         // rows = 12 => body area height 11 => window.height = 10.
-        let ed = crate::render::scroll_with_areas(ed, 80, 12).0;
+        let ed = scroll_with_areas(ed, 80, 12).0;
         assert_eq!(ed.window().height, 10);
         assert_eq!(ed.window().top, 0);
 
         let ed = run_command(ed, |e, fx| {
             (start_query(e, "hit", "rep", MatchKind::Literal), fx)
         });
-        assert_eq!(crate::line_at(ed.buffer().text(), ed.window().point), 30);
-        let ed = crate::render::scroll_with_areas(ed, 80, 12).0;
-        let top_line = crate::line_at(ed.buffer().text(), ed.window().top);
-        let point_line = crate::line_at(ed.buffer().text(), ed.window().point);
+        assert_eq!(line_at(ed.buffer().text(), ed.window().point), 30);
+        let ed = scroll_with_areas(ed, 80, 12).0;
+        let top_line = line_at(ed.buffer().text(), ed.window().top);
+        let point_line = line_at(ed.buffer().text(), ed.window().point);
         assert!(point_line >= top_line && point_line - top_line < 10);
 
         let ed = keys(ed, "n");
-        assert_eq!(crate::line_at(ed.buffer().text(), ed.window().point), 42);
-        let ed = crate::render::scroll_with_areas(ed, 80, 12).0;
-        let top_line = crate::line_at(ed.buffer().text(), ed.window().top);
-        let point_line = crate::line_at(ed.buffer().text(), ed.window().point);
+        assert_eq!(line_at(ed.buffer().text(), ed.window().point), 42);
+        let ed = scroll_with_areas(ed, 80, 12).0;
+        let top_line = line_at(ed.buffer().text(), ed.window().top);
+        let point_line = line_at(ed.buffer().text(), ed.window().point);
         assert!(point_line >= top_line && point_line - top_line < 10);
     }
 
@@ -607,7 +610,7 @@ mod tests {
     fn isearch_ctrl_s_advances_past_zero_width_matches_and_wraps() {
         let ed = typ(Editor::default(), "abc\ndef");
         let ed = keys(ed, "C-p C-a");
-        let (ed, _) = crate::commands::find("isearch-forward-regexp").unwrap()(ed, Vec::new());
+        let (ed, _) = find("isearch-forward-regexp").unwrap()(ed, Vec::new());
         let ed = typ(ed, "^");
         assert_eq!(ed.window().point, 0);
         assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found() == Some((0, 0))));

@@ -19,11 +19,13 @@ pub fn decode_unit_raw(bytes: &[u8], pos: usize) -> Option<(Unit, usize)> {
     }
     let window = &bytes[pos..bytes.len().min(pos + 4)];
     let chunk = window.utf8_chunks().next()?;
-    if let Some(ch) = chunk.valid().chars().next() {
-        Some((Unit::Char(ch), ch.len_utf8()))
-    } else {
-        Some((Unit::Raw(b0), 1))
-    }
+    chunk
+        .valid()
+        .chars()
+        .next()
+        .map_or(Some((Unit::Raw(b0), 1)), |ch| {
+            Some((Unit::Char(ch), ch.len_utf8()))
+        })
 }
 
 /// Returns `true` if `pos` is a valid `Unit` boundary within `slice` (which itself
@@ -184,9 +186,7 @@ impl SeamMerge {
 /// Computes `k_left`, `k_right`, and merged UTF-8 bytes for an edit seam.
 fn try_assemble_char(parts: &[&[u8]]) -> Option<([u8; 4], u8)> {
     let total: usize = parts.iter().map(|p| p.len()).sum();
-    if total > 4 {
-        return None;
-    }
+    let total_u8 = u8::try_from(total).ok().filter(|&n| n <= 4)?;
     let mut cand = [0u8; 4];
     let mut offset = 0usize;
     for part in parts {
@@ -194,9 +194,12 @@ fn try_assemble_char(parts: &[&[u8]]) -> Option<([u8; 4], u8)> {
         offset += part.len();
     }
     matches!(decode_unit_raw(&cand[..total], 0), Some((Unit::Char(_), len)) if len == total)
-        .then_some((cand, total as u8))
+        .then_some((cand, total_u8))
 }
 
+// All slice lengths and counts cast to `u8` below are <= 4, enforced by
+// `try_assemble_char` and `insert_total <= 2`.
+#[allow(clippy::cast_possible_truncation)]
 #[must_use]
 pub fn compute_seam_merge(
     left_raw: &[u8],
