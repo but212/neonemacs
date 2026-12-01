@@ -1,12 +1,11 @@
 //! File operations: the save check flow, writing, and confirmation (docs/context.md §3.1, §4.2).
 //! Reading and opening files is in `load`.
 
-use crate::commands::load::{name_of, revert_now};
+use crate::commands::load::revert_now;
 use crate::editor::{Buffer, BufferId, Confirm, Editor};
-use crate::effect::{Effect, Effects, StatTarget};
-use crate::file::{Backing, DiskState};
+use crate::effect::{Effect, Effects, RecoveredFile, StatTarget};
+use crate::file::{Backing, DiskState, FilePath};
 use crate::undo::Edit;
-use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -14,21 +13,21 @@ use core::fmt::Write;
 
 /// Saves the current buffer. A file-backed buffer asks the shell for its disk state first
 /// (`StatDisk`); `disk_checked` then applies the external-change check (I-04).
-pub(crate) fn save_buffer(ed: Editor, mut fx: Effects) -> (Editor, Effects) {
+pub fn save_buffer(ed: Editor, mut fx: Effects) -> (Editor, Effects) {
     let id = ed.window().buffer;
-    match ed.buffer_by_id(id).file_path() {
+    match ed.buffer_by_id(id).backing().resolved_path().cloned() {
         None => (ed.set_message("No file is visiting this buffer"), fx),
         Some(path) => {
             fx.push(Effect::StatDisk {
                 target: StatTarget::Save(id),
-                path: path.to_owned(),
+                path,
             });
             (ed, fx)
         }
     }
 }
 
-pub(crate) fn save_buffers_kill_emacs(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn save_buffers_kill_emacs(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let names: Vec<&str> = ed
         .buffers()
         .iter()
@@ -64,30 +63,20 @@ fn quit_question(names: &[&str]) -> String {
 pub fn disk_checked(
     ed: Editor,
     target: StatTarget,
-    path: &str,
+    path: FilePath,
     state: DiskState,
     fx: Effects,
 ) -> (Editor, Effects) {
     let id = target.id();
-    let file = ed.resolve_path(path);
-    let own = ed.buffer_by_id(id).file_path() == Some(file.as_str());
+    let own = ed.buffer_by_id(id).backing().resolved_path() == Some(&path);
     if matches!(target, StatTarget::SaveAs(_)) && !own {
         if matches!(state, DiskState::Known { .. }) {
-            let message = format!("File {path} exists; overwrite? (y or n)");
-            let ed = ed.confirm(
-                Confirm::OverwriteFile {
-                    id,
-                    path: path.to_owned(),
-                },
-                message,
-            );
+            let message = format!("File {} exists; overwrite? (y or n)", path.as_str());
+            let ed = ed.confirm(Confirm::OverwriteFile { id, path }, message);
             return (ed, fx);
         }
         let mut fx = fx;
-        fx.push(Effect::WriteFile {
-            id,
-            path: path.to_owned(),
-        });
+        fx.push(Effect::WriteFile { id, path });
         return (ed, fx);
     }
     if ed.buffer_by_id(id).backing().disk() == state {
@@ -116,16 +105,14 @@ pub fn confirmed(ed: Editor, question: Confirm, fx: Effects) -> (Editor, Effects
             (ed, fx)
         }
         Confirm::QuitUnsaved => (ed.set_quit(true), fx),
-        Confirm::KillModified(id) => super::basic::kill_buffer_now(ed, id, fx),
+        Confirm::KillModified(id) => (ed.kill_buffer_id(id), fx),
         Confirm::RevertModified(id) => revert_now(ed, id, fx),
         Confirm::RecoverFile {
             id,
-            doc,
-            eol,
-            rec_paths,
+            recovered: RecoveredFile { doc, eol, cleanup },
         } => {
             let mut fx = fx;
-            fx.push(Effect::DeleteRecovery { rec_paths });
+            fx.push(Effect::DeleteRecovery(cleanup));
             let ed = ed
                 .with_buffer(id, |b| b.with_text(doc).set_eol(eol).mark_modified())
                 .snap_windows_for_buffer(id)
@@ -138,18 +125,18 @@ pub fn confirmed(ed: Editor, question: Confirm, fx: Effects) -> (Editor, Effects
 /// Runs the cleanup action when a `n` answer declines `question`.
 #[must_use]
 pub fn declined(ed: Editor, question: Confirm, mut fx: Effects) -> (Editor, Effects) {
-    if let Confirm::RecoverFile { rec_paths, .. } = question {
-        fx.push(Effect::DeleteRecovery { rec_paths });
+    if let Confirm::RecoverFile { recovered, .. } = question {
+        fx.push(Effect::DeleteRecovery(recovered.cleanup));
     }
     (ed, fx)
 }
 
 /// Asks the shell to write the buffer to its file. The result comes back as `Written` (I-04).
-pub(crate) fn write_buffer(ed: &Editor, id: BufferId, mut fx: Effects) -> Effects {
-    if let Some(path) = ed.buffer_by_id(id).file_path() {
+pub fn write_buffer(ed: &Editor, id: BufferId, mut fx: Effects) -> Effects {
+    if let Some(path) = ed.buffer_by_id(id).backing().resolved_path() {
         fx.push(Effect::WriteFile {
             id,
-            path: path.to_owned(),
+            path: path.clone(),
         });
     }
     fx
@@ -161,21 +148,22 @@ pub(crate) fn write_buffer(ed: &Editor, id: BufferId, mut fx: Effects) -> Effect
 pub fn written(
     mut ed: Editor,
     id: BufferId,
-    path: &str,
+    path: FilePath,
     result: Result<DiskState, String>,
     fx: Effects,
 ) -> (Editor, Effects) {
     let message = match result {
         Ok(new_disk) => {
-            let file = ed.resolve_path(path);
-            if ed.buffer_by_id(id).file_path() != Some(file.as_str()) {
-                let name = name_of(file.as_str());
+            let message = format!("Wrote {}", path.as_str());
+            if ed.buffer_by_id(id).backing().resolved_path() != Some(&path) {
+                let name = String::from(path.buffer_name());
                 ed = ed.with_buffer(id, |b| {
-                    b.set_name(name).set_backing(Backing::file(file, new_disk))
+                    b.set_name(name).set_backing(Backing::file(path, new_disk))
                 });
             }
-            ed = ed.with_buffer(id, |b| b.record_saved(new_disk));
-            format!("Wrote {path}")
+            let undo_limit = ed.config().undo_limit();
+            ed = ed.with_buffer(id, |b| b.record_saved(new_disk, undo_limit));
+            message
         }
         Err(e) => format!("Save failed: {e}"),
     };
@@ -183,7 +171,7 @@ pub fn written(
 }
 
 /// Writes the current buffer to a new file name. `written` makes that its file on success (docs/context.md §3.1).
-pub(crate) fn write_file(ed: Editor, input: &str, mut fx: Effects) -> (Editor, Effects) {
+pub fn write_file(ed: Editor, input: &str, mut fx: Effects) -> (Editor, Effects) {
     if input.is_empty() {
         return (ed, fx);
     }
@@ -200,14 +188,14 @@ pub(crate) fn write_file(ed: Editor, input: &str, mut fx: Effects) -> (Editor, E
     }
     fx.push(Effect::StatDisk {
         target: StatTarget::SaveAs(id),
-        path: path.as_str().to_owned(),
+        path,
     });
     (ed, fx)
 }
 
 /// Switches the buffer between LF and CRLF as an undoable edit (I-31). `apply` refuses a
 /// read-only buffer and sets its message.
-pub(crate) fn toggle_eol(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn toggle_eol(ed: Editor, fx: Effects) -> (Editor, Effects) {
     let from = ed.buffer().eol();
     let to = from.toggled();
     let (ed, applied) = ed.apply(Edit::SetEol { from, to });
@@ -219,16 +207,23 @@ pub(crate) fn toggle_eol(ed: Editor, fx: Effects) -> (Editor, Effects) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::ToOwned;
     use alloc::vec;
 
     use super::*;
     use crate::Doc;
     use crate::eol::Eol;
-    use crate::file::FilePath;
-    use crate::test_support::{editor, file_buffer, known, saved_bytes};
+    use crate::test_support::{file_buffer, saved_bytes};
+
+    fn known(size: u64) -> DiskState {
+        DiskState::Known {
+            mtime: core::time::Duration::ZERO,
+            size,
+        }
+    }
 
     fn quit_message(names: &[&str]) -> String {
-        let mut ed = editor();
+        let mut ed = Editor::default();
         for name in names {
             let (next, id) = ed.add_buffer(name, Doc::default(), Backing::None);
             ed = next.with_buffer(id, Buffer::mark_modified);
@@ -256,7 +251,7 @@ mod tests {
 
     #[test]
     fn quit_with_nothing_modified_asks_nothing() {
-        let (ed, _) = save_buffers_kill_emacs(editor(), Vec::new());
+        let (ed, _) = save_buffers_kill_emacs(Editor::default(), Vec::new());
         assert!(ed.quit());
     }
 
@@ -266,7 +261,7 @@ mod tests {
             (Eol::Lf, Eol::Crlf, &b"a\r\nb\r\n"[..]),
             (Eol::Crlf, Eol::Lf, &b"a\nb\n"[..]),
         ] {
-            let ed = file_buffer(editor(), b"a\nb\n", initial);
+            let ed = file_buffer(Editor::default(), b"a\nb\n", initial);
             let id = ed.window().buffer;
             let (ed, _) = toggle_eol(ed, Vec::new());
             assert_eq!(ed.buffer().eol(), expected_eol);
@@ -277,7 +272,7 @@ mod tests {
 
     #[test]
     fn toggle_twice_saves_original_bytes() {
-        let ed = file_buffer(editor(), b"a\nb\n", Eol::Lf);
+        let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf);
         let id = ed.window().buffer;
         let (ed, _) = toggle_eol(ed, Vec::new());
         let (ed, _) = toggle_eol(ed, Vec::new());
@@ -286,7 +281,7 @@ mod tests {
 
     #[test]
     fn toggle_eol_is_undoable() {
-        let ed = file_buffer(editor(), b"a\nb\n", Eol::Lf);
+        let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf);
         let (ed, _) = toggle_eol(ed, Vec::new());
         assert_eq!(ed.buffer().eol(), Eol::Crlf);
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"a\nb\n"));
@@ -297,7 +292,7 @@ mod tests {
 
     #[test]
     fn read_only_buffer_refuses_toggle() {
-        let ed = file_buffer(editor(), b"a\nb\n", Eol::Lf)
+        let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf)
             .with_current_buffer(|b| b.set_view_only(true));
         let (ed, _) = toggle_eol(ed, Vec::new());
         assert_eq!(ed.buffer().eol(), Eol::Lf);
@@ -307,7 +302,7 @@ mod tests {
 
     #[test]
     fn write_file_to_visited_path_is_refused() {
-        let ed = file_buffer(editor(), b"abc", Eol::Lf);
+        let ed = file_buffer(Editor::default(), b"abc", Eol::Lf);
         let (ed, _) = ed.add_buffer(
             "g.txt",
             Doc::from_bytes(b"x"),
@@ -325,20 +320,20 @@ mod tests {
 
     #[test]
     fn write_file_failure_keeps_backing_and_wal() {
-        let ed = file_buffer(editor(), b"abc", Eol::Lf);
+        let ed = file_buffer(Editor::default(), b"abc", Eol::Lf);
         let id = ed.window().buffer;
         let before = ed.buffer().backing().clone();
         let (ed, fx) = write_file(ed, "missing/b.txt", Vec::new());
         let [Effect::StatDisk { target, path }] = fx.as_slice() else {
             panic!("expected StatDisk, got {fx:?}");
         };
-        let (ed, fx) = disk_checked(ed, *target, path, DiskState::Unknown, Vec::new());
+        let (ed, fx) = disk_checked(ed, *target, path.clone(), DiskState::Unknown, Vec::new());
         assert!(matches!(fx.as_slice(), [Effect::WriteFile { .. }]));
 
         let (ed, fx) = written(
             ed,
             id,
-            "missing/b.txt",
+            FilePath::resolve("", "missing/b.txt"),
             Err("denied".to_owned()),
             Vec::new(),
         );
@@ -350,20 +345,28 @@ mod tests {
 
     #[test]
     fn write_file_success_moves_backing_then_removes_old_wal() {
-        let ed = file_buffer(editor(), b"abc", Eol::Lf);
+        let ed = file_buffer(Editor::default(), b"abc", Eol::Lf);
         let id = ed.window().buffer;
         let (stat_ed, fx) = write_file(ed.clone(), "b.txt", Vec::new());
         let [Effect::StatDisk { target, path }] = fx.as_slice() else {
             panic!("expected StatDisk, got {fx:?}");
         };
-        let (_, fx) = disk_checked(stat_ed, *target, path, DiskState::Unknown, Vec::new());
-        assert!(matches!(fx.as_slice(), [Effect::WriteFile { path, .. }] if path == "b.txt"));
+        let (_, fx) = disk_checked(
+            stat_ed,
+            *target,
+            path.clone(),
+            DiskState::Unknown,
+            Vec::new(),
+        );
+        assert!(
+            matches!(fx.as_slice(), [Effect::WriteFile { path, .. }] if path.as_str() == "b.txt")
+        );
 
         let disk = DiskState::Known {
             mtime: core::time::Duration::ZERO,
             size: 3,
         };
-        let (ed, fx) = written(ed, id, "b.txt", Ok(disk), Vec::new());
+        let (ed, fx) = written(ed, id, path.clone(), Ok(disk), Vec::new());
         assert_eq!(fx, [] as [Effect; 0]);
         assert_eq!(
             *ed.buffer().backing(),
@@ -375,7 +378,7 @@ mod tests {
     }
 
     /// The `StatDisk` that `write_file` requests for `input`.
-    fn stat_for_write(ed: Editor, input: &str) -> (Editor, StatTarget, String) {
+    fn stat_for_write(ed: Editor, input: &str) -> (Editor, StatTarget, FilePath) {
         let (ed, fx) = write_file(ed, input, Vec::new());
         let [Effect::StatDisk { target, path }] = fx.as_slice() else {
             panic!("expected StatDisk, got {fx:?}");
@@ -385,18 +388,18 @@ mod tests {
 
     #[test]
     fn write_file_to_existing_unvisited_file_asks() {
-        let ed = file_buffer(editor(), b"abc", Eol::Lf);
+        let ed = file_buffer(Editor::default(), b"abc", Eol::Lf);
         let id = ed.window().buffer;
         let (ed, target, path) = stat_for_write(ed, "other.txt");
         assert_eq!(target, StatTarget::SaveAs(id));
 
-        let (ed, fx) = disk_checked(ed, target, &path, known(9), Vec::new());
+        let (ed, fx) = disk_checked(ed, target, path, known(9), Vec::new());
         assert_eq!(fx, [] as [Effect; 0]);
         assert!(matches!(
             ed.mode(),
             crate::editor::Mode::Confirm { kind, .. } if *kind == Confirm::OverwriteFile {
                 id,
-                path: "other.txt".to_owned()
+                path: FilePath::resolve("", "other.txt")
             }
         ));
         assert_eq!(ed.message(), "File other.txt exists; overwrite? (y or n)");
@@ -404,27 +407,29 @@ mod tests {
 
     #[test]
     fn write_file_to_missing_path_writes() {
-        let ed = file_buffer(editor(), b"abc", Eol::Lf);
+        let ed = file_buffer(Editor::default(), b"abc", Eol::Lf);
         let (ed, target, path) = stat_for_write(ed, "other.txt");
-        let (_, fx) = disk_checked(ed, target, &path, DiskState::Unknown, Vec::new());
-        assert!(matches!(fx.as_slice(), [Effect::WriteFile { path, .. }] if path == "other.txt"));
+        let (_, fx) = disk_checked(ed, target, path, DiskState::Unknown, Vec::new());
+        assert!(
+            matches!(fx.as_slice(), [Effect::WriteFile { path, .. }] if path.as_str() == "other.txt")
+        );
     }
 
     #[test]
     fn write_file_to_own_path_uses_save_check() {
         // The buffer's file is f.txt with recorded state Known(3).
-        let ed = file_buffer(editor(), b"abc", Eol::Lf).with_current_buffer(|b| {
+        let ed = file_buffer(Editor::default(), b"abc", Eol::Lf).with_current_buffer(|b| {
             b.set_backing(Backing::file(FilePath::resolve("", "f.txt"), known(3)))
         });
         let (ed, target, path) = stat_for_write(ed, "f.txt");
 
         // Unchanged on disk: written without asking.
-        let (same, fx) = disk_checked(ed.clone(), target, &path, known(3), Vec::new());
+        let (same, fx) = disk_checked(ed.clone(), target, path.clone(), known(3), Vec::new());
         assert!(matches!(fx.as_slice(), [Effect::WriteFile { .. }]));
         assert!(matches!(same.mode(), crate::editor::Mode::Normal { .. }));
 
         // Changed on disk: the external-change question, not the overwrite one.
-        let (changed, fx) = disk_checked(ed, target, &path, known(4), Vec::new());
+        let (changed, fx) = disk_checked(ed, target, path, known(4), Vec::new());
         assert_eq!(fx, [] as [Effect; 0]);
         assert!(matches!(
             changed.mode(),
@@ -437,20 +442,15 @@ mod tests {
 
     #[test]
     fn overwrite_confirmation_yes_writes_to_the_asked_path() {
-        let ed = file_buffer(editor(), b"abc", Eol::Lf);
+        let ed = file_buffer(Editor::default(), b"abc", Eol::Lf);
         let id = ed.window().buffer;
+        let path = FilePath::resolve("", "other.txt");
         let question = Confirm::OverwriteFile {
             id,
-            path: "other.txt".to_owned(),
+            path: path.clone(),
         };
         let (ed, fx) = confirmed(ed, question, Vec::new());
-        assert_eq!(
-            fx,
-            vec![Effect::WriteFile {
-                id,
-                path: "other.txt".to_owned(),
-            }]
-        );
+        assert_eq!(fx, vec![Effect::WriteFile { id, path }]);
         // Only `written` moves the buffer (I-36).
         assert_eq!(ed.buffer().name(), "f.txt");
     }
@@ -458,12 +458,12 @@ mod tests {
     #[test]
     fn save_of_missing_opened_file_asks_when_created_externally_and_writes_when_missing() {
         // Opened as missing (Unknown); asks if the file exists by save time, otherwise writes.
-        let ed = file_buffer(editor(), b"abc", Eol::Lf);
+        let ed = file_buffer(Editor::default(), b"abc", Eol::Lf);
         let id = ed.window().buffer;
         let (asked, fx) = disk_checked(
             ed.clone(),
             StatTarget::Save(id),
-            "f.txt",
+            FilePath::resolve("", "f.txt"),
             known(5),
             Vec::new(),
         );
@@ -479,7 +479,7 @@ mod tests {
         let (_, fx) = disk_checked(
             ed,
             StatTarget::Save(id),
-            "f.txt",
+            FilePath::resolve("", "f.txt"),
             DiskState::Unknown,
             Vec::new(),
         );

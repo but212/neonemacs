@@ -1,21 +1,17 @@
 //! Reads `init.lua` from the config directory and builds the configured editor (U2).
 //!
 //! The file is classified once, in `read_init` (I-55). `configure` then applies it whole or not at
-//! all (I-54): a Lua state cannot be rolled back, so a failed run is thrown away and the bundled
-//! state is built again.
+//! all (I-54). A failed candidate is discarded. Only startup builds a bundled fallback.
 
 use crate::core::Buffer;
 use crate::core::Config;
 use crate::core::Editor;
-use crate::core::effect::InitLoad;
 use crate::core::record_init_error;
-use crate::shell::{lua, run_source};
+use crate::shell::{RecoveryPolicy, lua, run_source};
 use mlua::Lua;
-use std::env;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// What was found at the `init.lua` path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,12 +25,11 @@ pub enum InitSource {
     Loaded(String),
 }
 
-/// Reads `init.lua` from the path that `xdg` and `home` give. Only a missing file is `Absent`.
-fn read_init(xdg: Option<&OsStr>, home: Option<&Path>) -> InitSource {
-    let Some(path) = crate::shell::xdg_path(xdg, home, &[".config"], "init.lua") else {
+fn read_init_path(path: Option<&Path>) -> InitSource {
+    let Some(path) = path else {
         return InitSource::Absent;
     };
-    match fs::read(&path) {
+    match fs::read(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => InitSource::Absent,
         Err(e) => InitSource::Unreadable {
             reason: format!("cannot read {}: {e}", path.display()),
@@ -51,19 +46,19 @@ fn read_init(xdg: Option<&OsStr>, home: Option<&Path>) -> InitSource {
 /// Reads `init.lua` from the path that the environment gives.
 #[must_use]
 pub fn init_source() -> InitSource {
-    let xdg = env::var_os("XDG_CONFIG_HOME");
-    let home = crate::shell::home_dir();
-    read_init(xdg.as_deref(), home.as_deref())
+    read_init_path(
+        crate::shell::xdg_env_path("XDG_CONFIG_HOME", &[".config"], "init.lua").as_deref(),
+    )
 }
 
 /// The editor and Lua state with only the bundled scripts applied.
-fn bundled(cwd: PathBuf) -> mlua::Result<(Editor, Lua)> {
+fn bundled(cwd: &Path, probe: &RecoveryPolicy) -> mlua::Result<(Editor, Lua)> {
     let cwd = cwd
-        .into_os_string()
-        .into_string()
-        .map_err(|_| mlua::Error::external("working directory path is not valid UTF-8"))?;
+        .to_str()
+        .ok_or_else(|| mlua::Error::external("working directory path is not valid UTF-8"))?
+        .to_owned();
     let lua = lua::new_state()?;
-    let ed = lua::bootstrap(Editor::new(Config::default()).with_cwd(cwd), &lua);
+    let ed = lua::bootstrap(Editor::new(Config::default()).with_cwd(cwd), &lua, probe);
     Ok((ed, lua))
 }
 
@@ -95,7 +90,7 @@ fn located(e: &mlua::Error) -> String {
 /// Gives the scratch buffer the configured `default-eol`. It exists before `init.lua` runs.
 /// A scratch buffer that `init.lua` edited keeps the line ending the edits left.
 fn scratch_takes_default_eol(ed: Editor) -> Editor {
-    let eol = ed.config().default_eol;
+    let eol = ed.config().default_eol();
     let scratch = ed
         .buffers()
         .iter()
@@ -107,58 +102,76 @@ fn scratch_takes_default_eol(ed: Editor) -> Editor {
     }
 }
 
-/// Builds the editor for `source`, with the Lua state that holds its commands.
-///
-/// The settings are the bundled scripts plus all of `init.lua`, or the bundled scripts alone: a
-/// source that fails leaves no trace in the result (I-54).
-///
-/// # Errors
-/// Returns `mlua::Error` if a Lua state cannot be created.
-pub fn configure(cwd: PathBuf, source: InitSource) -> mlua::Result<(Editor, Lua, InitLoad)> {
-    let (ed, lua) = bundled(cwd.clone())?;
-    let text = match source {
-        InitSource::Absent => return Ok((ed, lua, InitLoad::Absent)),
-        InitSource::Unreadable { reason } => return Ok((ed, lua, InitLoad::Rejected(reason))),
-        InitSource::Loaded(text) => text,
-    };
-    let (ed, result) = run_source(ed, &lua, "=init.lua", &text);
-    match result {
-        Ok(()) => Ok((scratch_takes_default_eol(ed), lua, InitLoad::Applied)),
-        Err(e) => {
-            let (ed, lua) = bundled(cwd)?;
-            Ok((ed, lua, InitLoad::Rejected(located(&e))))
+#[derive(Debug)]
+pub enum ConfigureError {
+    Bootstrap(mlua::Error),
+    Rejected(String),
+}
+
+impl ConfigureError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Bootstrap(error) => error.to_string(),
+            Self::Rejected(reason) => reason,
         }
     }
+}
+
+/// Builds an isolated candidate. A rejected source returns its diagnostic, not a fallback (I-54).
+pub fn configure(
+    cwd: &Path,
+    source: InitSource,
+    probe: &RecoveryPolicy,
+) -> Result<(Editor, Lua), ConfigureError> {
+    let text = match source {
+        InitSource::Unreadable { reason } => return Err(ConfigureError::Rejected(reason)),
+        InitSource::Absent => return bundled(cwd, probe).map_err(ConfigureError::Bootstrap),
+        InitSource::Loaded(text) => text,
+    };
+    let (ed, lua) = bundled(cwd, probe).map_err(ConfigureError::Bootstrap)?;
+    let (ed, result) = run_source(ed, &lua, "=init.lua", &text, probe);
+    result.map_err(|e| ConfigureError::Rejected(located(&e)))?;
+    Ok((scratch_takes_default_eol(ed), lua))
 }
 
 /// Builds the editor a session starts with. A rejected `init.lua` is logged and echoed (I-55).
 ///
 /// # Errors
 /// Returns `mlua::Error` if a Lua state cannot be created.
-pub fn start(cwd: PathBuf, source: InitSource) -> mlua::Result<(Editor, Lua)> {
-    let (ed, lua, load) = configure(cwd, source)?;
-    let ed = match load {
-        InitLoad::Rejected(text) => record_init_error(ed, &text),
-        InitLoad::Absent | InitLoad::Applied | InitLoad::Ignored => ed,
-    };
-    Ok((ed, lua))
+pub fn start(
+    cwd: &Path,
+    source: InitSource,
+    probe: &RecoveryPolicy,
+) -> mlua::Result<(Editor, Lua)> {
+    match configure(cwd, source, probe) {
+        Ok(candidate) => Ok(candidate),
+        Err(ConfigureError::Bootstrap(error)) => Err(error),
+        Err(ConfigureError::Rejected(reason)) => {
+            let (ed, lua) = bundled(cwd, probe)?;
+            Ok((record_init_error(ed, &reason), lua))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::Eol;
-    use crate::core::parse_key_seq;
+    use std::ffi::OsStr;
 
-    fn loaded(src: &str) -> (Editor, Lua, InitLoad) {
-        configure(PathBuf::new(), InitSource::Loaded(src.to_owned())).unwrap()
+    fn read_init(xdg: Option<&OsStr>, home: Option<&Path>) -> InitSource {
+        read_init_path(crate::shell::xdg_path(xdg, home, &[".config"], "init.lua").as_deref())
     }
 
-    fn bound(ed: &Editor, keys: &str) -> Option<String> {
-        ed.keymap()
-            .lookup(&parse_key_seq(keys).unwrap())
-            .map(str::to_owned)
+    fn loaded(src: &str) -> Result<(Editor, Lua), ConfigureError> {
+        configure(
+            Path::new(""),
+            InitSource::Loaded(src.to_owned()),
+            &RecoveryPolicy::Disabled,
+        )
     }
+
+    use crate::shell::test_helpers::bound;
 
     #[test]
     fn only_a_missing_file_is_absent() {
@@ -197,16 +210,15 @@ mod tests {
 
     #[test]
     fn a_source_applies_whole() {
-        let (ed, _, load) = loaded("set(\"fill-column\", 85)\nbind(\"C-x 9\", \"forward-char\")");
-        assert_eq!(load, InitLoad::Applied);
-        assert_eq!(ed.config().fill_column, 85);
+        let (ed, _) =
+            loaded("set(\"fill-column\", 85)\nbind(\"C-x 9\", \"forward-char\")").unwrap();
+        assert_eq!(ed.config().fill_column(), 85);
         assert_eq!(bound(&ed, "C-x 9").as_deref(), Some("forward-char"));
         assert_eq!(ed.message(), "");
     }
 
     fn first_line_of_rejection(src: &str) -> String {
-        let (_, _, load) = loaded(src);
-        let InitLoad::Rejected(text) = load else {
+        let Err(ConfigureError::Rejected(text)) = loaded(src) else {
             panic!("{src} must be rejected");
         };
         text.lines().next().unwrap_or_default().to_owned()
@@ -232,43 +244,50 @@ mod tests {
     #[test]
     fn a_failing_source_applies_nothing() {
         // I-54: the statements before the error are not kept.
-        let (ed, lua, load) = loaded(
-            "set(\"fill-column\", 85)\nbind(\"C-x 9\", \"forward-char\")\n\
-             command(\"mine\", function() end)\nerror(\"boom\")",
-        );
-        let InitLoad::Rejected(text) = load else {
-            panic!("a runtime error must be rejected");
+        let script = "set(\"fill-column\", 85)\nbind(\"C-x 9\", \"forward-char\")\n\
+                      command(\"mine\", function() end)\nerror(\"boom\")";
+        let Err(ConfigureError::Rejected(text)) = loaded(script) else {
+            panic!("a runtime error must be rejected without a candidate");
         };
         assert!(text.contains("init.lua:4:"), "{text}");
         assert!(text.contains("boom"), "{text}");
-        assert_eq!(ed.config().fill_column, 70);
+        let (ed, lua) = start(
+            Path::new(""),
+            InitSource::Loaded(script.to_owned()),
+            &RecoveryPolicy::Disabled,
+        )
+        .unwrap();
+        assert_eq!(ed.config().fill_column(), 70);
         assert_eq!(bound(&ed, "C-x 9"), None);
         assert!(lua::call_lua(&lua, "mine").is_err());
         // The bundled scripts are still there.
         assert_eq!(bound(&ed, "C-x 2").as_deref(), Some("split-window-below"));
 
-        let (ed, _, load) = loaded("set(\"fill-column\", 85)\nfunction bad_syntax(");
-        assert!(matches!(load, InitLoad::Rejected(text) if text.contains("init.lua:2:")));
-        assert_eq!(ed.config().fill_column, 70);
+        let syntax_error = loaded("set(\"fill-column\", 85)\nfunction bad_syntax(");
+        assert!(
+            matches!(syntax_error, Err(ConfigureError::Rejected(text)) if text.contains("init.lua:2:"))
+        );
     }
 
     #[test]
     fn an_absent_or_unreadable_source_gives_the_bundled_settings() {
-        let (ed, _, load) = configure(PathBuf::new(), InitSource::Absent).unwrap();
-        assert_eq!(load, InitLoad::Absent);
+        let (ed, _) =
+            configure(Path::new(""), InitSource::Absent, &RecoveryPolicy::Disabled).unwrap();
         assert_eq!(bound(&ed, "C-x 2").as_deref(), Some("split-window-below"));
 
         let source = InitSource::Unreadable {
             reason: "cannot read x".to_owned(),
         };
-        let (ed, _, load) = configure(PathBuf::new(), source).unwrap();
-        assert_eq!(load, InitLoad::Rejected("cannot read x".to_owned()));
+        assert!(
+            matches!(configure(Path::new(""), source.clone(), &RecoveryPolicy::Disabled), Err(ConfigureError::Rejected(reason)) if reason == "cannot read x")
+        );
+        let (ed, _) = start(Path::new(""), source, &RecoveryPolicy::Disabled).unwrap();
         assert_eq!(bound(&ed, "C-x 2").as_deref(), Some("split-window-below"));
     }
 
     #[test]
     fn default_eol_reaches_the_scratch_buffer() {
-        let (ed, _, _) = loaded("set(\"default-eol\", \"crlf\")");
+        let (ed, _) = loaded("set(\"default-eol\", \"crlf\")").unwrap();
         assert_eq!(ed.buffer().name(), "*scratch*");
         assert_eq!(ed.buffer().eol(), Eol::Crlf);
         assert!(!ed.buffer().modified());
@@ -276,8 +295,7 @@ mod tests {
 
     #[test]
     fn default_eol_does_not_undo_an_eol_that_init_set_on_scratch() {
-        let (ed, _, load) = loaded("run(\"toggle-eol\")");
-        assert_eq!(load, InitLoad::Applied);
+        let (ed, _) = loaded("run(\"toggle-eol\")").unwrap();
         assert_eq!(ed.buffer().eol(), Eol::Crlf);
     }
 
@@ -285,8 +303,10 @@ mod tests {
     fn file_and_process_libraries_are_not_reachable_from_init() {
         // I-57
         for src in ["io.open(\"x\")", "os.execute(\"x\")", "dofile(\"x\")"] {
-            let (_, _, load) = loaded(src);
-            assert!(matches!(load, InitLoad::Rejected(_)), "{src}");
+            assert!(
+                matches!(loaded(src), Err(ConfigureError::Rejected(_))),
+                "{src}"
+            );
         }
     }
 
@@ -294,23 +314,27 @@ mod tests {
     fn start_logs_a_rejected_init_and_stays_silent_otherwise() {
         // I-55
         let rejected = InitSource::Loaded("local x = 1\nerror(\"boom\")".to_owned());
-        let (ed, _) = start(PathBuf::new(), rejected).unwrap();
+        let (ed, _) = start(Path::new(""), rejected, &RecoveryPolicy::Disabled).unwrap();
         assert!(ed.message().starts_with("init.lua: "), "{}", ed.message());
         assert!(ed.message().contains("init.lua:2:"), "{}", ed.message());
         assert!(!ed.message().contains('\n'));
         let log = ed.buffers().find_by_name("*init-log*").unwrap();
-        let log = String::from_utf8(crate::test_support::doc_bytes(log.text())).unwrap();
+        let log = String::from_utf8(crate::core::doc_range_bytes(
+            log.text(),
+            0..log.text().total_bytes(),
+        ))
+        .unwrap();
         assert!(log.contains("init.lua:2:") && log.contains("boom"), "{log}");
         assert_eq!(ed.buffer().name(), "*scratch*");
 
         let unreadable = InitSource::Unreadable {
             reason: "cannot read x".to_owned(),
         };
-        let (ed, _) = start(PathBuf::new(), unreadable).unwrap();
+        let (ed, _) = start(Path::new(""), unreadable, &RecoveryPolicy::Disabled).unwrap();
         assert_eq!(ed.message(), "init.lua: cannot read x");
 
         for quiet in [InitSource::Absent, InitSource::Loaded(String::new())] {
-            let (ed, _) = start(PathBuf::new(), quiet).unwrap();
+            let (ed, _) = start(Path::new(""), quiet, &RecoveryPolicy::Disabled).unwrap();
             assert_eq!(ed.message(), "");
             assert!(ed.buffers().find_by_name("*init-log*").is_none());
         }

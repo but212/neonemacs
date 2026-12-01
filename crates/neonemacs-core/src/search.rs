@@ -50,6 +50,28 @@ enum Node {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pattern {
     nodes: Vec<Node>,
+    repetition: Repetition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repetition {
+    None,
+    Single(usize),
+    Multiple,
+}
+
+impl Repetition {
+    fn of(nodes: &[Node]) -> Self {
+        let mut stars = nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| matches!(n, Node::Atom { star: true, .. }).then_some(i));
+        match (stars.next(), stars.next()) {
+            (None, _) => Self::None,
+            (Some(i), None) => Self::Single(i),
+            (Some(_), Some(_)) => Self::Multiple,
+        }
+    }
 }
 
 fn lower(c: char) -> char {
@@ -98,6 +120,7 @@ impl Pattern {
                     star: false,
                 })
                 .collect(),
+            repetition: Repetition::None,
         }
     }
 
@@ -131,7 +154,21 @@ impl Pattern {
                 }),
             }
         }
-        Ok(Self { nodes })
+        // X*X* accepts the same spans as X*, and .*X* accepts the same spans as .*
+        // because every class excludes newlines. dedup_by passes the later node first.
+        nodes.dedup_by(|later, earlier| {
+            matches!(later, Node::Atom { star: true, .. })
+                && (later == earlier
+                    || matches!(
+                        earlier,
+                        Node::Atom {
+                            class: Class::Any,
+                            star: true
+                        }
+                    ))
+        });
+        let repetition = Repetition::of(&nodes);
+        Ok(Self { nodes, repetition })
     }
 
     /// End of the match that starts at the unit boundary `pos`, if any.
@@ -140,7 +177,22 @@ impl Pattern {
         if !text.is_boundary(pos) {
             return None;
         }
-        run(&self.nodes, text, pos, fold)
+        self.matcher(text, fold)(0, pos)
+    }
+
+    // `skip` is one only when the caller has already consumed the first, unstarred atom.
+    fn matcher(&self, text: &Doc, fold: bool) -> impl FnMut(usize, usize) -> Option<usize> {
+        let mut repeating = repeating_matcher(text, fold);
+        move |skip, pos| {
+            let nodes = &self.nodes[skip..];
+            match self.repetition {
+                Repetition::None => run_greedy(nodes, text, pos, fold),
+                Repetition::Single(i) => run_single_star(nodes, i - skip, text, pos, fold),
+                Repetition::Multiple => run_greedy(nodes, text, pos, fold)
+                    .filter(|&end| match_cannot_extend(nodes, text, end, fold))
+                    .or_else(|| repeating(nodes, pos)),
+            }
+        }
     }
 }
 
@@ -167,52 +219,171 @@ fn parse_set(
         }
         items.push(SetItem::Char(c));
     }
-    Ok((Class::Set { negate, items }, chars))
+    // For ASCII lowercase, the set's uppercase check cannot hit and its lowercase
+    // check is identical to the literal's. Keep other classes' folding rules intact.
+    let class = match (negate, items.as_slice()) {
+        (false, [SetItem::Char(c)]) if c.is_ascii_lowercase() => Class::Lit(*c),
+        _ => Class::Set { negate, items },
+    };
+    Ok((class, chars))
 }
 
-/// Backtracking match of `nodes` at `pos`. Returns the end of the match.
-fn run(nodes: &[Node], text: &Doc, pos: usize, fold: bool) -> Option<usize> {
-    let Some((node, rest)) = nodes.split_first() else {
-        return Some(pos);
-    };
-    match node {
-        Node::Bol => {
-            let at_bol = pos == 0 || text.byte_at(pos - 1) == Some(b'\n');
-            at_bol.then(|| run(rest, text, pos, fold)).flatten()
-        }
-        Node::Eol => {
-            let at_eol = pos == text.total_bytes() || text.byte_at(pos) == Some(b'\n');
-            at_eol.then(|| run(rest, text, pos, fold)).flatten()
-        }
-        Node::Atom { class, star: false } => {
-            let (unit, n) = text.decode_at(pos)?;
-            class
-                .matches(unit_char(unit), fold)
-                .then(|| run(rest, text, pos + n, fold))
-                .flatten()
-        }
-        Node::Atom { class, star: true } => {
-            // Scan once, then walk unit boundaries back only as far as needed.
-            let mut end = pos;
-            let _ = text
-                .try_for_each_unit(pos..text.total_bytes(), |_, unit, n| {
-                    if !class.matches(unit_char(unit), fold) {
-                        return ControlFlow::Break(());
-                    }
-                    end += n;
-                    ControlFlow::Continue(())
-                })
-                .expect("regex starts at a unit boundary");
-            loop {
-                if let Some(hit) = run(rest, text, end, fold) {
-                    return Some(hit);
-                }
-                if end == pos {
+fn at_bol(text: &Doc, pos: usize) -> bool {
+    pos == 0 || text.byte_at(pos - 1) == Some(b'\n')
+}
+
+fn at_eol(text: &Doc, pos: usize) -> bool {
+    pos == text.total_bytes() || text.byte_at(pos) == Some(b'\n')
+}
+
+/// Any longer match must consume the unit at `end`, regardless of how its stars backtrack.
+fn match_cannot_extend(nodes: &[Node], text: &Doc, end: usize, fold: bool) -> bool {
+    at_eol(text, end)
+        || text.decode_at(end).is_some_and(|(unit, _)| {
+            let c = unit_char(unit);
+            !nodes
+                .iter()
+                .any(|node| matches!(node, Node::Atom { class, .. } if class.matches(c, fold)))
+        })
+}
+
+/// Tries each star at its maximum extent without backtracking. Exact for patterns without stars.
+fn run_greedy(nodes: &[Node], text: &Doc, mut pos: usize, fold: bool) -> Option<usize> {
+    for node in nodes {
+        match node {
+            Node::Bol if !at_bol(text, pos) => return None,
+            Node::Eol if !at_eol(text, pos) => return None,
+            Node::Bol | Node::Eol => {}
+            Node::Atom { class, star: true } => pos = star_end(class, text, pos, fold),
+            Node::Atom { class, star: false } => {
+                let (unit, len) = text.decode_at(pos)?;
+                if !class.matches(unit_char(unit), fold) {
                     return None;
                 }
-                end = text.prev_boundary(end);
+                pos += len;
             }
         }
+    }
+    Some(pos)
+}
+
+fn star_end(class: &Class, text: &Doc, start: usize, fold: bool) -> usize {
+    let mut end = start;
+    let _ = text
+        .try_for_each_unit(start..text.total_bytes(), |at, unit, len| {
+            if !class.matches(unit_char(unit), fold) {
+                return ControlFlow::Break(());
+            }
+            end = at + len;
+            ControlFlow::Continue(())
+        })
+        .expect("star starts at a unit boundary");
+    end
+}
+
+/// With only one star, try the fixed suffix from the greedy end backwards instead of
+/// keeping all partial suffix matches alive throughout a long run.
+fn run_single_star(
+    nodes: &[Node],
+    star: usize,
+    text: &Doc,
+    pos: usize,
+    fold: bool,
+) -> Option<usize> {
+    let start = run_greedy(&nodes[..star], text, pos, fold)?;
+    let Node::Atom { class, .. } = &nodes[star] else {
+        unreachable!("compiled star index points to an atom");
+    };
+    let mut end = star_end(class, text, start, fold);
+    let suffix = &nodes[star + 1..];
+    loop {
+        if let Some(hit) = run_greedy(suffix, text, end, fold) {
+            return Some(hit);
+        }
+        if end == start {
+            return None;
+        }
+        end = text.prev_boundary(end);
+    }
+}
+
+/// Sparse Thompson NFA matcher. Work buffers are allocated on first use and reused across
+/// candidates. Returns the end of the longest match starting at each candidate.
+fn repeating_matcher(text: &Doc, fold: bool) -> impl FnMut(&[Node], usize) -> Option<usize> {
+    let total = text.total_bytes();
+    let mut frontier = Vec::new();
+    let mut next = Vec::new();
+    let mut seen = Vec::new();
+    move |nodes: &[Node], pos| {
+        let (frontier, next, seen) = (&mut frontier, &mut next, &mut seen);
+        if seen.len() <= nodes.len() {
+            seen.resize(nodes.len() + 1, false);
+        }
+        // Epsilon closure already resets every seen bit it sets; only the frontier can remain.
+        frontier.clear();
+        let push_state = |states: &mut Vec<usize>, seen: &mut [bool], i: usize| {
+            if !seen[i] {
+                seen[i] = true;
+                states.push(i);
+            }
+        };
+        // Walk only reachable states, then keep just those that can consume a unit.
+        let close_frontier = |at, states: &mut Vec<usize>, seen: &mut [bool]| {
+            let mut i = 0;
+            while i < states.len() {
+                let state = states[i];
+                let advances = match nodes.get(state) {
+                    Some(Node::Bol) => at_bol(text, at),
+                    Some(Node::Eol) => at_eol(text, at),
+                    Some(Node::Atom { star, .. }) => *star,
+                    None => false,
+                };
+                if advances {
+                    push_state(states, seen, state + 1);
+                }
+                i += 1;
+            }
+            let accepted = seen[nodes.len()];
+            states.retain(|&i| {
+                seen[i] = false;
+                matches!(nodes.get(i), Some(Node::Atom { .. }))
+            });
+            accepted
+        };
+
+        push_state(frontier, seen, 0);
+        let mut last_accept = close_frontier(pos, frontier, seen).then_some(pos);
+        if frontier.is_empty() || pos >= total {
+            return last_accept;
+        }
+
+        let _ = text
+            .try_for_each_unit(pos..total, |unit_pos, unit, len| {
+                let c = unit_char(unit);
+                if c == '\n' {
+                    return ControlFlow::Break(());
+                }
+                for i in frontier.drain(..) {
+                    if let Node::Atom { class, star } = &nodes[i]
+                        && class.matches(c, fold)
+                    {
+                        push_state(next, seen, if *star { i } else { i + 1 });
+                    }
+                }
+                let at = unit_pos + len;
+                if close_frontier(at, next, seen) {
+                    last_accept = Some(at);
+                }
+                core::mem::swap(frontier, next);
+                if frontier.is_empty() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .expect("regex starts at a unit boundary");
+
+        last_accept
     }
 }
 
@@ -424,8 +595,9 @@ fn find_literal_backward(text: &Doc, needle: &[u8], from: usize) -> Option<(usiz
 }
 
 fn find_bol_forward(text: &Doc, pat: &Pattern, from: usize, fold: bool) -> Option<(usize, usize)> {
+    let mut matches = pat.matcher(text, fold);
     if from == 0
-        && let Some(end) = pat.match_at(text, 0, fold)
+        && let Some(end) = matches(0, 0)
     {
         return Some((0, end));
     }
@@ -437,7 +609,7 @@ fn find_bol_forward(text: &Doc, pat: &Pattern, from: usize, fold: bool) -> Optio
             for off in memchr::memchr_iter(b'\n', chunk) {
                 let cand = chunk_start + off + 1;
                 if cand >= from
-                    && let Some(end) = pat.match_at(text, cand, fold)
+                    && let Some(end) = matches(0, cand)
                 {
                     return ControlFlow::Break((cand, end));
                 }
@@ -453,6 +625,7 @@ fn find_bol_backward(text: &Doc, pat: &Pattern, from: usize, fold: bool) -> Opti
     if from == 0 {
         return None;
     }
+    let mut matches = pat.matcher(text, fold);
     // A newline at `from - 1` would start a match at `from`, so exclude it.
     let scan_end = text.floor_boundary(from - 1);
     let mut chunk_start = scan_end;
@@ -461,7 +634,7 @@ fn find_bol_backward(text: &Doc, pat: &Pattern, from: usize, fold: bool) -> Opti
             chunk_start -= chunk.len();
             for off in memchr::memrchr_iter(b'\n', chunk) {
                 let cand = chunk_start + off + 1;
-                if let Some(end) = pat.match_at(text, cand, fold) {
+                if let Some(end) = matches(0, cand) {
                     return ControlFlow::Break((cand, end));
                 }
             }
@@ -470,7 +643,7 @@ fn find_bol_backward(text: &Doc, pat: &Pattern, from: usize, fold: bool) -> Opti
         .expect("scan_end is a unit boundary");
     match flow {
         ControlFlow::Break(hit) => Some(hit),
-        ControlFlow::Continue(()) => pat.match_at(text, 0, fold).map(|end| (0, end)),
+        ControlFlow::Continue(()) => matches(0, 0).map(|end| (0, end)),
     }
 }
 
@@ -512,13 +685,14 @@ fn find_by_unit(
     fold: bool,
     reverse: bool,
 ) -> Option<(usize, usize)> {
+    let mut matches = pat.matcher(text, fold);
     let step = |pos, unit, len| {
         let end = match pat.nodes.split_first() {
-            Some((Node::Atom { class, star: false }, rest)) => class
+            Some((Node::Atom { class, star: false }, _)) => class
                 .matches(unit_char(unit), fold)
-                .then(|| run(rest, text, pos + len, fold))
+                .then(|| matches(1, pos + len))
                 .flatten(),
-            _ => run(&pat.nodes, text, pos, fold),
+            _ => matches(0, pos),
         };
         if let Some(end) = end {
             ControlFlow::Break((pos, end))
@@ -567,6 +741,32 @@ mod tests {
         Doc::from_bytes(s.as_bytes())
     }
 
+    fn slice_lengths(doc: &Doc, range: Range<usize>) -> Vec<usize> {
+        let mut lengths = Vec::new();
+        let _ = doc
+            .try_for_each_slice(range, |s| {
+                lengths.push(s.len());
+                ControlFlow::<()>::Continue(())
+            })
+            .unwrap();
+        lengths
+    }
+
+    fn text_with_seam(bytes: &[u8], seam: usize) -> Doc {
+        // Pad to place the seam at a physical slice boundary, then trim the padding.
+        let padding = MAX_SLICE_BYTES - seam;
+        let mut padded = alloc::vec![b' '; padding];
+        padded.extend_from_slice(bytes);
+        let doc = Doc::from_bytes(&padded)
+            .slice(padding..padded.len())
+            .unwrap();
+        assert_eq!(
+            slice_lengths(&doc, 0..bytes.len()),
+            [seam, bytes.len() - seam]
+        );
+        doc
+    }
+
     #[test]
     fn literal_fold() {
         let t = text("Hello hello");
@@ -581,13 +781,9 @@ mod tests {
 
     #[test]
     fn streamed_unit_candidates_match_reference_across_slices() {
-        use crate::DocBuilder;
-
-        let doc = DocBuilder::new()
-            .push_bytes(b"B\n\xC9")
-            .push_bytes("É".as_bytes())
-            .push_bytes(b"Ba\n")
-            .finish();
+        let doc = text_with_seam(b"B\n\xC9\xC3\x89Ba\n", 5);
+        let across = Pattern::regex("éB").unwrap();
+        assert_eq!(find_forward(&doc, &across, 0, true), Some((3, 6)));
         let total = doc.total_bytes();
         for query in ["", "éé", "éB", "[^a]a", "b*", "^b", "$", ".$"] {
             let pat = Pattern::regex(query).unwrap();
@@ -767,33 +963,54 @@ mod tests {
     }
 
     #[test]
-    fn backward_literal_carries_overlap_across_tiny_slices() {
-        use crate::DocBuilder;
-
+    fn backward_literal_matches_at_each_two_slice_seam() {
         let bytes = "zabcdefabcdef!";
-        let doc = [&b"za"[..], b"b", b"cde", b"fa", b"bc", b"d", b"ef!"]
-            .into_iter()
-            .fold(DocBuilder::new(), DocBuilder::push_bytes)
-            .finish();
         let needle = "abcdef";
         let pattern = Pattern::literal(needle);
-        for from in 0..=bytes.len() {
-            let expected = bytes
-                .match_indices(needle)
-                .filter(|&(start, _)| start < from)
-                .last()
-                .map(|(start, hit)| (start, start + hit.len()));
-            assert_eq!(find_backward(&doc, &pattern, from, false), expected);
+        for seam in 1..bytes.len() {
+            let doc = text_with_seam(bytes.as_bytes(), seam);
+            for from in 0..=bytes.len() {
+                let expected = bytes
+                    .match_indices(needle)
+                    .filter(|&(start, _)| start < from)
+                    .last()
+                    .map(|(start, hit)| (start, start + hit.len()));
+                assert_eq!(
+                    find_backward(&doc, &pattern, from, false),
+                    expected,
+                    "seam={seam}, from={from}"
+                );
+            }
         }
     }
 
     #[test]
-    fn medium_literal_search_on_fragmented_text() {
-        use crate::DocBuilder;
+    fn backward_literal_carries_overlap_across_three_slices() {
+        let start = MAX_SLICE_BYTES - 2;
+        let end = start + "abcdef".len();
+        let mut left = alloc::vec![b' '; MAX_SLICE_BYTES + 1];
+        left[start..].copy_from_slice(b"abc");
+        let mut right = alloc::vec![b' '; MAX_SLICE_BYTES];
+        right[..3].copy_from_slice(b"def");
+        let doc = crate::DocBuilder::new()
+            .push_bytes(&left)
+            .push_bytes(&right)
+            .finish();
+        assert_eq!(slice_lengths(&doc, start..end), [2, 1, 3]);
 
-        let block = [b'a'; 64];
-        let builder = (0..1024).fold(DocBuilder::new(), |b, _| b.push_bytes(&block));
-        let doc = builder.push_bytes(b"b").finish();
+        let pattern = Pattern::literal("abcdef");
+        assert_eq!(
+            find_backward(&doc, &pattern, start + 1, false),
+            Some((start, end))
+        );
+        assert_eq!(find_backward(&doc, &pattern, start, false), None);
+    }
+
+    #[test]
+    fn medium_literal_search_across_a_slice_boundary() {
+        let mut bytes = alloc::vec![b'a'; 4 * MAX_SLICE_BYTES];
+        bytes.push(b'b');
+        let doc = Doc::from_bytes(&bytes);
         let total = doc.total_bytes();
         let run = "a".repeat(MAX_LITERAL_OVERLAP_NEEDLE);
         let absent = Pattern::literal(&format!("{run}c"));
@@ -802,6 +1019,7 @@ mod tests {
 
         let present = Pattern::literal(&format!("{run}b"));
         let start = total - run.len() - 1;
+        assert_eq!(slice_lengths(&doc, start..total), [run.len(), 1]);
         assert_eq!(find_forward(&doc, &present, 0, false), Some((start, total)));
         assert_eq!(
             find_backward(&doc, &present, start + 1, false),
@@ -953,5 +1171,138 @@ mod tests {
             find_backward(&doc, &Pattern::literal("a\n"), bytes.len(), false),
             None
         );
+    }
+
+    #[test]
+    fn folded_literal_with_long_suffix_rejects_at_the_first_mismatch() {
+        let doc = Doc::from_bytes(&vec![b'a'; 1 << 18]);
+        let pat = Pattern::literal(&format!("Ab{}", "x".repeat(4094)));
+        assert_eq!(find_forward(&doc, &pat, 0, true), None);
+        assert_eq!(find_backward(&doc, &pat, doc.total_bytes(), true), None);
+    }
+
+    #[test]
+    fn single_star_uses_greedy_scan_for_a_dense_successful_suffix() {
+        let pat = Pattern::regex(&format!("^.*{}", "a".repeat(1024))).unwrap();
+        assert_eq!(pat.repetition, Repetition::Single(1));
+        let doc = Doc::from_bytes(&vec![b'a'; 1 << 20]);
+        assert_eq!(find_forward(&doc, &pat, 0, false), Some((0, 1 << 20)));
+    }
+
+    #[test]
+    fn dense_stars_accept_a_full_line_greedily() {
+        let pat = Pattern::regex(&format!("^{}$", "a*[ab]*".repeat(256))).unwrap();
+        let doc = Doc::from_bytes(&vec![b'a'; 1 << 16]);
+        let end = doc.total_bytes();
+        assert_eq!(pat.repetition, Repetition::Multiple);
+        assert_eq!(run_greedy(&pat.nodes, &doc, 0, false), Some(end));
+        assert_eq!(find_forward(&doc, &pat, 0, false), Some((0, end)));
+    }
+
+    #[test]
+    fn dense_stars_stop_greedily_before_an_unmatchable_separator() {
+        let pat = Pattern::regex(&format!("^{}", "a*[ab]*".repeat(128))).unwrap();
+        let mut bytes = vec![b'a'; 1 << 16];
+        let end = bytes.len();
+        bytes.push(b'!');
+        let doc = Doc::from_bytes(&bytes);
+        assert!(!at_eol(&doc, end));
+        assert!(match_cannot_extend(&pat.nodes, &doc, end, false));
+        assert_eq!(find_forward(&doc, &pat, 0, false), Some((0, end)));
+
+        let doc = text("aB");
+        let pat = Pattern::regex("^a*b*").unwrap();
+        assert!(match_cannot_extend(&pat.nodes, &doc, 1, false));
+        assert!(!match_cannot_extend(&pat.nodes, &doc, 1, true));
+    }
+
+    #[test]
+    fn multiple_stars_fall_back_when_greedy_consumption_cannot_match() {
+        let pat = Pattern::regex("^a*a[ab]*b$").unwrap();
+        let doc = text("aaab");
+        assert_eq!(run_greedy(&pat.nodes, &doc, 0, false), None);
+        assert_eq!(find_forward(&doc, &pat, 0, false), Some((0, 4)));
+    }
+
+    #[test]
+    fn regex_frontier_stays_sparse_before_a_long_fixed_suffix() {
+        let pat = Pattern::regex(&format!("a*.*{}", "b".repeat(4096))).unwrap();
+        let doc = Doc::from_bytes(&vec![b'a'; 1 << 20]);
+        assert_eq!(pat.match_at(&doc, 0, false), None);
+    }
+
+    #[test]
+    fn repeating_regex_search_reuses_sparse_frontier_across_mismatches() {
+        let suffix = "x".repeat(4096);
+        let prefix = "bbb\n".repeat(1 << 15);
+        let doc = text(&format!("{prefix}a{suffix}\n{prefix}"));
+        let expected = Some((prefix.len(), prefix.len() + 1 + suffix.len()));
+        for anchor in ["", "^"] {
+            let pat = Pattern::regex(&format!("{anchor}a*b*a{suffix}")).unwrap();
+            assert_eq!(pat.repetition, Repetition::Multiple);
+            assert_eq!(find_forward(&doc, &pat, 0, false), expected);
+            assert_eq!(
+                find_backward(&doc, &pat, doc.total_bytes(), false),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_identical_stars_compile_to_one_state() {
+        let pat = Pattern::regex(&format!("{}$", "a*".repeat(4096))).unwrap();
+        assert_eq!(pat.nodes, Pattern::regex("a*$").unwrap().nodes);
+        let doc = Doc::from_bytes(&vec![b'a'; 1 << 20]);
+        assert_eq!(find_forward(&doc, &pat, 0, false), Some((0, 1 << 20)));
+        assert!(Pattern::regex("a*a**").is_err());
+    }
+
+    #[test]
+    fn adjacent_equivalent_stars_compile_to_one_state() {
+        let pat = Pattern::regex(&format!("^{}$", "a*[a]*".repeat(128))).unwrap();
+        assert_eq!(pat.nodes, Pattern::regex("^a*$").unwrap().nodes);
+        let doc = Doc::from_bytes(&vec![b'a'; 1 << 20]);
+        for fold in [false, true] {
+            assert_eq!(find_forward(&doc, &pat, 0, fold), Some((0, 1 << 20)));
+        }
+        assert_eq!(
+            Pattern::regex("^[a]$")
+                .unwrap()
+                .match_at(&text("A"), 0, true),
+            Some(1)
+        );
+        // A singleton uppercase set can match via a Unicode uppercase mapping
+        // when the corresponding literal cannot match via lowercase.
+        let dotless_i = text("ı");
+        assert_eq!(
+            Pattern::regex("[I]").unwrap().match_at(&dotless_i, 0, true),
+            Some(2)
+        );
+        assert_eq!(
+            Pattern::regex("I").unwrap().match_at(&dotless_i, 0, true),
+            None
+        );
+    }
+
+    #[test]
+    fn wildcard_star_absorbs_following_star_states() {
+        let pat = Pattern::regex(&format!(".*{}", "a*b*".repeat(128))).unwrap();
+        // One consuming state bounds the frontier work per unit independently of the suffix.
+        assert_eq!(pat.nodes, Pattern::regex(".*").unwrap().nodes);
+        let doc = Doc::from_bytes(&vec![b'a'; 4 << 20]);
+        assert_eq!(pat.match_at(&doc, 0, false), Some(4 << 20));
+
+        let pat = Pattern::regex(".*a*b*x$").unwrap();
+        assert_eq!(pat.nodes, Pattern::regex(".*x$").unwrap().nodes);
+        assert_eq!(pat.match_at(&text("abx\na"), 0, false), Some(3));
+        assert_eq!(pat.match_at(&text("abxxa\nx"), 0, false), None);
+    }
+
+    #[test]
+    fn regex_pathological_star_backtracking_terminates_linearly() {
+        let pat = Pattern::regex("a*[ab]*a*[ab]*a*[ab]*a*[ab]*a*[ab]*b").unwrap();
+        let doc = Doc::from_bytes(b"a".repeat(40).as_slice());
+        assert_eq!(pat.match_at(&doc, 0, false), None);
+        assert_eq!(find_forward(&doc, &pat, 0, false), None);
     }
 }

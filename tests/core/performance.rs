@@ -5,7 +5,7 @@ use neonemacs::core::Config;
 use neonemacs::core::Doc;
 use neonemacs::core::Edit;
 use neonemacs::core::Editor;
-use neonemacs_core::{line_to_offset, offset_to_line};
+use neonemacs_core::{Setting, Value};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -57,7 +57,7 @@ fn large_file_nth_line_start_and_line_navigation_latency() {
     // In release mode or even debug mode with SIMD slice searching, scanning 50,000 lines is near-instant (< 30ms).
     // With byte-at-a-time loop calling byte_at() millions of times with bounds checking and branches, it degrades drastically.
     let start = Instant::now();
-    let pos_80k = line_to_offset(&text, 79_999).unwrap();
+    let pos_80k = text.line_to_offset(79_999).unwrap();
     let elapsed_nth = start.elapsed();
 
     // Since we inserted 1 line at 50,000, line 80,000 is original line (80,000 - 2) + inserted line len
@@ -65,9 +65,9 @@ fn large_file_nth_line_start_and_line_navigation_latency() {
     assert_eq!(pos_80k, expected_pos_80k);
 
     let start = Instant::now();
-    let line_idx = offset_to_line(&text, pos_80k).unwrap();
-    let lstart = line_to_offset(&text, line_idx).unwrap();
-    let lend = line_to_offset(&text, line_idx + 1).unwrap() - 1;
+    let line_idx = text.offset_to_line(pos_80k).unwrap();
+    let lstart = text.line_to_offset(line_idx).unwrap();
+    let lend = text.line_to_offset(line_idx + 1).unwrap() - 1;
     let elapsed_single = start.elapsed();
 
     assert_eq!(lstart, pos_80k);
@@ -87,7 +87,7 @@ fn large_file_nth_line_start_and_line_navigation_latency() {
 #[test]
 fn lua_comment_dwim_100_lines_on_32mb_buffer_is_fast() {
     let lua = neonemacs::shell::lua::new_state().unwrap();
-    let ed = neonemacs::shell::lua::bootstrap(Editor::new(Config::default()), &lua);
+    let ed = crate::common::bootstrap(Editor::new(Config::default()), &lua);
 
     // Create 32MB buffer with ~100 lines at start
     let mut data = Vec::with_capacity(32 * 1024 * 1024);
@@ -106,7 +106,7 @@ fn lua_comment_dwim_100_lines_on_32mb_buffer_is_fast() {
     let ed = ed.with_window(|w| neonemacs::core::Window { point: 0, ..w });
 
     let start = Instant::now();
-    let ed = neonemacs::shell::handle(
+    let ed = crate::common::handle(
         ed,
         Some(&lua),
         neonemacs::core::effect::Event::Run("comment-dwim".to_owned()),
@@ -126,10 +126,9 @@ fn lua_comment_dwim_100_lines_on_32mb_buffer_is_fast() {
 
 #[test]
 fn oversized_closed_undo_group_is_evicted_on_boundary() {
-    let config = Config {
-        undo_limit: 4096,
-        ..Config::default()
-    };
+    let config = Config::default()
+        .set(Setting::UndoLimit, Value::Int(4096))
+        .unwrap();
     let ed = Editor::new(config);
     let large = vec![b'a'; 16 * 1024];
     let (ed, id) = ed.add_buffer("undo-limit", Doc::from_bytes(&large), Backing::None);
@@ -138,7 +137,7 @@ fn oversized_closed_undo_group_is_evicted_on_boundary() {
     let (ed, _) = ed.apply(Edit::delete(0, 8192));
     let ed = ed.end_command();
 
-    let ed = neonemacs::shell::handle(
+    let ed = crate::common::handle(
         ed,
         None,
         neonemacs::core::effect::Event::Run("undo".to_owned()),
@@ -158,10 +157,12 @@ fn ultra_long_single_line_scroll_and_frame_stay_bounded() {
     // 1. Near line start: must not copy or highlight the 10MB tail.
     let ed = ed.move_point(200);
     let start = Instant::now();
-    let ed = neonemacs::core::render::scroll(ed, 120, 40);
-    let frame = neonemacs::shell::render::frame(&ed, 120, 40);
+    let (ed, windows) = neonemacs::core::render::scroll_with_areas(ed, 120, 40);
+    let mut grid = Vec::new();
+    let cursor = neonemacs::shell::render::render_windows_into(&ed, 120, 40, windows, &mut grid);
     let elapsed_head = start.elapsed();
-    assert_ne!(frame.row_count(), 0);
+    assert_eq!(grid.len(), 120 * 40);
+    assert!(cursor.0 < 120 && cursor.1 < 40);
     assert!(
         elapsed_head < Duration::from_millis(60),
         "scroll + frame near start of 10MB single line took {elapsed_head:?} (expected < 60ms)"
@@ -170,10 +171,11 @@ fn ultra_long_single_line_scroll_and_frame_stay_bounded() {
     // 2. Scrolled 5MB horizontally into the 10MB single line: must skip off-screen glyph allocations.
     let ed = ed.move_point(size / 2);
     let start = Instant::now();
-    let ed = neonemacs::core::render::scroll(ed, 120, 40);
-    let frame = neonemacs::shell::render::frame(&ed, 120, 40);
+    let (ed, windows) = neonemacs::core::render::scroll_with_areas(ed, 120, 40);
+    let cursor = neonemacs::shell::render::render_windows_into(&ed, 120, 40, windows, &mut grid);
     let elapsed_mid = start.elapsed();
-    assert_ne!(frame.row_count(), 0);
+    assert_eq!(grid.len(), 120 * 40);
+    assert!(cursor.0 < 120 && cursor.1 < 40);
     assert!(
         elapsed_mid < Duration::from_millis(150),
         "scroll + frame at 5MB offset of 10MB single line took {elapsed_mid:?} (expected < 150ms)"
@@ -190,9 +192,9 @@ fn large_eol_stream_decoder_is_simd_chunked() {
     let start = Instant::now();
     let mut decoder = neonemacs::core::EolStreamDecoder::new();
     for chunk in raw.chunks(64 * 1024) {
-        decoder = decoder.push_chunk(chunk);
+        decoder = decoder.try_push_chunk(chunk).unwrap();
     }
-    let (doc, eol) = decoder.finish();
+    let (doc, eol) = decoder.try_finish().unwrap();
     let elapsed_decode = start.elapsed();
     assert_eq!(eol, Some(neonemacs::core::Eol::Crlf));
     assert_eq!(doc.total_bytes(), (line.len() - 1) * 200_000);

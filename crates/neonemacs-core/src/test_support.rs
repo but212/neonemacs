@@ -19,12 +19,6 @@ fn no_effects(ed: Editor, fx: Effects) -> Editor {
     ed
 }
 
-/// A fresh editor with the default configuration.
-#[must_use]
-pub fn editor() -> Editor {
-    Editor::new(Config::default())
-}
-
 /// Handles a key.
 ///
 /// # Panics
@@ -49,9 +43,6 @@ pub fn keys(mut ed: Editor, s: &str) -> Editor {
     ed
 }
 
-/// Presses each key of `s` like `keys`, and returns the effects the keys caused instead of
-/// refusing them.
-///
 /// Types `s` as plain characters. A newline is RET.
 ///
 /// # Panics
@@ -86,48 +77,23 @@ pub fn run_command(ed: Editor, run: impl FnOnce(Editor, Effects) -> (Editor, Eff
     no_effects(ed, fx)
 }
 
-/// Streams all bytes of `doc` into a `Vec<u8>` for test assertions.
-#[must_use]
-pub fn doc_bytes(doc: &Doc) -> Vec<u8> {
-    crate::doc_range_bytes(doc, 0..doc.total_bytes())
-}
-
-/// Streams `doc` with `eol` conversion into a `Vec<u8>` for test assertions.
-#[must_use]
-pub(crate) fn doc_encode_eol(doc: &Doc, eol: Eol) -> Vec<u8> {
-    let mut out = Vec::with_capacity(doc.total_bytes());
-    let _ = doc.try_for_each_slice(0..doc.total_bytes(), |chunk| {
-        match eol {
-            Eol::Lf => out.extend_from_slice(chunk),
-            Eol::Crlf => {
-                let mut last = 0;
-                for i in memchr::memchr_iter(b'\n', chunk) {
-                    out.extend_from_slice(&chunk[last..i]);
-                    out.extend_from_slice(b"\r\n");
-                    last = i + 1;
-                }
-                out.extend_from_slice(&chunk[last..]);
-            }
-        }
-        core::ops::ControlFlow::<()>::Continue(())
-    });
-    out
-}
-
 /// The text of the selected buffer.
 #[must_use]
 pub fn text(ed: &Editor) -> String {
-    String::from_utf8_lossy(&doc_bytes(ed.buffer().text())).into_owned()
+    let doc = ed.buffer().text();
+    let bytes = crate::doc_range_bytes(doc, 0..doc.total_bytes());
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Point of the selected window.
+/// Creates a default editor whose current buffer holds `s`.
 #[must_use]
-pub fn point(ed: &Editor) -> usize {
-    ed.window().point
+pub fn editor_with(s: &str) -> Editor {
+    Editor::new(Config::default())
+        .with_current_buffer(|b| b.with_text(Doc::from_bytes(s.as_bytes())))
 }
 
 /// Replaces the selected buffer with an unmodified file-backed buffer holding `bytes`.
-pub(crate) fn file_buffer(ed: Editor, bytes: &[u8], eol: Eol) -> Editor {
+pub fn file_buffer(ed: Editor, bytes: &[u8], eol: Eol) -> Editor {
     ed.with_current_buffer(|b| {
         b.with_text(Doc::from_bytes(bytes))
             .set_name("f.txt")
@@ -141,18 +107,17 @@ pub(crate) fn file_buffer(ed: Editor, bytes: &[u8], eol: Eol) -> Editor {
 }
 
 /// The bytes that saving buffer `id` would write.
-pub(crate) fn saved_bytes(ed: &Editor, id: BufferId) -> Vec<u8> {
+pub fn saved_bytes(ed: &Editor, id: BufferId) -> Vec<u8> {
     let fx = crate::commands::file::write_buffer(ed, id, Vec::new());
     let Effect::WriteFile { id: write_id, .. } = &fx[0] else {
         panic!("expected WriteFile");
     };
     let buf = ed.buffer_by_id(*write_id);
-    doc_encode_eol(buf.text(), buf.eol())
-}
-
-pub(crate) fn known(size: u64) -> DiskState {
-    DiskState::Known {
-        mtime: core::time::Duration::ZERO,
-        size,
-    }
+    let doc = buf.text();
+    let mut out = Vec::with_capacity(doc.total_bytes());
+    let Ok(()) = crate::eol::encode_doc_eol::<core::convert::Infallible>(doc, buf.eol(), |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    });
+    out
 }

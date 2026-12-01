@@ -2,9 +2,6 @@
 
 use crate::Doc;
 use crate::eol::Eol;
-#[cfg(test)]
-use crate::eol::EolStreamDecoder;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -20,7 +17,7 @@ pub enum DiskState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilePath(String);
 
-fn is_sep(b: u8) -> bool {
+const fn is_sep(b: u8) -> bool {
     b == b'/' || b == b'\\'
 }
 
@@ -79,19 +76,21 @@ impl FilePath {
         let (in_prefix, in_root, in_rest) = split_prefix(input);
 
         let (prefix, has_root, combined_first, combined_second) = if !in_prefix.is_empty() {
-            (in_prefix, in_root, in_rest, "")
+            if !in_root && in_prefix.eq_ignore_ascii_case(cwd_prefix) {
+                (cwd_prefix, cwd_root, cwd_rest, in_rest)
+            } else {
+                (in_prefix, in_root, in_rest, "")
+            }
         } else if in_root {
             (cwd_prefix, true, in_rest, "")
         } else {
             (cwd_prefix, cwd_root, cwd_rest, in_rest)
         };
 
-        let anchored = has_root || !prefix.is_empty();
-        let segments = push_segments(Vec::new(), combined_first, anchored);
-        let segments = push_segments(segments, combined_second, anchored);
+        let segments = push_segments(Vec::new(), combined_first, has_root);
+        let segments = push_segments(segments, combined_second, has_root);
 
-        let mut out = String::new();
-        out.push_str(prefix);
+        let mut out = prefix.replace('\\', "/");
         if has_root {
             out.push('/');
         }
@@ -103,47 +102,40 @@ impl FilePath {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-}
 
-/// The last normal path segment of `path`, or `None` when it has none (e.g. `/` or `\\server\share`).
-#[must_use]
-pub(crate) fn file_name(path: &str) -> Option<&str> {
-    let (_, _, rest) = split_prefix(path);
-    rest.rsplit(['/', '\\'])
-        .find(|s| !s.is_empty())
-        .filter(|&s| s != "." && s != "..")
+    /// The buffer name for this path: its last normal segment, or the whole path when it has none.
+    #[must_use]
+    pub(crate) fn buffer_name(&self) -> &str {
+        let (_, _, rest) = split_prefix(&self.0);
+        rest.rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .filter(|&s| s != "." && s != "..")
+            .unwrap_or(&self.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawFile {
-    /// Length on disk, which can exceed `doc.total_bytes()`.
-    pub len: u64,
-    pub disk: DiskState,
-    /// Normalized document tree, or empty when `len` exceeds `max_size`.
-    pub doc: Doc,
-    /// Detected line ending mode (`None` if no `\n` was seen).
-    pub eol: Option<Eol>,
-}
-
-impl RawFile {
-    #[cfg(test)]
-    #[must_use]
-    pub fn from_bytes(len: u64, disk: DiskState, raw: &[u8]) -> Self {
-        let (doc, eol) = EolStreamDecoder::new().push_chunk(raw).finish();
-        Self {
-            len,
-            disk,
-            doc,
-            eol,
-        }
-    }
+pub enum ReadOutcome {
+    Missing,
+    Loaded {
+        doc: Doc,
+        disk: DiskState,
+        /// Detected line ending mode (`None` if no `\n` was seen).
+        eol: Option<Eol>,
+    },
+    /// The body was not read. Both sizes refer to the read request.
+    TooLarge {
+        len: u64,
+        max_size: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backing {
     None,
-    /// The `*scratch*` buffer (I-42).
-    Scratch,
+    /// The `*scratch*` buffer (I-42). Only the core can construct this variant directly.
+    #[non_exhaustive]
+    Scratch {},
     File {
         path: FilePath,
         disk: DiskState,
@@ -160,19 +152,24 @@ impl Backing {
     /// and only for a buffer named `*scratch*` (I-42).
     #[must_use]
     pub(crate) const fn scratch() -> Self {
-        Self::Scratch
+        Self::Scratch {}
     }
 
     #[must_use]
     pub const fn is_scratch(&self) -> bool {
-        matches!(self, Self::Scratch)
+        matches!(self, Self::Scratch { .. })
     }
 
     #[must_use]
     pub fn path(&self) -> Option<&str> {
+        self.resolved_path().map(FilePath::as_str)
+    }
+
+    #[must_use]
+    pub(crate) const fn resolved_path(&self) -> Option<&FilePath> {
         match self {
-            Self::File { path, .. } => Some(path.as_str()),
-            Self::None | Self::Scratch => None,
+            Self::File { path, .. } => Some(path),
+            Self::None | Self::Scratch { .. } => None,
         }
     }
 
@@ -180,7 +177,7 @@ impl Backing {
     pub const fn disk(&self) -> DiskState {
         match self {
             Self::File { disk, .. } => *disk,
-            Self::None | Self::Scratch => DiskState::Unknown,
+            Self::None | Self::Scratch { .. } => DiskState::Unknown,
         }
     }
 
@@ -188,63 +185,27 @@ impl Backing {
     pub fn with_disk(self, disk: DiskState) -> Self {
         match self {
             Self::File { path, .. } => Self::File { path, disk },
-            other @ (Self::None | Self::Scratch) => other,
-        }
-    }
-}
-
-pub struct Loaded {
-    pub text: Doc,
-    pub backing: Backing,
-    pub eol: Eol,
-}
-
-/// Builds the buffer for a file read. A file longer than `max_size` is refused (I-04).
-/// A missing file is an empty buffer with unknown disk state.
-///
-/// # Errors
-/// Returns an echo-area message if the raw file length exceeds `max_size`.
-pub fn loaded_from(
-    path: &FilePath,
-    read: Option<RawFile>,
-    max_size: u64,
-    default_eol: Eol,
-) -> Result<Loaded, String> {
-    match read {
-        None => Ok(Loaded {
-            text: Doc::default(),
-            backing: Backing::file(path.clone(), DiskState::Unknown),
-            eol: default_eol,
-        }),
-        Some(raw) => {
-            if raw.len > max_size {
-                return Err(format!(
-                    "File too large: {} bytes (max-file-size {})",
-                    raw.len, max_size
-                ));
-            }
-            let eol = raw.eol.unwrap_or(default_eol);
-            Ok(Loaded {
-                text: raw.doc,
-                backing: Backing::file(path.clone(), raw.disk),
-                eol,
-            })
+            other @ (Self::None | Self::Scratch { .. }) => other,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::eol::EolStreamDecoder;
     use memchr::memchr_iter;
 
-    use super::*;
-
-    fn found(len: u64, bytes: &[u8]) -> Option<RawFile> {
-        Some(RawFile::from_bytes(len, DiskState::Unknown, bytes))
-    }
-
-    fn load(read: Option<RawFile>, max_size: u64) -> Loaded {
-        loaded_from(&FilePath::resolve("", "f"), read, max_size, Eol::Lf).unwrap()
+    impl ReadOutcome {
+        #[must_use]
+        pub fn from_bytes(disk: DiskState, raw: &[u8]) -> Self {
+            let (doc, eol) = EolStreamDecoder::new()
+                .try_push_chunk(raw)
+                .unwrap()
+                .try_finish()
+                .unwrap();
+            Self::Loaded { doc, disk, eol }
+        }
     }
 
     #[test]
@@ -273,9 +234,19 @@ mod tests {
             (
                 r"\\server\share\dir",
                 r"..\file.txt",
-                r"\\server\share/file.txt",
+                "//server/share/file.txt",
             ),
-            (r"\\server\share", "file.txt", r"\\server\share/file.txt"),
+            (r"\\server\share", "file.txt", "//server/share/file.txt"),
+            (
+                "//server/share/dir",
+                "../file.txt",
+                "//server/share/file.txt",
+            ),
+            (r"C:\work\proj", "C:a.txt", "C:/work/proj/a.txt"),
+            (r"C:\work\proj", r"c:..\a.txt", "C:/work/a.txt"),
+            (r"D:\other", "C:a.txt", "C:a.txt"),
+            (r"D:\other", r"C:..\a.txt", "C:../a.txt"),
+            ("", r"C:..\a.txt", "C:../a.txt"),
             ("/w", "///w/a.txt", "/w/a.txt"),
             ("", "///a/b/../..", "/"),
         ];
@@ -290,78 +261,37 @@ mod tests {
             FilePath::resolve("", r"\\server\share"),
             FilePath::resolve("", r"\\server\share\a\..")
         );
-        assert_eq!(file_name(FilePath::resolve("", "/").as_str()), None);
-        assert_eq!(file_name(r"\\server\share"), None);
         assert_eq!(
-            file_name(FilePath::resolve("/w", "a.txt").as_str()),
-            Some("a.txt")
+            FilePath::resolve("", r"\\server\share\a.txt"),
+            FilePath::resolve("", "//server/share/a.txt")
         );
-    }
-
-    #[test]
-    fn missing_file_uses_default_eol_and_unknown_disk_state() {
-        let path = FilePath::resolve("", "new.txt");
-        let crlf = loaded_from(&path, None, 4, Eol::Crlf).unwrap();
-        assert_eq!(crlf.eol, Eol::Crlf);
-
-        let loaded = load(None, 1 << 20);
-        assert_eq!(loaded.eol, Eol::Lf);
-        assert_eq!(loaded.text.total_bytes(), 0);
-        assert!(matches!(
-            loaded.backing,
-            Backing::File {
-                disk: DiskState::Unknown,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn oversized_file_is_refused() {
-        let big = FilePath::resolve("", "big.txt");
-        let err = loaded_from(&big, found(10, b"0123"), 4, Eol::Lf).err();
+        assert_eq!(FilePath::resolve("", "/").buffer_name(), "/");
         assert_eq!(
-            err.as_deref(),
-            Some("File too large: 10 bytes (max-file-size 4)")
+            FilePath::resolve("", r"\\server\share").buffer_name(),
+            "//server/share/"
         );
-    }
-
-    #[test]
-    fn file_at_size_limit_is_loaded_whole() {
-        let loaded = load(found(4, b"0123"), 4);
-        assert_eq!(loaded.text, Doc::from_bytes(b"0123"));
+        assert_eq!(FilePath::resolve("/w", "a.txt").buffer_name(), "a.txt");
     }
 
     #[test]
     fn load_normalizes_eol_and_preserves_non_eol_bytes() {
-        let cases: &[(&[u8], u64, Eol, &[u8])] = &[
-            (b"a\r\nb\r\n", 6, Eol::Crlf, b"a\nb\n"),
-            (b"a\r\nb\n", 1 << 20, Eol::Lf, b"a\nb\n"),
-            (b"a\rb", 1 << 20, Eol::Lf, b"a\rb"),
-            (b"\r\n", 1 << 20, Eol::Crlf, b"\n"),
-            (b"a\r\r\n", 1 << 20, Eol::Crlf, b"a\r\n"),
-            (b"", 1 << 20, Eol::Lf, b""),
+        let cases: &[(&[u8], Eol, &[u8])] = &[
+            (b"a\r\nb\r\n", Eol::Crlf, b"a\nb\n"),
+            (b"a\r\nb\n", Eol::Lf, b"a\nb\n"),
+            (b"a\rb", Eol::Lf, b"a\rb"),
+            (b"\r\n", Eol::Crlf, b"\n"),
+            (b"a\r\r\n", Eol::Crlf, b"a\r\n"),
+            (b"", Eol::Lf, b""),
         ];
-        for &(raw, max_size, expected_eol, expected_bytes) in cases {
-            let loaded = load(found(raw.len() as u64, raw), max_size);
-            assert_eq!(loaded.eol, expected_eol, "raw={raw:?}");
-            assert_eq!(loaded.text, Doc::from_bytes(expected_bytes), "raw={raw:?}");
+        for &(raw, expected_eol, expected_bytes) in cases {
+            let (doc, eol) = EolStreamDecoder::new()
+                .try_push_chunk(raw)
+                .unwrap()
+                .try_finish()
+                .unwrap();
+            assert_eq!(eol.unwrap_or(Eol::Lf), expected_eol, "raw={raw:?}");
+            assert_eq!(doc, Doc::from_bytes(expected_bytes), "raw={raw:?}");
         }
-    }
-
-    #[test]
-    fn disk_size_is_raw_size_not_normalized_length() {
-        let disk = DiskState::Known {
-            mtime: Duration::ZERO,
-            size: 3,
-        };
-        let read = Some(RawFile::from_bytes(3, disk, b"a\r\n"));
-        let loaded = load(read, 1 << 20);
-        assert_eq!(loaded.text.total_bytes(), 2);
-        assert!(matches!(
-            loaded.backing,
-            Backing::File { disk: d, .. } if d == disk
-        ));
     }
 
     #[test]
@@ -379,12 +309,21 @@ mod tests {
                 if crlf != 0 && crlf != lf {
                     continue;
                 }
-                let loaded = load(found(raw.len() as u64, &raw), 1 << 20);
-                assert_eq!(
-                    crate::test_support::doc_encode_eol(&loaded.text, loaded.eol),
-                    raw,
-                    "raw={raw:?}"
+                let (doc, eol) = EolStreamDecoder::new()
+                    .try_push_chunk(&raw)
+                    .unwrap()
+                    .try_finish()
+                    .unwrap();
+                let mut encoded = Vec::with_capacity(doc.total_bytes());
+                let Ok(()) = crate::eol::encode_doc_eol::<core::convert::Infallible>(
+                    &doc,
+                    eol.unwrap_or(Eol::Lf),
+                    |chunk| {
+                        encoded.extend_from_slice(chunk);
+                        Ok(())
+                    },
                 );
+                assert_eq!(encoded, raw, "raw={raw:?}");
             }
         }
     }

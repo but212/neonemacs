@@ -1,9 +1,25 @@
-use super::test_script as script;
+pub(super) fn script(
+    lua: &mlua::Lua,
+    ed: crate::core::Editor,
+    src: &str,
+) -> (crate::core::Editor, mlua::Result<()>) {
+    crate::shell::run_source(
+        ed,
+        lua,
+        "=test",
+        src,
+        &crate::shell::RecoveryPolicy::Disabled,
+    )
+}
 use super::*;
 use crate::core::Config;
 use crate::core::effect::Event;
-use crate::shell::{handle, run_source};
+use crate::shell::test_helpers::{bootstrap, handle};
 use mlua::Table;
+
+fn run_source(ed: Editor, lua: &mlua::Lua, name: &str, src: &str) -> (Editor, mlua::Result<()>) {
+    crate::shell::run_source(ed, lua, name, src, &crate::shell::RecoveryPolicy::Disabled)
+}
 
 #[test]
 fn mutate_editor_preserves_cell_on_error() {
@@ -11,7 +27,57 @@ fn mutate_editor_preserves_cell_on_error() {
     let ed = Editor::new(Config::default());
     let (ed, res) = script(&lua, ed, r#"bind("C-", "invalid-key")"#);
     assert!(res.is_err());
-    assert_eq!(ed.config().tab_width, 8);
+    assert_eq!(ed.config().metrics().tab.get(), 8);
+}
+
+#[test]
+fn string_reads_release_app_data_before_lua_gc() {
+    use crate::core::{Doc, Setting, Value};
+    use std::{cell::Cell, rc::Rc};
+
+    let payload = "a".repeat(1 << 20);
+    let config = Config::default()
+        .set(Setting::ShellFileName, Value::Str(payload.clone()))
+        .unwrap();
+    let ed = Editor::new(config)
+        .with_current_buffer(|b| b.with_text(Doc::from_bytes(payload.as_bytes())));
+
+    for read in ["buffer.get_text()", r#"get("shell-file-name")"#] {
+        let lua = new_state().unwrap();
+        let attempts = Rc::new(Cell::new(0));
+        let rejected = Rc::new(Cell::new(0));
+        let (calls, failures) = (Rc::clone(&attempts), Rc::clone(&rejected));
+        let mt = lua.create_table().unwrap();
+        mt.set(
+            "__gc",
+            lua.create_function(move |lua, _: Table| {
+                calls.set(calls.get() + 1);
+                if lua.try_set_app_data(true).is_err() {
+                    failures.set(failures.get() + 1);
+                }
+                Ok(())
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        // Only the host installs finalizers. Queue them before the string allocations.
+        let prepare = lua
+            .create_function(move |lua, ()| {
+                lua.gc_collect()?;
+                lua.gc_stop();
+                for _ in 0..5000 {
+                    lua.create_table()?.set_metatable(Some(mt.clone()))?;
+                }
+                lua.gc_restart();
+                Ok(())
+            })
+            .unwrap();
+        lua.globals().set("prepare_gc", prepare).unwrap();
+        let source = format!("prepare_gc(); for i = 1, 10 do assert(#{read} == 2^20) end");
+        script(&lua, ed.clone(), &source).1.unwrap();
+        assert!(attempts.get() > 0, "no finalizers ran for {read}");
+        assert_eq!(rejected.get(), 0, "borrow held during {read}");
+    }
 }
 
 #[test]
@@ -54,6 +120,9 @@ fn only_the_allowed_libraries_are_reachable() {
         "debug",
         "dofile",
         "loadfile",
+        "load",
+        "print",
+        "warn",
         "require",
     ] {
         assert!(
@@ -68,7 +137,10 @@ fn only_the_allowed_libraries_are_reachable() {
         Editor::new(Config::default()),
         &lua,
         "=t",
-        r#"assert(("x"):upper() == "X")"#,
+        r#"
+        assert(("x"):upper() == "X")
+        assert(load == nil and print == nil and warn == nil)
+        "#,
     );
     assert!(res.is_ok());
 }
@@ -123,7 +195,8 @@ fn word_and_comment_commands_preserve_raw_non_utf8_bytes() {
         ed.message()
     );
     assert!(
-        crate::test_support::doc_bytes(ed.buffer().text()).contains(&0xff),
+        crate::core::doc_range_bytes(ed.buffer().text(), 0..ed.buffer().text().total_bytes())
+            .contains(&0xff),
         "Raw byte 0xff was lost or corrupted!"
     );
 }
@@ -142,8 +215,14 @@ fn text_fill_paragraph_in_lua() {
         point: 0,
         ..w
     });
-    let mut cfg = ed.config().clone();
-    cfg.fill_column = 12;
+    let cfg = ed
+        .config()
+        .clone()
+        .set(
+            crate::core::Setting::FillColumn,
+            crate::core::Value::Int(12),
+        )
+        .unwrap();
     let ed = ed.set_config(cfg);
 
     let (ed, res) = script(&lua, ed, r#"run("fill-paragraph")"#);
@@ -396,7 +475,8 @@ fn test_comment_dwim_integration() {
         crate::core::Doc::from_bytes(b"    // let x = 1;\n    // let y = 2;")
     );
 
-    // Region multi-line uncomment
+    // Region multi-line uncomment (re-activate mark after previous edit deactivated it)
+    let ed = ed.with_current_buffer(|b| b.set_mark(Some(0)));
     let (ed, res) = script(&lua, ed, r#"run("comment-dwim")"#);
     res.unwrap();
     assert_eq!(
@@ -597,4 +677,341 @@ fn test_exchange_point_and_mark_lua_command() {
     assert_eq!(ed.window().point, 0);
     assert_eq!(ed.buffer().mark(), Some(5));
     assert!(ed.buffer().mark_active());
+}
+
+#[test]
+fn infinite_loop_errors_cleanly_and_leaves_lua_usable() {
+    let lua = new_state().unwrap();
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
+
+    let (ed, res) = run_source(ed, &lua, "=init.lua", "while true do end");
+    let err = res.expect_err("infinite loop must hit instruction limit");
+    assert!(
+        err.to_string().contains("instruction limit"),
+        "unexpected error: {err}"
+    );
+
+    let (ed, res) = script(&lua, ed, r#"message("still-alive")"#);
+    res.unwrap();
+    assert_eq!(ed.message(), "still-alive");
+}
+
+#[test]
+fn protected_calls_cannot_swallow_the_instruction_limit() {
+    let lua = new_state().unwrap();
+    let mut ed = Editor::new(Config::default());
+    for source in [
+        r#"
+        local function spin() for _ = 1, 6000000 do end end
+        for _ = 1, 3 do pcall(spin) end
+        message("continued after timeout")
+        "#,
+        r#"
+        local function spin() for _ = 1, 6000000 do end end
+        pcall(function()
+            xpcall(spin, function() message("handled timeout") end)
+        end)
+        message("continued after timeout")
+        "#,
+    ] {
+        let (next, res) = script(&lua, ed, source);
+        assert!(res.unwrap_err().to_string().contains("instruction limit"));
+        assert_eq!(next.message(), "");
+        ed = next;
+    }
+
+    let (_, res) = script(
+        &lua,
+        ed,
+        r#"
+        local ok, value, trailing = pcall(function(x) return x, nil end, 42)
+        assert(ok and value == 42 and trailing == nil)
+        assert(select('#', pcall(function() return nil end)) == 2)
+        local success, handled = xpcall(function() error("ordinary") end, function(e)
+            assert(string.find(e, "ordinary", 1, true))
+            return "handled"
+        end)
+        assert(not success and handled == "handled")
+        "#,
+    );
+    res.unwrap();
+}
+
+#[test]
+fn metatables_allow_index_but_reject_gc_finalizers() {
+    let lua = new_state().unwrap();
+    let (_, res) = script(
+        &lua,
+        Editor::new(Config::default()),
+        r#"
+        assert(setmetatable({}, { __index = { x = 42 } }).x == 42)
+        for _, gc in ipairs({ false, function() end }) do
+            local ok, err = pcall(setmetatable, {}, { __gc = gc })
+            assert(not ok and string.find(err, "GC finalizers are disabled", 1, true))
+        end
+        "#,
+    );
+    res.unwrap();
+}
+
+#[test]
+fn word_navigation_does_not_copy_a_long_line_into_lua() {
+    use crate::core::Doc;
+
+    let lua = new_state().unwrap();
+    let mut bytes = b"hello ".to_vec();
+    bytes.resize(17 * 1024 * 1024, b' ');
+    bytes.push(0xFF); // Raw bytes separate words, like punctuation.
+    bytes.extend_from_slice("끝".as_bytes());
+    let end = bytes.len();
+    let ed = bootstrap(Editor::new(Config::default()), &lua)
+        .with_current_buffer(|b| b.with_text(Doc::from_bytes(&bytes)));
+
+    let ed = handle(ed, Some(&lua), Event::Run("forward-word".to_owned()));
+    assert_eq!(ed.window().point, 5, "{}", ed.message());
+    let ed = handle(
+        ed.move_point(end),
+        Some(&lua),
+        Event::Run("backward-word".to_owned()),
+    );
+    assert_eq!(ed.window().point, end - "끝".len(), "{}", ed.message());
+}
+
+#[test]
+fn memory_bomb_hits_memory_limit_cleanly() {
+    let lua = new_state().unwrap();
+    let ed = Editor::new(Config::default());
+
+    let (ed, res) = run_source(
+        ed,
+        &lua,
+        "=init.lua",
+        r#"local t = {}; while true do t[#t + 1] = string.rep("x", 65536) end"#,
+    );
+    assert!(res.is_err(), "memory bomb must hit memory limit");
+
+    let (ed, res) = script(&lua, ed, r#"message("recovered")"#);
+    res.unwrap();
+    assert_eq!(ed.message(), "recovered");
+}
+
+#[test]
+fn overwriting_neonemacs_commands_global_does_not_break_dispatch() {
+    let lua = new_state().unwrap();
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
+
+    let (ed, res) = run_source(
+        ed,
+        &lua,
+        "=init.lua",
+        r#"
+        neonemacs_commands = nil
+        command("greet", function() message("hi from registry") end)
+        "#,
+    );
+    res.unwrap();
+    assert!(lua.globals().get::<mlua::Value>(COMMANDS).unwrap().is_nil());
+
+    let ed = handle(ed, Some(&lua), Event::Run("greet".to_owned()));
+    assert_eq!(ed.message(), "hi from registry");
+}
+
+#[test]
+fn cached_api_functions_survive_across_init_and_command_dispatch() {
+    let lua = new_state().unwrap();
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
+
+    let (ed, res) = run_source(
+        ed,
+        &lua,
+        "=init.lua",
+        r#"
+        local buf = buffer
+        local msg = message
+        command("len", function() msg(tostring(buf.len())) end)
+        "#,
+    );
+    res.unwrap();
+
+    let ed = ed.with_current_buffer(|b| b.with_text(crate::core::Doc::from_bytes(b"hello")));
+    let ed = handle(ed, Some(&lua), Event::Run("len".to_owned()));
+    assert_eq!(ed.message(), "5");
+}
+
+#[test]
+fn bundled_commands_recover_from_shadowed_api_globals() {
+    let lua = new_state().unwrap();
+    let ed = bootstrap(Editor::new(Config::default()), &lua)
+        .with_current_buffer(|b| b.with_text(crate::core::Doc::from_bytes(b"hello")));
+    let (ed, res) = run_source(ed, &lua, "=init.lua", "buffer.point = nil; buffer = nil");
+    res.unwrap();
+
+    let ed = handle(ed, Some(&lua), Event::Run("forward-word".to_owned()));
+    assert_eq!(ed.window().point, 5, "{}", ed.message());
+}
+
+#[test]
+fn fill_paragraph_handles_a_line_larger_than_the_lua_heap() {
+    use crate::core::DocBuilder;
+
+    let lua = new_state().unwrap();
+    let long_word = vec![b'a'; 17 << 20];
+    let paragraph = |separator| {
+        DocBuilder::new()
+            .push_bytes(&long_word)
+            .push_bytes(separator)
+            .push_bytes(b"b")
+            .finish()
+    };
+    let ed =
+        bootstrap(Editor::default(), &lua).with_current_buffer(|b| b.with_text(paragraph(b"   ")));
+    let ed = handle(ed, Some(&lua), Event::Run("fill-paragraph".to_owned()));
+    assert_eq!(ed.message(), "");
+    assert!(*ed.buffer().text() == paragraph(b"\n"));
+}
+
+#[test]
+fn comment_dwim_handles_a_region_larger_than_the_lua_instruction_budget() {
+    use crate::core::{Backing, Doc, switch_to};
+
+    let lua = new_state().unwrap();
+    let ed = bootstrap(Editor::default(), &lua);
+    let blank_lines = "\n".repeat(150_000);
+    let original = Doc::from_bytes(format!("first{blank_lines}last\n").as_bytes());
+    let (ed, id) = ed.add_buffer("large.rs", original.clone(), Backing::None);
+    let ed = switch_to(ed, id).with_current_buffer(|b| b.set_mark(Some(original.total_bytes())));
+    let ed = handle(ed, Some(&lua), Event::Run("comment-dwim".to_owned()));
+    assert_eq!(ed.message(), "");
+    assert!(
+        *ed.buffer().text()
+            == Doc::from_bytes(format!("// first{blank_lines}// last\n").as_bytes())
+    );
+    let ed = handle(ed, Some(&lua), Event::Run("undo".to_owned()));
+    assert!(*ed.buffer().text() == original);
+}
+
+#[test]
+fn fill_paragraph_and_comment_dwim_preserve_point_when_view_only() {
+    use crate::core::Doc;
+
+    let lua = new_state().unwrap();
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let cfg = ed
+        .config()
+        .clone()
+        .set(
+            crate::core::Setting::FillColumn,
+            crate::core::Value::Int(10),
+        )
+        .unwrap();
+    let ed = ed.set_config(cfg);
+
+    let (ed, id) = ed.add_buffer(
+        "test.rs",
+        Doc::from_bytes(b"    hello world foo bar"),
+        crate::core::Backing::None,
+    );
+    let ed = ed
+        .with_buffer(id, |b| b.set_view_only(true))
+        .with_window(|w| crate::core::Window {
+            buffer: id,
+            point: 12,
+            ..w
+        });
+
+    let (ed, res) = script(&lua, ed, r#"run("fill-paragraph")"#);
+    res.unwrap();
+    assert_eq!(
+        *ed.buffer().text(),
+        Doc::from_bytes(b"    hello world foo bar")
+    );
+    assert_eq!(ed.window().point, 12);
+    assert_eq!(ed.message(), "Buffer is read-only");
+
+    let (ed, res) = script(&lua, ed, r#"run("comment-dwim")"#);
+    res.unwrap();
+    assert_eq!(
+        *ed.buffer().text(),
+        Doc::from_bytes(b"    hello world foo bar")
+    );
+    assert_eq!(ed.window().point, 12);
+    assert_eq!(ed.message(), "Buffer is read-only");
+}
+
+#[test]
+fn comment_dwim_preserves_cursor_in_indentation_and_multiline_uncomment() {
+    use crate::core::Doc;
+
+    let lua = new_state().unwrap();
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let (ed, id) = ed.add_buffer(
+        "test.rs",
+        Doc::from_bytes(b"    let x = 1;\n    let y = 2;"),
+        crate::core::Backing::None,
+    );
+    let ed = ed.with_window(|w| crate::core::Window {
+        buffer: id,
+        point: 2,
+        ..w
+    });
+
+    // Cursor inside leading indentation stays at byte 2 across comment & uncomment.
+    let (ed, res) = script(&lua, ed, r#"run("comment-dwim")"#);
+    res.unwrap();
+    assert_eq!(
+        *ed.buffer().text(),
+        Doc::from_bytes(b"    // let x = 1;\n    let y = 2;")
+    );
+    assert_eq!(ed.window().point, 2);
+
+    let (ed, res) = script(&lua, ed, r#"run("comment-dwim")"#);
+    res.unwrap();
+    assert_eq!(
+        *ed.buffer().text(),
+        Doc::from_bytes(b"    let x = 1;\n    let y = 2;")
+    );
+    assert_eq!(ed.window().point, 2);
+
+    // Multi-line uncomment keeps cursor on 'y' in line 2.
+    let ed = ed
+        .with_current_buffer(|b| {
+            b.with_text(Doc::from_bytes(b"    // let x = 1;\n    // let y = 2;"))
+                .set_mark(Some(0))
+        })
+        .move_point(29);
+    let (ed, res) = script(&lua, ed, r#"run("comment-dwim")"#);
+    res.unwrap();
+    assert_eq!(
+        *ed.buffer().text(),
+        Doc::from_bytes(b"    let x = 1;\n    let y = 2;")
+    );
+    assert_eq!(ed.window().point, 23);
+    assert_eq!(ed.buffer().mark(), Some(0));
+}
+
+#[test]
+fn comment_dwim_ignores_inactive_mark() {
+    use crate::core::Doc;
+
+    let lua = new_state().unwrap();
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let (ed, id) = ed.add_buffer(
+        "test.rs",
+        Doc::from_bytes(b"let x = 1;\nlet y = 2;"),
+        crate::core::Backing::None,
+    );
+    let ed = ed
+        .with_window(|w| crate::core::Window {
+            buffer: id,
+            point: 15,
+            ..w
+        })
+        .with_current_buffer(|b| b.set_mark(Some(0)).deactivate_mark());
+
+    let (ed, res) = script(&lua, ed, r#"run("comment-dwim")"#);
+    res.unwrap();
+    assert_eq!(
+        *ed.buffer().text(),
+        Doc::from_bytes(b"let x = 1;\n// let y = 2;")
+    );
 }

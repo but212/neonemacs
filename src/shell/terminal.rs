@@ -11,7 +11,10 @@ use std::sync::Once;
 /// Enters raw mode and the alternate screen.
 fn enter_terminal() -> io::Result<()> {
     terminal::enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen)?;
+    if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
+        let _ = terminal::disable_raw_mode();
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -92,7 +95,7 @@ pub const fn from_terminal(code: KeyCode, mods: KeyModifiers) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::parse_keys;
+    use crate::core::parse_key;
     use crossterm::event::{KeyModifiers as M, MediaKeyCode, ModifierKeyCode};
 
     fn norm(c: KeyCode, m: M) -> Key {
@@ -101,16 +104,13 @@ mod tests {
 
     #[test]
     fn normalize() {
-        let undo = parse_keys("C-_").unwrap()[0];
+        let undo = parse_key("C-_").unwrap();
         assert_eq!(norm(KeyCode::Char('7'), M::CONTROL), undo);
         assert_eq!(norm(KeyCode::Char('/'), M::CONTROL), undo);
         assert_eq!(norm(KeyCode::Char('_'), M::CONTROL), undo);
 
-        assert_eq!(
-            norm(KeyCode::Char('x'), M::ALT),
-            parse_keys("M-x").unwrap()[0]
-        );
-        assert_eq!(norm(KeyCode::Left, M::NONE), parse_keys("left").unwrap()[0]);
+        assert_eq!(norm(KeyCode::Char('x'), M::ALT), parse_key("M-x").unwrap());
+        assert_eq!(norm(KeyCode::Left, M::NONE), parse_key("left").unwrap());
     }
 
     #[test]
@@ -214,19 +214,19 @@ mod tests {
     fn character_keys_compound_modifiers_and_edge_unicodes() {
         // C-M compound keys
         let cm_f = from_terminal(KeyCode::Char('f'), M::CONTROL | M::ALT).unwrap();
-        assert_eq!(cm_f, parse_keys("C-M-f").unwrap()[0]);
+        assert_eq!(cm_f, parse_key("C-M-f").unwrap());
         assert!(cm_f.ctrl);
         assert!(cm_f.meta);
 
         // C-M on undo aliases
         let cm_undo = from_terminal(KeyCode::Char('7'), M::CONTROL | M::ALT).unwrap();
-        assert_eq!(cm_undo, parse_keys("C-M-_").unwrap()[0]);
+        assert_eq!(cm_undo, parse_key("C-M-_").unwrap());
 
         // Case folding under Control: C-A should equal C-a
         let ca_upper = from_terminal(KeyCode::Char('A'), M::CONTROL).unwrap();
         let ca_lower = from_terminal(KeyCode::Char('a'), M::CONTROL).unwrap();
         assert_eq!(ca_upper, ca_lower);
-        assert_eq!(ca_upper, parse_keys("C-a").unwrap()[0]);
+        assert_eq!(ca_upper, parse_key("C-a").unwrap());
 
         // Multibyte Unicode characters
         let hangul = from_terminal(KeyCode::Char('가'), M::NONE).unwrap();

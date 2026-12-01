@@ -81,7 +81,7 @@ impl Edit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EditSpan {
+pub enum EditSpan {
     Replace {
         pos: usize,
         removed: usize,
@@ -253,12 +253,6 @@ impl UndoLog {
         self.trim(limit)
     }
 
-    #[must_use]
-    pub const fn close(mut self) -> Self {
-        self.open = false;
-        self
-    }
-
     /// Closes the open group and, when `limit > 0`, immediately evicts it if the group exceeds `limit` (I-35).
     #[must_use]
     pub fn close_with_limit(mut self, limit: usize) -> Self {
@@ -325,28 +319,34 @@ mod tests {
         let (log, _) = UndoLog::new().record(insert(0, "a"), 1 << 20, None);
         let (log, _) = log.record(insert(1, "b"), 1 << 20, None);
         assert_eq!(log.groups().len(), 1);
-        let (log, _) = log.close().record(insert(2, "c"), 1 << 20, None);
+        let (log, _) = log
+            .close_with_limit(1 << 20)
+            .record(insert(2, "c"), 1 << 20, None);
         assert_eq!(log.groups().len(), 2);
     }
 
     #[test]
     fn limit_drops_oldest_groups() {
         let (log, _) = UndoLog::new().record(insert(0, "abc"), 4, None);
-        let (log, dropped) = log.close().record(insert(0, "de"), 4, None);
+        let (log, dropped) = log.close_with_limit(4).record(insert(0, "de"), 4, None);
         assert_eq!(dropped, 1);
-        let log = log.close();
+        let log = log.close_with_limit(4);
         assert_eq!(log.groups().len(), 1);
         assert_eq!(log.groups()[0].edits(), &[insert(0, "de")]);
     }
 
-    /// Three groups of 8, 4 and 1 bytes. The first is dropped when the second opens (size 10 > limit),
+    /// Three groups of 4, 4 and 1 bytes. The first is dropped when the second opens (size 6 > limit),
     /// leaving 4; the third then brings the total to 5.
     fn trimmed_twice(limit: usize) -> (UndoLog, usize) {
-        let (log, _) = UndoLog::new().record(insert(0, "aaaa"), limit, None);
-        let (log, _) = log.record(insert(4, "aaaa"), limit, None);
-        let (log, d1) = log.close().record(insert(0, "bb"), limit, None);
+        let (log, _) = UndoLog::new().record(insert(0, "aa"), limit, None);
+        let (log, _) = log.record(insert(2, "aa"), limit, None);
+        let (log, d1) = log
+            .close_with_limit(limit)
+            .record(insert(0, "bb"), limit, None);
         let (log, _) = log.record(insert(2, "bb"), limit, None);
-        let (log, d2) = log.close().record(insert(0, "c"), limit, None);
+        let (log, d2) = log
+            .close_with_limit(limit)
+            .record(insert(0, "c"), limit, None);
         (log, d1 + d2)
     }
 

@@ -1,5 +1,6 @@
 //! Command-line parsing (§12). Pure: no I/O, so every rule is tested here.
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
 pub const USAGE: &str = "\
@@ -31,32 +32,36 @@ pub enum Invocation {
 ///
 /// # Errors
 /// Returns an error message if any line number or flag is invalid.
-pub fn parse_args(args: &[String]) -> Result<Invocation, String> {
+pub fn parse_args(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Invocation, String> {
     let mut files = Vec::new();
     let mut line = None;
     let mut options_open = true;
     for arg in args {
-        if let Some(n) = arg.strip_prefix('+') {
-            let n = n
-                .parse::<usize>()
-                .ok()
-                .filter(|&n| n >= 1)
-                .ok_or_else(|| format!("invalid line number: {arg}"))?;
-            line = Some(n);
-        } else if options_open && arg == "--" {
-            options_open = false;
-        } else if options_open && arg.starts_with('-') {
-            return match arg.as_str() {
-                "-v" | "--version" => Ok(Invocation::Version),
-                "-h" | "--help" => Ok(Invocation::Help),
-                _ => Err(format!("unknown option: {arg}")),
-            };
-        } else {
-            files.push(FileArg {
-                path: PathBuf::from(arg),
-                line: line.take(),
-            });
+        let arg = arg.as_ref();
+        if let Some(s) = arg.to_str() {
+            if let Some(n) = s.strip_prefix('+') {
+                let n = n
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("invalid line number: {s}"))?;
+                line = Some(n);
+                continue;
+            } else if options_open && s == "--" {
+                options_open = false;
+                continue;
+            } else if options_open && s.starts_with('-') {
+                return match s {
+                    "-v" | "--version" => Ok(Invocation::Version),
+                    "-h" | "--help" => Ok(Invocation::Help),
+                    _ => Err(format!("unknown option: {s}")),
+                };
+            }
         }
+        files.push(FileArg {
+            path: PathBuf::from(arg),
+            line: line.take(),
+        });
     }
     if line.is_some() {
         return Err("+n must be followed by a file".to_owned());
@@ -67,18 +72,12 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::startup::files_of;
-
-    fn strings(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| (*s).to_owned()).collect()
-    }
 
     #[test]
     fn args() {
-        let files = files_of(&strings(&["a.txt", "+3", "b.txt", "c.txt"]));
         assert_eq!(
-            files,
-            vec![
+            parse_args(["a.txt", "+3", "b.txt", "c.txt"]),
+            Ok(Invocation::Run(vec![
                 FileArg {
                     path: PathBuf::from("a.txt"),
                     line: None
@@ -91,62 +90,50 @@ mod tests {
                     path: PathBuf::from("c.txt"),
                     line: None
                 },
-            ]
+            ]))
         );
     }
 
     #[test]
     fn args_adversarial_rejections_and_boundaries() {
-        assert_eq!(files_of(&[]), vec![]);
+        assert_eq!(parse_args([] as [&str; 0]), Ok(Invocation::Run(vec![])));
         assert_eq!(
-            files_of(&strings(&["+1", "file.txt"])),
-            vec![FileArg {
+            parse_args(["+1", "file.txt"]),
+            Ok(Invocation::Run(vec![FileArg {
                 path: PathBuf::from("file.txt"),
                 line: Some(1)
-            }]
+            }]))
         );
         // Rejections:
-        assert!(parse_args(&strings(&["+0", "a"])).is_err());
-        assert!(parse_args(&strings(&["+-1", "a"])).is_err());
-        assert!(parse_args(&strings(&["+abc", "a"])).is_err());
-        assert!(parse_args(&strings(&["+", "a"])).is_err());
-        assert!(parse_args(&strings(&["+  1", "a"])).is_err());
-        assert!(parse_args(&strings(&["+18446744073709551616", "a"])).is_err());
-        assert!(parse_args(&strings(&["+3"])).is_err());
-        assert!(parse_args(&strings(&["a", "+3"])).is_err());
+        assert!(parse_args(["+0", "a"]).is_err());
+        assert!(parse_args(["+-1", "a"]).is_err());
+        assert!(parse_args(["+abc", "a"]).is_err());
+        assert!(parse_args(["+", "a"]).is_err());
+        assert!(parse_args(["+  1", "a"]).is_err());
+        assert!(parse_args(["+18446744073709551616", "a"]).is_err());
+        assert!(parse_args(["+3"]).is_err());
+        assert!(parse_args(["a", "+3"]).is_err());
     }
 
     #[test]
     fn version_and_help_flags() {
-        assert_eq!(parse_args(&strings(&["-v"])).unwrap(), Invocation::Version);
-        assert_eq!(
-            parse_args(&strings(&["--version"])).unwrap(),
-            Invocation::Version
-        );
-        assert_eq!(parse_args(&strings(&["-h"])).unwrap(), Invocation::Help);
-        assert_eq!(parse_args(&strings(&["--help"])).unwrap(), Invocation::Help);
+        assert_eq!(parse_args(["-v"]), Ok(Invocation::Version));
+        assert_eq!(parse_args(["--version"]), Ok(Invocation::Version));
+        assert_eq!(parse_args(["-h"]), Ok(Invocation::Help));
+        assert_eq!(parse_args(["--help"]), Ok(Invocation::Help));
     }
 
     #[test]
     fn first_version_or_help_flag_wins_even_after_files() {
-        assert_eq!(
-            parse_args(&strings(&["a.txt", "-v"])).unwrap(),
-            Invocation::Version
-        );
-        assert_eq!(
-            parse_args(&strings(&["-v", "-h"])).unwrap(),
-            Invocation::Version
-        );
-        assert_eq!(
-            parse_args(&strings(&["-h", "-v"])).unwrap(),
-            Invocation::Help
-        );
+        assert_eq!(parse_args(["a.txt", "-v"]), Ok(Invocation::Version));
+        assert_eq!(parse_args(["-v", "-h"]), Ok(Invocation::Version));
+        assert_eq!(parse_args(["-h", "-v"]), Ok(Invocation::Help));
     }
 
     #[test]
     fn earlier_argument_error_wins_over_flag() {
         assert_eq!(
-            parse_args(&strings(&["+0", "-v"])).unwrap_err(),
+            parse_args(["+0", "-v"]).unwrap_err(),
             "invalid line number: +0"
         );
     }
@@ -155,12 +142,12 @@ mod tests {
     fn unknown_options_are_errors() {
         for arg in ["-x", "--foo", "-", "--versoin"] {
             assert_eq!(
-                parse_args(&strings(&[arg])).unwrap_err(),
+                parse_args([arg]).unwrap_err(),
                 format!("unknown option: {arg}")
             );
         }
         assert_eq!(
-            parse_args(&strings(&["a.txt", "-x"])).unwrap_err(),
+            parse_args(["a.txt", "-x"]).unwrap_err(),
             "unknown option: -x"
         );
     }
@@ -168,8 +155,8 @@ mod tests {
     #[test]
     fn double_dash_makes_later_dash_arguments_files() {
         assert_eq!(
-            files_of(&strings(&["--", "-x", "-v", "--", "-"])),
-            vec![
+            parse_args(["--", "-x", "-v", "--", "-"]),
+            Ok(Invocation::Run(vec![
                 FileArg {
                     path: PathBuf::from("-x"),
                     line: None
@@ -186,31 +173,54 @@ mod tests {
                     path: PathBuf::from("-"),
                     line: None
                 },
-            ]
+            ]))
         );
         // A pending `+n` before `--` still applies to the next file.
         assert_eq!(
-            files_of(&strings(&["+3", "--", "-x"])),
-            vec![FileArg {
+            parse_args(["+3", "--", "-x"]),
+            Ok(Invocation::Run(vec![FileArg {
                 path: PathBuf::from("-x"),
                 line: Some(3)
-            }]
+            }]))
         );
         assert_eq!(
-            files_of(&strings(&["--", "+3", "f"])),
-            vec![FileArg {
+            parse_args(["--", "+3", "f"]),
+            Ok(Invocation::Run(vec![FileArg {
                 path: PathBuf::from("f"),
                 line: Some(3)
-            }]
+            }]))
         );
         // `--` does not hide the `+n` rules.
         assert_eq!(
-            parse_args(&strings(&["--", "+0", "f"])).unwrap_err(),
+            parse_args(["--", "+0", "f"]).unwrap_err(),
             "invalid line number: +0"
         );
         assert_eq!(
-            parse_args(&strings(&["+3", "--"])).unwrap_err(),
+            parse_args(["+3", "--"]).unwrap_err(),
             "+n must be followed by a file"
+        );
+    }
+
+    #[test]
+    fn os_strings_parse_flags_and_files() {
+        use std::ffi::OsString;
+        let args = [
+            OsString::from("+2"),
+            OsString::from("note.txt"),
+            OsString::from("-v"),
+        ];
+        let args = args.into_iter().chain(core::iter::once_with(|| {
+            panic!("version should not consume later arguments")
+        }));
+        assert_eq!(parse_args(args), Ok(Invocation::Version));
+
+        let files = [OsString::from("+4"), OsString::from("main.rs")];
+        assert_eq!(
+            parse_args(files),
+            Ok(Invocation::Run(vec![FileArg {
+                path: PathBuf::from("main.rs"),
+                line: Some(4),
+            }]))
         );
     }
 }

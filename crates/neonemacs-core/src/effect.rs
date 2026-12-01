@@ -1,12 +1,13 @@
 //! What the core asks the shell to do (`Effect`) and what the shell reports back (`Event`).
-//! The core performs no I/O. Each `Effect` is answered by at most one `Event` (I-15): `DeleteRecovery` yields no `Event`,
-//! and an interactive session answers `RunShell`, `ReloadInit`, and `Suspend` itself (a refused `RunShell` gets no `Event`).
+//!
+//! The core performs no I/O. Each `Effect` is answered by at most one `Event` (I-15).
+//! An interactive session handles `RunShell`, `ReloadInit`, and `Suspend` itself.
 
 use crate::Doc;
 use crate::buffer::BufferId;
 use crate::config::ShellSpec;
 use crate::eol::Eol;
-use crate::file::{DiskState, RawFile};
+use crate::file::{DiskState, FilePath, ReadOutcome};
 use crate::keymap::Key;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,28 +19,26 @@ pub enum Effect {
     /// Reads the disk state of `path` (I-04).
     StatDisk {
         target: StatTarget,
-        path: String,
+        path: FilePath,
     },
     /// Writes buffer `id` to `path` atomically. Only after the I-04 check or a confirmation.
     WriteFile {
         id: BufferId,
-        path: String,
+        path: FilePath,
     },
-    /// Reads `path`. A file longer than `max_size` is not read: the result carries only its length.
+    /// Reads `path`. A file longer than `max_size` produces `ReadOutcome::TooLarge` without reading its body.
     ReadFile {
         target: ReadTarget,
-        path: String,
+        path: FilePath,
         max_size: u64,
     },
     /// Probes for an orphan `.rec` crash recovery file matching `path` for buffer `id`.
     ProbeRecovery {
         id: BufferId,
-        path: String,
+        path: FilePath,
     },
     /// Removes `.rec` crash recovery files after user confirmation or explicit decline.
-    DeleteRecovery {
-        rec_paths: Vec<String>,
-    },
+    DeleteRecovery(RecoveryCleanup),
     RunShell {
         command: String,
         shell: ShellSpec,
@@ -83,8 +82,6 @@ pub enum ReadTarget {
 /// How `init.lua` was applied. The settings never hold part of it (I-54).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InitLoad {
-    /// Reload was requested from a Lua command, where the Lua state cannot be replaced.
-    Ignored,
     /// There is no `init.lua`. The settings are the bundled ones.
     Absent,
     /// The settings are the bundled ones plus all of `init.lua`.
@@ -93,12 +90,26 @@ pub enum InitLoad {
     Rejected(String),
 }
 
+/// Shell-issued cleanup token. The core only passes it back on a `y` or `n` answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryCleanup {
+    pub directory: Vec<u8>,
+    pub directory_id: [u64; 2],
+    pub snapshots: Vec<RecoverySnapshotRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverySnapshotRef {
+    pub name: Vec<u8>,
+    pub file_id: [u64; 2],
+}
+
 /// Decoded crash recovery snapshot returned by `Event::RecoveryProbed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveredFile {
     pub doc: Doc,
     pub eol: Eol,
-    pub rec_paths: Vec<String>,
+    pub cleanup: RecoveryCleanup,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,23 +119,25 @@ pub enum Event {
     Run(String),
     Disk {
         target: StatTarget,
-        path: String,
+        path: FilePath,
         state: DiskState,
     },
     Written {
         id: BufferId,
-        path: String,
+        path: FilePath,
         result: Result<DiskState, String>,
     },
     FileRead {
         target: ReadTarget,
-        path: String,
-        result: Result<Option<RawFile>, String>,
+        path: FilePath,
+        result: Result<ReadOutcome, String>,
     },
     RecoveryProbed {
         id: BufferId,
-        rec: Option<RecoveredFile>,
+        result: Result<Option<RecoveredFile>, String>,
     },
+    /// Reports a cleanup failure; successful cleanup does not change the editor.
+    RecoveryCleanupFailed(String),
     /// Raw stdout and stderr of a shell command, or the reason it did not start.
     ShellDone(Result<String, String>),
     /// Error text when the Lua command failed. The core shows its first line.

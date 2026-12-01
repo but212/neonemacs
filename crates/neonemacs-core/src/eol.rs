@@ -1,5 +1,6 @@
 use crate::{Doc, DocBuilder};
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 use memchr::memchr_iter;
 use triomphe::AllocError;
 
@@ -29,6 +30,48 @@ impl Eol {
     }
 }
 
+/// Streams `doc` encoded with `eol` line endings into `emit`.
+///
+/// # Errors
+/// Returns the first error produced by `emit`.
+pub fn encode_doc_eol<E>(
+    doc: &Doc,
+    eol: Eol,
+    mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    let flow = doc
+        .try_for_each_slice(0..doc.total_bytes(), |chunk| {
+            let res = match eol {
+                Eol::Lf => emit(chunk),
+                Eol::Crlf => {
+                    let mut last = 0;
+                    let mut err = None;
+                    for i in memchr_iter(b'\n', chunk) {
+                        if let Err(e) = emit(&chunk[last..i]).and_then(|()| emit(b"\r\n")) {
+                            err = Some(e);
+                            break;
+                        }
+                        last = i + 1;
+                    }
+                    match err {
+                        Some(e) => Err(e),
+                        None if last < chunk.len() => emit(&chunk[last..]),
+                        None => Ok(()),
+                    }
+                }
+            };
+            match res {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(e) => ControlFlow::Break(e),
+            }
+        })
+        .expect("full range is valid");
+    match flow {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(e) => Err(e),
+    }
+}
+
 /// Streams raw file chunks into a `Doc` while detecting and normalizing CRLF line endings.
 #[derive(Debug, Default)]
 pub struct EolStreamDecoder {
@@ -42,13 +85,6 @@ impl EolStreamDecoder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Feeds one raw chunk from disk, handling `\r\n` pairs split across chunk boundaries.
-    #[must_use]
-    pub fn push_chunk(self, chunk: &[u8]) -> Self {
-        self.try_push_chunk(chunk)
-            .expect("cannot allocate decoded text")
     }
 
     /// Decodes a chunk, returning an error if normalization or slice allocation fails.
@@ -102,12 +138,6 @@ impl EolStreamDecoder {
         Ok(self)
     }
 
-    /// Finalizes the `Doc` and returns the detected `Eol` (`None` if no `\n` was seen).
-    #[must_use]
-    pub fn finish(self) -> (Doc, Option<Eol>) {
-        self.try_finish().expect("cannot allocate decoded document")
-    }
-
     /// Finalizes the decoded document, returning an error if allocation fails.
     pub fn try_finish(mut self) -> Result<(Doc, Option<Eol>), AllocError> {
         if self.pending_cr {
@@ -131,7 +161,11 @@ mod tests {
     use crate::Unit;
 
     fn decode(raw: &[u8], default: Eol) -> (Eol, Doc) {
-        let (doc, eol) = EolStreamDecoder::new().push_chunk(raw).finish();
+        let (doc, eol) = EolStreamDecoder::new()
+            .try_push_chunk(raw)
+            .unwrap()
+            .try_finish()
+            .unwrap();
         (eol.unwrap_or(default), doc)
     }
 
@@ -183,10 +217,13 @@ mod tests {
     #[test]
     fn stream_decoder_handles_split_crlf_and_trailing_cr() {
         let dec = EolStreamDecoder::new()
-            .push_chunk(b"a\r")
-            .push_chunk(b"\nb\r")
-            .push_chunk(b"c\r");
-        let (doc, eol) = dec.finish();
+            .try_push_chunk(b"a\r")
+            .unwrap()
+            .try_push_chunk(b"\nb\r")
+            .unwrap()
+            .try_push_chunk(b"c\r")
+            .unwrap();
+        let (doc, eol) = dec.try_finish().unwrap();
         assert_eq!(eol, Some(Eol::Crlf));
         assert_eq!(doc, Doc::from_bytes(b"a\nb\rc\r"));
     }
@@ -194,10 +231,14 @@ mod tests {
     #[test]
     fn stream_decoder_preserves_multibyte_utf8_across_chunks() {
         let (doc, eol) = EolStreamDecoder::new()
-            .push_chunk(&[0xEA])
-            .push_chunk(&[0xB0, 0x80, b'\r'])
-            .push_chunk(b"\n")
-            .finish();
+            .try_push_chunk(&[0xEA])
+            .unwrap()
+            .try_push_chunk(&[0xB0, 0x80, b'\r'])
+            .unwrap()
+            .try_push_chunk(b"\n")
+            .unwrap()
+            .try_finish()
+            .unwrap();
         assert_eq!(eol, Some(Eol::Crlf));
         assert_eq!(doc.decode_at(0), Some((Unit::Char('가'), 3)));
         assert!(!doc.is_boundary(1));

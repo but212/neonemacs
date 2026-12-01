@@ -3,7 +3,6 @@
 
 use super::{Buffer, Editor, LastCommand, Window};
 use crate::Unit;
-use crate::config::Toggles;
 use crate::effect::Effects;
 use crate::undo::{Edit, RecordedEdit};
 use crate::width::{column, unit_width};
@@ -26,9 +25,9 @@ impl Editor {
 
         let span = edit.span;
         let mut dropped_res = None;
-        let undo_limit = self.settings.config.undo_limit;
+        let undo_limit = self.settings.config.undo_limit();
         self.buffers = self.buffers.with_buffer(id, |buf| {
-            let (buf, dropped) = buf.apply_recorded(edit, |a| span.remap(a), undo_limit);
+            let (buf, dropped) = buf.apply_recorded(edit, undo_limit);
             dropped_res = dropped;
             buf
         });
@@ -97,7 +96,7 @@ impl Editor {
         if applied.is_none() || killed.total_bytes() == 0 {
             return ed;
         }
-        let max = ed.config().kill_ring_max;
+        let max = ed.config().kill_ring_max();
         let ed = if ed.prev == LastCommand::Kill || ed.last == LastCommand::Kill {
             ed.with_kill_ring(|kr| kr.append_last(killed))
         } else {
@@ -121,7 +120,7 @@ impl Editor {
     /// Ends the current undo group.
     #[must_use]
     pub fn boundary(self) -> Self {
-        let limit = self.settings.config.undo_limit;
+        let limit = self.settings.config.undo_limit();
         self.with_current_buffer(|b| b.close_undo(limit))
     }
 
@@ -147,7 +146,7 @@ impl Editor {
     pub fn self_insert(mut self, c: char) -> Self {
         let count = match self.prev {
             LastCommand::Insert { count }
-                if count < self.settings.config.amalgamating_undo_limit =>
+                if count < self.settings.config.amalgamating_undo_limit() =>
             {
                 count + 1
             }
@@ -157,21 +156,20 @@ impl Editor {
             }
         };
         let at = self.buffer().text().floor_boundary(self.window().point);
-        let (ed, applied, len) =
-            if c == '\t' && self.settings.config.toggles.contains(Toggles::EXPAND_TABS) {
-                let m = self.settings.config.metrics();
-                let col = column(self.buffer().text(), at, m);
-                let spaces = unit_width(Unit::Char('\t'), col, m);
-                let bytes = alloc::vec![b' '; spaces];
-                let (ed, applied) = self.apply(Edit::insert(at, bytes));
-                (ed, applied, spaces)
-            } else {
-                let mut utf8 = [0u8; 4];
-                let s = c.encode_utf8(&mut utf8);
-                let len = s.len();
-                let (ed, applied) = self.apply(Edit::insert(at, s.as_bytes()));
-                (ed, applied, len)
-            };
+        let (ed, applied, len) = if c == '\t' && self.settings.config.expand_tabs() {
+            let m = self.settings.config.metrics();
+            let col = column(self.buffer().text(), at, m);
+            let spaces = unit_width(Unit::Char('\t'), col, m);
+            let bytes = alloc::vec![b' '; spaces];
+            let (ed, applied) = self.apply(Edit::insert(at, bytes));
+            (ed, applied, spaces)
+        } else {
+            let mut utf8 = [0u8; 4];
+            let s = c.encode_utf8(&mut utf8);
+            let len = s.len();
+            let (ed, applied) = self.apply(Edit::insert(at, s.as_bytes()));
+            (ed, applied, len)
+        };
         if applied.is_none() {
             return ed;
         }
@@ -232,7 +230,9 @@ impl Editor {
         let id = ed.window().buffer;
         let groups = ed.buffer_by_id(id).undo().groups().len();
         let (idx, prev_redo) = match ed.prev {
-            LastCommand::Undo { next, redo_count } => (next.checked_sub(1), redo_count),
+            LastCommand::Undo { next, redo_count } => {
+                (next.checked_sub(1).filter(|&i| i < groups), redo_count)
+            }
             _ => (groups.checked_sub(1), 0),
         };
         let Some(idx) = idx else {
@@ -262,7 +262,9 @@ impl Editor {
             LastCommand::Undo { redo_count, .. } if redo_count > 0 => {
                 groups.checked_sub(1).map(|t| (t, redo_count))
             }
-            LastCommand::Redo { next, remaining } if remaining > 0 => Some((next, remaining)),
+            LastCommand::Redo { next, remaining } if remaining > 0 && next < groups => {
+                Some((next, remaining))
+            }
             _ => None,
         };
         let Some((target, prev_rem)) = target else {
@@ -284,11 +286,6 @@ impl Editor {
 }
 
 #[cfg(test)]
-fn remap(edit: &Edit, a: usize) -> usize {
-    RecordedEdit::from(edit.clone()).span.remap(a)
-}
-
-#[cfg(test)]
 mod tests {
     use alloc::format;
     use alloc::vec;
@@ -297,12 +294,7 @@ mod tests {
     use crate::Doc;
     use crate::config::Config;
     use crate::keymap::{Code, Key};
-    use crate::test_support::{press, run_command, text};
-
-    fn editor_with(s: &str) -> Editor {
-        Editor::new(Config::default())
-            .with_current_buffer(|b| b.with_text(Doc::from_bytes(s.as_bytes())))
-    }
+    use crate::test_support::{editor_with, press, run_command, text};
 
     fn type_char(ed: Editor, c: char) -> Editor {
         run_command(ed, |e, fx| (e.self_insert(c), fx))
@@ -395,6 +387,7 @@ mod tests {
                     let del = Edit::delete(pos, removed);
                     let ins = Edit::insert(pos, vec![b'i'; inserted]);
                     for a in 0..14 {
+                        let remap = |edit: &Edit, x| RecordedEdit::from(edit.clone()).span.remap(x);
                         assert_eq!(
                             remap(&replace, a),
                             remap(&ins, remap(&del, a)),
@@ -415,7 +408,7 @@ mod tests {
                     FilePath::resolve("", "f.txt"),
                     DiskState::Unknown,
                 ))
-                .record_saved(DiskState::Unknown)
+                .record_saved(DiskState::Unknown, 1 << 20)
         })
     }
 
@@ -443,10 +436,19 @@ mod tests {
         assert!(!ed.buffer().modified());
     }
 
+    use crate::{Setting, Value};
+
+    fn config_with_undo_limit(limit: i64) -> Config {
+        Config::default()
+            .set(Setting::UndoLimit, Value::Int(limit))
+            .unwrap()
+    }
+
     #[test]
     fn a_save_after_the_edit_makes_undo_modified() {
         let ed = type_char(saved(""), 'a');
-        let ed = ed.with_current_buffer(|b| b.record_saved(crate::file::DiskState::Unknown));
+        let ed =
+            ed.with_current_buffer(|b| b.record_saved(crate::file::DiskState::Unknown, 1 << 20));
         let ed = undo(ed);
         assert_eq!(text(&ed), "");
         assert!(ed.buffer().modified());
@@ -455,10 +457,7 @@ mod tests {
     #[test]
     fn trimmed_history_never_reports_clean() {
         // The group opened on the clean text is trimmed away, so equal text stays "modified".
-        let ed = saved("").set_config(Config {
-            undo_limit: 1,
-            ..Config::default()
-        });
+        let ed = saved("").set_config(config_with_undo_limit(1));
         let ed = type_char(ed, 'a');
         let ed = run_command(ed, |e, fx| {
             let (e, _) = e.apply(Edit::delete(0, 1));
@@ -471,10 +470,7 @@ mod tests {
     #[test]
     fn chained_undo_stays_on_the_right_group_when_the_log_is_trimmed() {
         // Undoing c adds a 3-byte backing charge to the three 1-byte groups. The limit drops "a".
-        let ed = editor_with("").set_config(Config {
-            undo_limit: 5,
-            ..Config::default()
-        });
+        let ed = editor_with("").set_config(config_with_undo_limit(5));
         // A command in between closes each group, so every character is its own undo step.
         let split = |ed: Editor| {
             run_command(ed, |e, fx| {
@@ -517,10 +513,7 @@ mod tests {
         let original = Doc::from_bytes(&[0xC3, b'X', 0xA9]);
         for limit in [2, 3] {
             let ed = editor_with("")
-                .set_config(Config {
-                    undo_limit: limit,
-                    ..Config::default()
-                })
+                .set_config(config_with_undo_limit(limit))
                 .with_current_buffer(|b| b.with_text(original.clone()))
                 .delete_only(1, 2)
                 .boundary();
@@ -535,10 +528,7 @@ mod tests {
 
     #[test]
     fn undo_limit_evicts_replacements_that_retain_a_full_slice_each() {
-        let ed = editor_with(&"a".repeat(1024)).set_config(Config {
-            undo_limit: 2048,
-            ..Config::default()
-        });
+        let ed = editor_with(&"a".repeat(1024)).set_config(config_with_undo_limit(2048));
         let ed = [b"b", b"c", b"d"].into_iter().fold(ed, |ed, byte| {
             ed.apply(Edit::replace(512, 1, Doc::from_bytes(byte)))
                 .0
@@ -645,10 +635,11 @@ mod tests {
 
     #[test]
     fn amalgamating_undo_limit_sets_the_typed_group_size() {
-        let ed = Editor::new(Config {
-            amalgamating_undo_limit: 2,
-            ..Config::default()
-        });
+        let ed = Editor::new(
+            Config::default()
+                .set(Setting::AmalgamatingUndoLimit, Value::Int(2))
+                .unwrap(),
+        );
         let ed = crate::test_support::typ(ed, "abcde");
         let ed = crate::test_support::keys(ed, "C-/");
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"abcd"));
@@ -658,10 +649,11 @@ mod tests {
 
     #[test]
     fn kill_ring_max_setting_bounds_the_ring() {
-        let ed = Editor::new(Config {
-            kill_ring_max: 1,
-            ..Config::default()
-        });
+        let ed = Editor::new(
+            Config::default()
+                .set(Setting::KillRingMax, Value::Int(1))
+                .unwrap(),
+        );
         let (ed, id) = ed.add_buffer("test", Doc::from_bytes(b"ab"), crate::editor::Backing::None);
         let ed = ed.with_window(|w| Window {
             buffer: id,
@@ -677,10 +669,9 @@ mod tests {
     }
 
     fn soft_tabs(s: &str) -> Editor {
-        let config = Config {
-            toggles: Toggles::DEFAULT.union(Toggles::EXPAND_TABS),
-            ..Config::default()
-        };
+        let config = Config::default()
+            .set(Setting::ExpandTabs, Value::Bool(true))
+            .unwrap();
         Editor::new(config).with_current_buffer(|b| b.with_text(Doc::from_bytes(s.as_bytes())))
     }
 
@@ -693,11 +684,13 @@ mod tests {
             (8, "가", 6),
             (4, "", 4),
         ] {
-            let ed = Editor::new(Config {
-                toggles: Toggles::DEFAULT.union(Toggles::EXPAND_TABS),
-                tab_width,
-                ..Config::default()
-            })
+            let ed = Editor::new(
+                Config::default()
+                    .set(Setting::ExpandTabs, Value::Bool(true))
+                    .unwrap()
+                    .set(Setting::TabWidth, Value::Int(tab_width))
+                    .unwrap(),
+            )
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(before.as_bytes())));
             let ed = ed.with_window(|w| Window {
                 point: before.len(),
@@ -796,11 +789,8 @@ mod tests {
 
     #[test]
     fn redo_handles_undo_limit_trimming_without_panic() {
-        let ed = Editor::new(Config {
-            undo_limit: 4,
-            ..Config::default()
-        })
-        .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"")));
+        let ed = Editor::new(config_with_undo_limit(4))
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"")));
         let ed = type_char(ed, 'a');
         let ed = run_command(ed, |e, fx| (e, fx));
         let ed = type_char(ed, 'b');
@@ -846,5 +836,96 @@ mod tests {
         let ed = undo(ed);
         assert_eq!(ed.message(), "No further undo information");
         assert_eq!(ed.last(), LastCommand::Other);
+    }
+
+    #[test]
+    fn undo_after_shell_done_replacement_does_not_panic() {
+        let (ed, _) = crate::step(
+            editor_with(""),
+            crate::effect::Event::ShellDone(Ok("init1\ninit2\n".to_owned())),
+        );
+        let out_id = ed
+            .buffers()
+            .find_by_name("*Shell Command Output*")
+            .expect("output buffer")
+            .id();
+        let ed = crate::commands::switch_to(ed, out_id);
+        let ed = crate::test_support::keys(crate::test_support::typ(ed, "a"), "C-a");
+        let ed = crate::test_support::keys(crate::test_support::typ(ed, "b"), "C-a");
+        let ed = crate::test_support::typ(ed, "c");
+        let ed = crate::test_support::keys(ed, "C-/");
+        let (ed, _) = crate::step(ed, crate::effect::Event::ShellDone(Ok("x\ny\n".to_owned())));
+        let ed = crate::test_support::keys(ed, "C-/");
+        assert_eq!(text(&ed), "x\ny");
+        assert_eq!(ed.message(), "No further undo information");
+    }
+
+    #[test]
+    fn redo_bounds_safety_after_replacement() {
+        let (ed, _) = crate::step(
+            editor_with(""),
+            crate::effect::Event::ShellDone(Ok("init1\ninit2\n".to_owned())),
+        );
+        let out_id = ed
+            .buffers()
+            .find_by_name("*Shell Command Output*")
+            .expect("output buffer")
+            .id();
+        let ed = crate::commands::switch_to(ed, out_id);
+        let ed = crate::test_support::keys(crate::test_support::typ(ed, "a"), "C-a");
+        let ed = crate::test_support::keys(crate::test_support::typ(ed, "b"), "C-a");
+        let ed = crate::test_support::typ(ed, "c");
+        let ed = undo(undo(undo(ed)));
+        let ed = redo(ed);
+        let (ed, _) = crate::step(ed, crate::effect::Event::ShellDone(Ok("x\ny\n".to_owned())));
+        let ed = redo(ed);
+        assert_eq!(text(&ed), "x\ny");
+        assert_eq!(ed.message(), "No further redo information");
+
+        let stale = editor_with("z")
+            .set_last(LastCommand::Redo {
+                next: 5,
+                remaining: 2,
+            })
+            .begin_command();
+        let (stale, _) = stale.redo(Vec::new());
+        assert_eq!(stale.message(), "No further redo information");
+    }
+
+    #[test]
+    fn yank_pop_after_shell_done_does_not_overwrite_new_content() {
+        let ed = editor_with("").with_kill_ring(|kr| {
+            kr.push(Doc::from_bytes(b"first"), 120)
+                .push(Doc::from_bytes(b"second"), 120)
+        });
+        let (ed, _) = crate::step(
+            ed,
+            crate::effect::Event::ShellDone(Ok("init1\ninit2\n".to_owned())),
+        );
+        let out_id = ed
+            .buffers()
+            .find_by_name("*Shell Command Output*")
+            .expect("output buffer")
+            .id();
+        let ed = crate::commands::switch_to(ed, out_id);
+        let ed = crate::test_support::keys(ed, "C-y");
+        let (ed, _) = crate::step(
+            ed,
+            crate::effect::Event::ShellDone(Ok("line1\nline2\n".to_owned())),
+        );
+        let (ed, _) = crate::step(ed, crate::effect::Event::Run("yank-pop".to_owned()));
+        assert_eq!(text(&ed), "line1\nline2");
+        assert_eq!(ed.message(), "Previous command was not a yank");
+    }
+
+    #[test]
+    fn record_saved_trims_oversized_open_undo_group() {
+        let ed = saved("12345");
+        let (ed, _) = ed.apply(Edit::delete(0, 5));
+        assert_eq!(ed.buffer().undo().groups().len(), 1);
+        let ed = ed.with_current_buffer(|b| b.record_saved(crate::file::DiskState::Unknown, 4));
+        assert!(ed.buffer().undo().groups().is_empty());
+        let ed = undo(ed);
+        assert_eq!(ed.message(), "No further undo information");
     }
 }

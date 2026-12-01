@@ -1,176 +1,136 @@
 //! Lua `buffer` table: reads and edits the selected buffer from Lua.
 
-use super::{editor_ref, mutate_editor};
-use mlua::{Lua, Scope, Table};
-use neonemacs_core::{line_end, line_start};
-use std::cell::RefCell;
-
-#[derive(Clone, Copy)]
-enum CaseMode {
-    Up,
-    Down,
-    Cap,
-}
-
-impl CaseMode {
-    fn parse(mode: &str) -> mlua::Result<Self> {
-        match mode {
-            "up" => Ok(Self::Up),
-            "down" => Ok(Self::Down),
-            "cap" => Ok(Self::Cap),
-            _ => Err(mlua::Error::RuntimeError(format!(
-                "invalid case mode: {mode}"
-            ))),
-        }
-    }
-}
-
-/// Converts valid UTF-8 chunks according to `mode`, preserving raw non-UTF-8 bytes.
-fn convert_utf8_case(mode: CaseMode, bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut first_char = true;
-    let mut buf = [0u8; 4];
-    for chunk in bytes.utf8_chunks() {
-        let valid = chunk.valid();
-        match mode {
-            CaseMode::Up => out.extend_from_slice(valid.to_uppercase().as_bytes()),
-            CaseMode::Down => out.extend_from_slice(valid.to_lowercase().as_bytes()),
-            CaseMode::Cap => {
-                for ch in valid.chars() {
-                    if first_char {
-                        first_char = false;
-                        for u in ch.to_uppercase() {
-                            out.extend_from_slice(u.encode_utf8(&mut buf).as_bytes());
-                        }
-                    } else {
-                        for l in ch.to_lowercase() {
-                            out.extend_from_slice(l.encode_utf8(&mut buf).as_bytes());
-                        }
-                    }
-                }
-            }
-        }
-        out.extend_from_slice(chunk.invalid());
-    }
-    out
-}
+use super::{active_context, editor_ref, mutate_editor};
+use mlua::{Lua, Table};
+use neonemacs_core::{line_end, line_start, word_range};
 
 #[allow(clippy::too_many_lines)]
-pub(super) fn install_buffer_api<'lua, 'scope>(
-    lua: &'lua Lua,
-    scope: &'lua Scope<'lua, 'scope>,
-    g: &Table,
-    cell: &'scope RefCell<crate::shell::EditorSlot>,
-) -> mlua::Result<()> {
+pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
     let buffer_table = lua.create_table()?;
     buffer_table.set(
         "point",
-        scope.create_function(|_, ()| Ok(editor_ref(cell).window().point))?,
+        lua.create_function(|lua, ()| {
+            let ctx = active_context(lua)?;
+            Ok(editor_ref(&ctx.cell).window().point)
+        })?,
     )?;
     buffer_table.set(
         "set_point",
-        scope.create_function(|_, pos: usize| {
-            mutate_editor(cell, |ed| ed.move_point(pos));
+        lua.create_function(|lua, pos: usize| {
+            let ctx = active_context(lua)?;
+            mutate_editor(&ctx.cell, |ed| ed.move_point(pos));
             Ok(())
         })?,
     )?;
     buffer_table.set(
         "len",
-        scope.create_function(|_, ()| Ok(editor_ref(cell).buffer().text().total_bytes()))?,
+        lua.create_function(|lua, ()| {
+            let ctx = active_context(lua)?;
+            Ok(editor_ref(&ctx.cell).buffer().text().total_bytes())
+        })?,
     )?;
     buffer_table.set(
         "get_text",
-        scope.create_function(|lua, (start, end): (Option<usize>, Option<usize>)| {
-            let ed = editor_ref(cell);
-            let bytes = neonemacs_core::doc_range_bytes(
-                ed.buffer().text(),
-                start.unwrap_or(0)..end.unwrap_or(usize::MAX),
-            );
+        lua.create_function(|lua, (start, end): (Option<usize>, Option<usize>)| {
+            // Lua string allocation can run GC callbacks that need app-data access.
+            let bytes = {
+                let ctx = active_context(lua)?;
+                let ed = editor_ref(&ctx.cell);
+                neonemacs_core::doc_range_bytes(
+                    ed.buffer().text(),
+                    start.unwrap_or(0)..end.unwrap_or(usize::MAX),
+                )
+            };
             lua.create_string(&bytes)
         })?,
     )?;
     buffer_table.set(
         "line_start",
-        scope.create_function(|_, pos: usize| {
-            Ok(line_start(editor_ref(cell).buffer().text(), pos))
+        lua.create_function(|lua, pos: usize| {
+            let ctx = active_context(lua)?;
+            Ok(line_start(editor_ref(&ctx.cell).buffer().text(), pos))
         })?,
     )?;
     buffer_table.set(
         "line_end",
-        scope
-            .create_function(|_, pos: usize| Ok(line_end(editor_ref(cell).buffer().text(), pos)))?,
+        lua.create_function(|lua, pos: usize| {
+            let ctx = active_context(lua)?;
+            Ok(line_end(editor_ref(&ctx.cell).buffer().text(), pos))
+        })?,
+    )?;
+    buffer_table.set(
+        "word_range",
+        lua.create_function(|lua, (pos, backward): (usize, bool)| {
+            let ctx = active_context(lua)?;
+            let word = word_range(editor_ref(&ctx.cell).buffer().text(), pos, backward);
+            Ok(word.map_or((None, None), |(start, end)| (Some(start), Some(end))))
+        })?,
     )?;
     buffer_table.set(
         "width",
-        scope.create_function(|_, s: mlua::LuaString| {
-            let ed = editor_ref(cell);
-            let m = ed.config().metrics();
+        lua.create_function(|lua, s: mlua::LuaString| {
+            let ctx = active_context(lua)?;
+            let m = editor_ref(&ctx.cell).config().metrics();
             let bytes = s.as_bytes();
-            let lossy = String::from_utf8_lossy(&bytes);
-            Ok(crate::core::str_width(&lossy, m))
+            Ok(crate::core::width::bytes_width(&bytes, m))
         })?,
     )?;
     buffer_table.set(
         "insert",
-        scope.create_function(|_, (pos, text): (usize, mlua::LuaString)| {
+        lua.create_function(|lua, (pos, text): (usize, mlua::LuaString)| {
+            let ctx = active_context(lua)?;
             let bytes = text.as_bytes();
-            mutate_editor(cell, |ed| ed.insert_at(pos, &bytes));
+            mutate_editor(&ctx.cell, |ed| ed.insert_at(pos, &bytes));
             Ok(())
         })?,
     )?;
     buffer_table.set(
         "delete",
-        scope.create_function(|_, (start, end): (usize, usize)| {
-            mutate_editor(cell, |ed| ed.delete_only(start, end));
+        lua.create_function(|lua, (start, end): (usize, usize)| {
+            let ctx = active_context(lua)?;
+            mutate_editor(&ctx.cell, |ed| ed.delete_only(start, end));
             Ok(())
         })?,
     )?;
     buffer_table.set(
         "kill",
-        scope.create_function(|_, (start, end): (usize, usize)| {
-            mutate_editor(cell, |ed| ed.kill_range(start, end));
+        lua.create_function(|lua, (start, end): (usize, usize)| {
+            let ctx = active_context(lua)?;
+            mutate_editor(&ctx.cell, |ed| ed.kill_range(start, end));
             Ok(())
         })?,
     )?;
     buffer_table.set(
         "replace",
-        scope.create_function(|_, (start, end, text): (usize, usize, mlua::LuaString)| {
+        lua.create_function(|lua, (start, end, text): (usize, usize, mlua::LuaString)| {
+            let ctx = active_context(lua)?;
             let bytes = text.as_bytes();
-            let applied =
-                crate::shell::with_editor_cell(cell, |ed| ed.replace_range(start, end, &bytes));
+            let applied = crate::shell::with_editor_cell(&ctx.cell, |ed| {
+                ed.replace_range(start, end, &bytes)
+            });
             Ok(applied)
         })?,
     )?;
     buffer_table.set(
-        "case_convert",
-        scope.create_function(|lua, (mode, text): (String, mlua::LuaString)| {
-            let mode = CaseMode::parse(&mode)?;
-            let bytes = text.as_bytes();
-            let out = convert_utf8_case(mode, &bytes);
-            lua.create_string(&out)
+        "mark",
+        lua.create_function(|lua, ()| {
+            let ctx = active_context(lua)?;
+            Ok(editor_ref(&ctx.cell).buffer().mark())
         })?,
     )?;
     buffer_table.set(
-        "mark",
-        scope.create_function(|_, ()| Ok(editor_ref(cell).buffer().mark()))?,
+        "mark_active",
+        lua.create_function(|lua, ()| {
+            let ctx = active_context(lua)?;
+            Ok(editor_ref(&ctx.cell).buffer().mark_active())
+        })?,
     )?;
     buffer_table.set(
         "set_mark",
-        scope.create_function(|_, pos: Option<usize>| {
-            mutate_editor(cell, |ed| ed.with_current_buffer(|b| b.set_mark(pos)));
+        lua.create_function(|lua, pos: Option<usize>| {
+            let ctx = active_context(lua)?;
+            mutate_editor(&ctx.cell, |ed| ed.with_current_buffer(|b| b.set_mark(pos)));
             Ok(())
-        })?,
-    )?;
-    buffer_table.set(
-        "comment_prefix",
-        scope.create_function(|_, ()| {
-            let ed = editor_ref(cell);
-            let prefix = ed
-                .syntax_registry()
-                .find_by_filename(ed.buffer().name())
-                .and_then(|d| d.line_comment.as_deref())
-                .map(str::to_owned);
-            Ok(prefix)
         })?,
     )?;
     g.set("buffer", buffer_table)?;
@@ -181,7 +141,9 @@ pub(super) fn install_buffer_api<'lua, 'scope>(
 mod tests {
     use crate::core::Config;
     use crate::core::Editor;
-    use crate::shell::lua::{bootstrap, new_state, test_script as script};
+    use crate::shell::lua::new_state;
+    use crate::shell::lua::tests::script;
+    use crate::shell::test_helpers::bootstrap;
 
     #[test]
     fn set_mark_and_query_from_lua_manage_active_region() {
@@ -200,12 +162,41 @@ mod tests {
             ed,
             r#"
             assert(buffer.mark() == 5, "mark should be 5")
+            assert(buffer.mark_active() == true, "mark_active should be true")
             buffer.set_mark(nil)
+            assert(buffer.mark_active() == false, "mark_active should be false")
         "#,
         );
         res.unwrap();
         assert!(!ed.buffer().mark_active());
         assert_eq!(ed.buffer().mark(), None);
+
+        let (ed, res) = script(
+            &lua,
+            ed.with_current_buffer(|b| b.set_mark(Some(3)).deactivate_mark()),
+            r#"
+            assert(buffer.mark() == 3)
+            assert(buffer.mark_active() == false)
+            "#,
+        );
+        res.unwrap();
+        assert_eq!(ed.buffer().mark(), Some(3));
+        assert!(!ed.buffer().mark_active());
+    }
+
+    #[test]
+    fn buffer_width_matches_bytes_width_for_raw_utf8_bytes() {
+        let lua = new_state().unwrap();
+        let ed = Editor::new(Config::default());
+        let (_, res) = script(
+            &lua,
+            ed,
+            r#"
+            assert(buffer.width(string.char(0x85)) == 3)
+            assert(buffer.width(string.char(0xF0, 0x9F)) == 4)
+            "#,
+        );
+        res.unwrap();
     }
 
     #[test]
@@ -288,7 +279,7 @@ mod tests {
         result.unwrap();
         assert_eq!(
             ed.kill_ring().entries(),
-            &[neonemacs::core::Doc::from_bytes(b"hi ")]
+            &[crate::core::Doc::from_bytes(b"hi ")]
         );
     }
 
@@ -302,10 +293,6 @@ mod tests {
             crate::core::Backing::None,
         );
         let ed = ed.with_window(|w| crate::core::Window { buffer: id, ..w });
-
-        // comment_prefix for rust buffer
-        let (ed, res) = script(&lua, ed, r#"assert(buffer.comment_prefix() == "//")"#);
-        res.unwrap();
 
         // message FFI
         let (ed, res) = script(&lua, ed, r#"message("hello from lua")"#);
@@ -336,7 +323,7 @@ mod tests {
     fn replace_is_single_undo_step_and_word_case_commands_work() {
         use crate::core::Doc;
         use crate::core::effect::Event;
-        use crate::shell::handle;
+        use crate::shell::test_helpers::handle;
 
         let lua = new_state().unwrap();
         let ed = bootstrap(Editor::new(Config::default()), &lua);
@@ -379,10 +366,25 @@ mod tests {
     }
 
     #[test]
+    fn upcase_word_handles_a_word_larger_than_the_lua_heap() {
+        use crate::core::{Doc, effect::Event};
+        use crate::shell::test_helpers::handle;
+
+        let lua = new_state().unwrap();
+        let len = 17 << 20;
+        let doc = Doc::from_bytes(&vec![b'a'; len]);
+        let ed = bootstrap(Editor::default(), &lua).with_current_buffer(|b| b.with_text(doc));
+        let ed = handle(ed, Some(&lua), Event::Run("upcase-word".to_owned()));
+        assert_eq!(ed.message(), "");
+        assert_eq!(ed.window().point, len);
+        assert_eq!(*ed.buffer().text(), Doc::from_bytes(&vec![b'A'; len]));
+    }
+
+    #[test]
     fn word_case_commands_respect_read_only_and_buffer_end() {
         use crate::core::Doc;
         use crate::core::effect::Event;
-        use crate::shell::handle;
+        use crate::shell::test_helpers::handle;
 
         let lua = new_state().unwrap();
         let ed = bootstrap(Editor::new(Config::default()), &lua);

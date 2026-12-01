@@ -19,19 +19,19 @@ The system partitions strictly into a pure functional core and an imperative she
   - Zero `std` / I/O dependencies (I-14): never imports `std`, `mlua`, `crossterm`, `std::fs`, or `std::process`.
   - Zero `&mut` references in public and internal signatures (I-18); updates proceed via value ownership transfer (`Editor -> Editor`, `Buffer -> Buffer`, `WindowManager -> WindowManager`).
   - Built-in command dispatch: `BUILTINS` function-pointer table `fn(Editor, Effects) -> (Editor, Effects)`.
-  - Module privacy: `lib.rs` curates the re-export surface; internal modules (`editor/`, `commands/`, `dispatch.rs`, `width.rs`) remain private.
+  - Module privacy: `lib.rs` curates the re-export surface (`effect`, `render`, and `width` are `pub mod`); internal modules (`editor/`, `commands/`, `dispatch.rs`) remain private.
 - **Shell (`src/shell`)**:
-  - Owns `Editor` within `RefCell<Option<Editor>>` and extracts it during `step` (I-21).
+  - Holds `Editor` in `RefCell<Option<Editor>>` during effect execution and Lua API calls. A transition takes the editor out and puts the returned editor back before running any effects (I-21).
   - Terminal I/O: raw mode, alternate screen buffer, differential ANSI rendering (`session/screen.rs`).
   - Storage I/O: single-pass atomic temp-file saves (`registore.rs`), lexical path resolution, external modification detection (`file.rs`).
-  - Process execution: background worker threads for non-blocking shell commands (`process.rs`).
+  - Process execution: background worker threads for non-blocking shell commands (`src/shell/mod.rs`).
   - Scripting: embedded Lua 5.4 runtime and bundled script evaluation (`lua/`).
   - Startup orchestration: command-line flag parsing and initial editor construction (`startup/`).
 - **Effect & Event contracts**:
-  - `Effect`: `StatDisk`, `WriteFile`, `ReadFile`, `RunShell`, `RunLua`, `ReloadInit`, `Suspend`.
-  - `Event`: `Key`, `Run`, `Disk`, `Written`, `FileRead`, `ShellDone`, `LuaDone`, `InitLoaded`.
-- **`Editor` internal state** (`crates/neonemacs-core/src/editor/`, private to `editor`, I-32):
-  - Document & interaction fields directly on `Editor`: `BufferPool`, `WindowManager`, `KillRing`, `Mode`, `last`/`prev` `LastCommand`, echo-area message buffer, `quit` flag.
+  - `Effect`: `StatDisk`, `WriteFile`, `ReadFile`, `ProbeRecovery`, `DeleteRecovery`, `RunShell`, `RunLua`, `ReloadInit`, `Suspend`.
+  - `Event`: `Key`, `Run`, `Disk`, `Written`, `FileRead`, `RecoveryProbed`, `RecoveryCleanupFailed`, `ShellDone`, `LuaDone`, `InitLoaded`.
+- **`Editor` internal state** (`crates/neonemacs-core/src/editor.rs` and `editor/`, private to `editor`, I-32):
+  - Document & interaction fields directly on `Editor`: `BufferPool`, `WindowManager`, `KillRing`, `Mode`, `last`/`prev` `LastCommand`, echo-area message buffer, `quit` flag, `pending_recoveries`.
   - `Settings`: `Config`, `Keymap`, `KeyAliases`, `SyntaxRegistry`, `commands` (`BTreeSet<String>`), `cwd`.
 
 ### 1.2 Platform & Runtime Environment
@@ -58,7 +58,7 @@ The system partitions strictly into a pure functional core and an imperative she
   - `epoch`: Generation counter incremented on baseline changes (`record_saved`, `replace_from_disk`, `mark_clean`, `with_text`).
 - **Buffer & Window invariants**:
   - `BufferPool` contains >= 1 buffer at all times (I-08).
-  - Closing the last buffer spawns an empty `*scratch*`.
+  - Closing the last buffer spawns an empty `*scratch*` with the configured `default-eol`.
   - Closing any visited buffer retargets viewing windows to a surviving buffer (I-08).
   - Multiple windows can observe the same buffer with independent view cursors (`point`) and scroll tops (`top`).
 - **`Unit::Raw`**: Non-UTF-8 (overlong, surrogate, or incomplete) byte preserved byte-exact across open, edit, and save cycles (`D-01`).
@@ -66,8 +66,8 @@ The system partitions strictly into a pure functional core and an imperative she
 - **`FilePath`**: UTF-8 absolute, lexically folded path constructed exclusively through `FilePath::resolve(cwd, input)`. Normalizes `/` and `\` separators while preserving drive/UNC prefixes, drops `.`, folds `..`, rejects symlink traversal. Non-UTF-8 paths are rejected at the shell boundary. Strictly one buffer per path (I-37).
 - **`StatTarget`**: Purpose of disk inspection: `Save(id)` (conflict check before write) or `SaveAs(id)` (overwrite check on existing target).
 - **`ReadTarget`**: Purpose of file load: `Open { line, show }` (new buffer creation) or `Revert(id)` (reloading existing buffer).
-- **Oversized file rejection**: Boundary error when file size exceeds `max-file-size`; `loaded_from` returns `Err(String)` and aborts buffer creation without partial reads (I-04).
-- **`Confirm`**: Modal yes/no confirmation prompt: `SaveExternal`, `OverwriteFile`, `QuitUnsaved`, `KillModified`, `RevertModified`.
+- **Oversized file rejection**: The shell returns `ReadOutcome::TooLarge` without reading the body when the file exceeds the requested `max-file-size`. The core reports the limit and leaves buffers unchanged (I-04).
+- **`Confirm`**: Modal yes/no confirmation prompt: `SaveExternal`, `OverwriteFile`, `QuitUnsaved`, `KillModified`, `RevertModified`, `RecoverFile`.
 - **`Eol`**: Line termination convention (`Lf` `\n` or `Crlf` `\r\n`), determined by majority vote upon reading. Normalized in memory to `\n` (isolated `\r` preserved); CRLF restored upon writing. `toggle-eol` records undoable `Edit::SetEol` and marks the buffer modified.
 
 ### 2.2 Edit History and Anchors
@@ -80,13 +80,13 @@ The system partitions strictly into a pure functional core and an imperative she
   - Clean state restoration (I-41): undo groups opened while clean record save epoch. Undoing the full group restores clean status (`modified = false`) iff epoch matches.
   - Whole-buffer replacements (`Buffer::with_text`: revert, shell output) wipe undo history to prevent stale offset replay (I-34).
   - `Config.undo_limit` governs the undo byte budget (I-35). Undo compacts inverse inserts of at most `CHUNK_CAP` (4 KiB) when they would retain more than `CHUNK_CAP` backing bytes. Each text edit then charges the greater of its logical edit size and the full backing byte lengths retained by its inverse slices, conservatively counting shared allocations more than once. Closed groups exceeding a positive limit are evicted immediately on boundary.
-- **`KillRing`**: Ring buffer of CoW `Doc` slices (`Vec<Doc>`) capped at `kill-ring-max` entries (default 120) per `push` (I-26). `kill_range` and `kill_ring_save` extract slices in $O(\log^2 P)$ worst-case time via `Doc::slice`, consecutive kills (`kill-line`, `kill-word`, `C-w`) merge via `Doc::apply` (I-09), and `yank` / `yank-pop` insert `Doc` directly without UTF-8 re-parsing. `yank-pop` cycles entries strictly immediately after `LastCommand::Yank` (I-38). If the yank joined neighboring bytes into a UTF-8 unit, `yank-pop` leaves the text and ring unchanged.
+- **`KillRing`**: Ring buffer of CoW `Doc` slices (`Vec<Doc>`) capped at `kill-ring-max` entries (default 120) per `push` (I-26). `kill_range` and `kill_ring_save` extract slices in $O(\log P)$ worst-case time via `Doc::slice`, consecutive kills (`kill-line`, `kill-word`, `C-w`) merge via `Doc::apply` (I-09), and `yank` / `yank-pop` insert `Doc` directly without UTF-8 re-parsing. `yank-pop` cycles entries strictly immediately after `LastCommand::Yank` (I-38). If the yank joined neighboring bytes into a UTF-8 unit, `yank-pop` leaves the text and ring unchanged.
 
 ### 2.3 Zero-Overhead Atomic Persistence (Registore)
 
-- **Single-Pass Atomic Rename Swap (`src/shell/registore.rs`)**: Replaces WAL and recovery replay with `registore::persist_with`. Writes stream `Doc::try_for_each_slice` directly to a PID- and sequence-isolated sibling `.filename.<pid>_<seq>.tmp` file (`OpenOptions::create_new(true)`) without intermediate heap copies or double-writes (single-pass `1x` write), call `file.sync_data()` (`fdatasync`), atomically replace the target via `fs::rename`, and best-effort `sync_all()` the parent directory.
+- **Single-Pass Atomic Rename Swap (`src/shell/registore.rs`)**: Replaces WAL and recovery replay with `registore::persist_with`. Writes stream `Doc::try_for_each_slice` directly to a PID- and sequence-isolated sibling `.filename.<pid>_<seq>.tmp` file (`OpenOptions::create_new(true)`) without intermediate heap copies or double-writes (single-pass `1x` write), call `file.sync_data()` (`fdatasync`), atomically replace the target relative to the same open parent directory, and best-effort `sync_all()` the directory. The visited parent is checked before and after the rename; a detected change is reported without marking the buffer clean.
 - **Explicit Save Only**: Persistence occurs strictly on explicit `Effect::WriteFile` (`C-x C-s`, `write-file`), delegated from `file::save_doc` (which preserves symlink canonicalization, permissions, and `Eol::Crlf` encoding). `*scratch*` is ephemeral in memory.
-- **Zero-Code Recovery**: Reading loads the canonical target file directly; failed writes clean up their isolated `.tmp` file while preserving the original target.
+- **Zero-Code Recovery**: Reading loads the canonical target file directly; failures before the rename leave the target untouched and clean up the isolated `.tmp` file.
 
 ### 2.4 Keys, Input, and Modal Interaction
 
@@ -99,8 +99,8 @@ The system partitions strictly into a pure functional core and an imperative she
 ### 2.5 Typography, Display, and Terminal
 
 - **Display Metrics & Width Model**: Visual column calculations decouple display metrics (`Metrics`) from raw byte offsets and character counts. Distinguishes single-column ASCII, double-column East Asian Wide/Fullwidth (Hangul, CJK ideographs), zero-width combining characters, control code representations, and configurable East Asian Ambiguous widths, maintaining alignment across terminal layouts.
-- **Decoupled Visual Projection (`Frame` / `render_into`)**: Viewport scrolling (`scroll`) and window area calculation stay in `neonemacs-core::render`, while cell-grid assembly (`src/shell/render.rs`) produces a flat character grid tagged with abstract semantic style tokens (`TokenKind`) into a reusable double buffer (`ShellSession::curr_cells` / `prev_cells`). Escape code generation and terminal ANSI sequences remain quarantined strictly within `session/screen.rs` (I-22), ensuring rendering diffs, column calculations, and cursor coordinates stay completely escape-free.
-- **Modeline (Status Horizon)**: The status line acts as an informational demarcation between the document viewport and the interaction/echo area. Projects domain invariants: buffer title, disk modification state (`--` clean, `**` modified, `%%` read-only clean, `%*` read-only modified), line-ending convention (`Lf` vs `Crlf`), cursor coordinates, and document scroll percentage.
+- **Decoupled Visual Projection (`Frame` / `render_windows_into`)**: Viewport scrolling (`scroll_with_areas`) and the layout traversal that pairs windows with their rectangles stay in `neonemacs-core::render`, while cell-grid assembly (`src/shell/render.rs`) produces a flat character grid tagged with abstract semantic style tokens (`TokenKind`) into a reusable double buffer (`ShellSession::curr_cells` / `prev_cells`). Escape code generation and terminal ANSI sequences remain quarantined strictly within `session/screen.rs` (I-22), ensuring rendering diffs, column calculations, and cursor coordinates stay completely escape-free.
+- **Modeline (Status Horizon)**: The status line acts as an informational demarcation between the document viewport and the interaction/echo area. Projects domain invariants: buffer title, disk modification state (`--` clean, `**` modified), read-only indicator (` (view)` suffix), line-ending convention (`Lf` vs `Crlf`), cursor coordinates, and document scroll percentage.
 - **Viewport Clamping**: Viewport re-centering and scrolling calculate vertical bounds relative to window height, clamping scroll tops strictly to valid line starts and buffer boundaries.
 
 ### 2.6 Configuration, Lua Runtime, and CLI
@@ -124,7 +124,7 @@ The system partitions strictly into a pure functional core and an imperative she
 
 ### 3.2 Ingress and Buffer Creation
 
-- **Lexical Ingress**: Path resolution normalizes input lexically (`FilePath::resolve`, I-37), focusing existing buffers if the canonical path is already open.
+- **Lexical Ingress**: Input is resolved once (`FilePath::resolve`, I-37). File effects and replies carry that `FilePath` unchanged. Opening a visited path reuses its buffer without reading the file or changing its saved point; interactive `find-file` also selects it.
 - **Boundary Validation**: File size boundaries enforce upfront rejection (I-04) when exceeding configured thresholds, preventing partial allocations or truncated writebacks.
 - **Buffer Reversion**: Reverting a buffer atomically discards unpersisted modifications and synchronizes state with disk baseline, resetting undo history.
 
@@ -143,7 +143,7 @@ The system partitions strictly into a pure functional core and an imperative she
 
 - **Bundled Bootstrap**: The initialization pipeline executes bundled declarative syntax and keymap definitions in fixed sequence prior to user configuration evaluation.
 - **Transactional Sandboxing (I-54)**: User configuration (`init.lua`) executes within an isolated candidate sandbox. Entire script success commits configuration; syntax or runtime failures discard candidate changes, log full diagnostics to `*init-log*`, and surface error summaries without partial state corruption (I-55).
-- **Runtime Hot-Reload (I-58)**: Hot-reloading re-evaluates configuration against a candidate state, atomically swapping settings and the Lua environment upon success while maintaining unbroken continuity for active buffers, windows, kill ring, and undo history. Failures preserve existing runtime settings intact.
+- **Runtime Hot-Reload (I-58)**: Hot-reloading re-evaluates configuration against a candidate state, atomically swapping settings and the Lua environment upon success while maintaining unbroken continuity for active buffers, windows, kill ring, and undo history. Failures preserve the existing settings and Lua runtime without rebuilding a fallback; only startup builds bundled state after a rejection. Lua configuration evaluation uses the same recovery policy as file opening in the session.
 
 ---
 
@@ -151,7 +151,7 @@ The system partitions strictly into a pure functional core and an imperative she
 
 ### 4.1 Core, Shell, and Output
 
-- **Pure state machine with value semantics**: Core state has zero `&mut` signatures (I-18); transitions move ownership via `step(Editor, Event) -> (Editor, Effects)`. The shell owns `Editor` in `RefCell<Option<Editor>>` and extracts it during steps (I-21). Eliminates mutable borrow conflicts across Lua re-entrancy and workers; enables 100% in-memory deterministic testing of file saves and conflicts. *Rejected*: In-place interior mutability; persistent undo files (`.<name>.undo`).
+- **Pure state machine with value semantics**: Core state has zero `&mut` signatures (I-18); transitions move ownership via `step(Editor, Event) -> (Editor, Effects)`. When a shell callback needs to run a transition, it takes `Editor` from the optional slot and restores it without holding the slot borrow across `step` (I-21). Eliminates mutable borrow conflicts across Lua re-entrancy and workers; enables 100% in-memory deterministic testing of file saves and conflicts. *Rejected*: In-place interior mutability; persistent undo files (`.<name>.undo`).
 - **Crate isolation**: Core is isolated in `crates/neonemacs-core`. Purity test (`tests/purity.rs`) forbids dependencies on I/O crates (`crossterm`, `mlua`) and std I/O (`std::fs`, `std::process`) (I-14). Prevents side-effect leakage into domain logic at compile time.
 - **Terminal escape isolation**: `Frame` cells store pure characters and stylistic token tags. ANSI escape generation is deferred entirely to terminal rendering (`session/screen.rs`) (I-22), preventing escapes from corrupting width calculations, cursor placement, and differential diffs.
 - **Synchronous background threads over async runtimes**: Background tasks use dedicated OS threads with standard channels (`mpsc`) polled at 50ms (I-24). Avoids async runtime bloat (Tokio/async-std) to meet the <= 5MB binary budget while keeping zero-latency UI.
@@ -163,11 +163,11 @@ The system partitions strictly into a pure functional core and an imperative she
 
 ### 4.3 Editing and Text Model
 
-- **Immutable CoW slice B-Tree (`Weave Tree`)**: `Doc` (`weave_tree::WeaveTree<LineBreaks>` in `crates/weave-tree/`, with line/offset and compaction helpers in `crates/neonemacs-core/src/lib.rs`) replaces the gap buffer (`text.rs`). Keeps strict RFC 3629 `Unit` boundaries (`D-01`), one-pass O(log P) split-based edits and O(log P) line-index queries (`D-02`, `D-03`), CoW sharing for `UndoLog` inverse `Replace` patches (`D-04`), and zero `&mut` signatures (`D-05`, I-18); `H1` (`Arc<Vec<u8>>` + `Arc::get_mut` in-place append) and `H2` (`criterion` sweeps in `crates/weave-tree/benches/weave_tree_bench.rs`) are active and benchmarked.
+- **Immutable CoW slice B-Tree (`Weave Tree`)**: `Doc` (`weave_tree::WeaveTree` in `crates/weave-tree/`, with line/offset and compaction helpers in `crates/neonemacs-core/src/lib.rs`) replaces the gap buffer (`text.rs`). Keeps strict RFC 3629 `Unit` boundaries (`D-01`), one-pass O(log P) split-based edits and O(log P) line-index queries (`D-02`, `D-03`), CoW sharing for `UndoLog` inverse `Replace` patches (`D-04`), and zero `&mut` signatures (`D-05`, I-18); `H1` (`Arc<Vec<u8>>` + `Arc::get_mut` in-place append) and `H2` (`criterion` sweeps in `crates/weave-tree/benches/weave_tree_bench.rs`) are active and benchmarked.
 - **Safe edit pipeline**: All text modifications and EOL conversions pass through `Editor::apply(Edit)` (I-31). Centralizes undo recording, modified flags, and view-only checks.
 - **Save epoch clean tracking**: Undo groups record save epoch if opened while clean. Undoing restores clean status iff current epoch matches (I-03, I-41), accurately clearing dirty flags without diffing.
 - **Undo log wiping on external replacement**: Wholesale buffer text replacements (`Buffer::with_text`) invalidate and wipe the undo log (I-34). Prevents replaying historical relative offsets against replaced content.
-- **Pareto editing commands via Lua**: Frequent editing operations (`kill-line`, `forward-word`, `fill-paragraph`, etc.) reside in bundled `text.lua` (~270 lines) over character-snapped buffer APIs. Keeps core Rust minimal while enabling user extensibility.
+- **Editing commands via Lua**: Bundled `text.lua` registers extensible commands over character-snapped buffer APIs. `fill-paragraph` and `comment-dwim` each make one native call without copying document text into the Lua heap; a comment operation publishes its edits together as one undo group. Both commands reject more than 16 MiB of output growth without publishing edits.
 
 ### 4.4 Lua Runtime and Configuration
 
@@ -190,8 +190,8 @@ This table consolidates all operational and structural invariants governing `neo
 | :--- | :--- | :--- |
 | **I-01** | Cursor (`point`), saved cursor (`saved_point`), and `mark` are strictly clamped within `0..=len` and snapped to valid UTF-8 character boundaries. | Runtime (`Buffer` encapsulation, `Editor::apply`) |
 | **I-02** | Document byte and `Unit` boundaries are strictly local, continuous, and never split across `ByteSlice` leaves (`D-01`). | Data structure (`crates/weave-tree/`) |
-| **I-03** | A buffer is clean (`modified = false`) iff its text matches the last read/saved disk baseline. Edits mark it modified; clean saves, reverts, `mark_clean`, and epoch-matched undos (I-41) clear it. | Runtime (`Buffer::apply_edit`, `record_saved`, `replace_from_disk`, `mark_clean`) |
-| **I-04** | Saving checks for external disk modification (including files created externally after open). `write-file` confirms existing target overwrite. Files exceeding `max-file-size` are rejected upfront without partial buffer creation. `WriteFile` is emitted only after validation/confirmation. | Type (`loaded_from` -> `Result`) + Runtime (`save_buffer`, `Confirm`) |
+| **I-03** | A buffer is clean (`modified = false`) iff its text matches the last read/saved disk baseline. Edits mark it modified; clean saves, reverts, `mark_clean`, and epoch-matched undos (I-41) clear it. | Runtime (`Editor::apply`, `Buffer::record_saved`, `replace_from_disk`, `mark_clean`) |
+| **I-04** | Saving checks for external disk modification (including files created externally after open). `write-file` confirms existing target overwrite. Files exceeding `max-file-size` are rejected upfront without partial buffer creation. `WriteFile` is emitted only after validation/confirmation. | Type (`ReadOutcome`) + Runtime (`read_raw`, `file_read`, `save_buffer`, `Confirm`) |
 | **I-05** | A successful disk write records fresh filesystem metadata (`DiskState::Known { mtime, size }`). | Type (`Event::Written`) |
 | **I-06** | A view-only buffer (`view_only = true`) strictly rejects text modifications, `toggle-eol`, and query-replace operations. | Runtime (`Editor::apply`, `start_query_replace`) |
 | **I-07** | *Retired*: Merged into I-04 and I-06. | - |
@@ -199,57 +199,57 @@ This table consolidates all operational and structural invariants governing `neo
 | **I-09** | Consecutive kill commands append removed text segments to the same kill ring entry. | Runtime (`KillRing::append_last`) |
 | **I-10** | *Retired*: Removed along with persistent undo (`.<name>.undo`). | - |
 | **I-11** | Configuration settings validate value ranges and types at ingress. String values parse into domain types (`Eol`, `Metrics`). Invalid `set` calls make no state modifications. | Runtime boundary (`Config::set`) |
-| **I-12** | Key binding syntax strictly accepts single keys or `C-x` two-key sequences. | Parser boundary (`parse_key_sequence`) |
+| **I-12** | Key bindings are single keys or `C-x` two-key sequences. | Type (`KeySeq`) + Parser boundary (`parse_key_seq`) |
 | **I-13** | *Retired*: Merged into I-04 and I-06. | - |
 | **I-14** | `neonemacs-core` never imports I/O crates (`crossterm`, `mlua`); usage of `std::fs` and `std::process` is strictly forbidden. | Crate graph (`Cargo.toml`) + text scan (`tests/purity.rs`) |
 | **I-15** | Every `Effect` is answered by at most one `Event` (interactive `RunShell`, `ReloadInit`, and `Suspend` are handed to `ShellSession`; concurrent `RunShell` rejection yields no event). | Type (`shell::perform`) + Runtime (`handle_interactive`) |
 | **I-16** | *Retired*: Removed along with persistent undo. | - |
 | **I-17** | *Retired*: Renumbered as I-21. | - |
 | **I-18** | Zero `&mut` references in any `neonemacs-core` function signatures, return types, or struct fields. | Purity scan (`crates/neonemacs-core/tests/purity.rs`) |
-| **I-19** | Selected window index is strictly bounded: `selected < layout.leaf_count()`. | Runtime (`WindowTree`) |
+| **I-19** | Selected window index is strictly bounded: `selected < layout.leaf_count()`. | Runtime (`WindowManager`) |
 | **I-20** | Any buffer ID passed to `with_buffer` exists within the buffer pool. | Runtime (`BufferPool::with_buffer`) |
 | **I-21** | Effect execution only holds a short immutable borrow scoped strictly to slice reads during `WriteFile`, and no borrow is held across Lua invocations. | Runtime (`shell::perform`, Lua `run`) |
 | **I-22** | Terminal ANSI escape sequences do not affect character display widths, coordinate mapping, or differential screen updates. | Type + Output render queue (`session/screen.rs`) |
 | **I-23** | *Retired*: WAL persistence replaced by Registore single-pass atomic rename swap (`src/shell/registore.rs`). | - |
 | **I-24** | Background shell execution is non-blocking with spinner animation; concurrent execution requests are rejected with busy notices. | Runtime + Worker thread channel (`mpsc`) |
 | **I-25** | *Retired*: Replaced by Registore pre-commit isolation and atomic rename swap. | - |
-| **I-26** | `KillRing` is encapsulated, maintaining at most `kill-ring-max` entries per `push`. `from_entries` is test-only. | Data structure (`KillRing`) |
+| **I-26** | `KillRing` is encapsulated, maintaining at most `kill-ring-max` entries per `push`. | Data structure (`KillRing`) |
 | **I-27** | Syntax highlighting definitions are purely declarative in `SyntaxRegistry`. | Data structure (`SyntaxRegistry`) |
 | **I-28..30** | *Retired*: Pruned with low-frequency text commands migrated to Lua. | - |
 | **I-31** | Text and EOL mutate strictly through `Editor::apply(Edit)` (updating undo and `modified`) or whole-text replacements that reset undo (I-34). | Runtime (`Editor::apply`, `Buffer::with_text`) |
 | **I-32** | `Editor` internal state (`Settings` and private `Editor` fields) is private to `editor`; cross-cutting transitions compose exclusively in `Editor` methods. | Module privacy (`crates/neonemacs-core/src/editor/`) |
 | **I-33** | *Retired*: Renumbered as I-31. | - |
 | **I-34** | Whole-buffer text replacements (`Buffer::with_text`) wipe undo history to prevent replaying stale offsets against replaced content. | Runtime (`Buffer::with_text`) |
-| **I-35** | The undo byte budget, including inverse backing bytes, is governed strictly by `Config.undo_limit`; `UndoLog` maintains no internal limit state, and `close_with_limit` evicts oversized closed groups when `limit > 0`. | Type (`UndoLog::record(edit, limit)`, `UndoLog::close_with_limit(limit)`) |
+| **I-35** | The undo byte budget, including inverse backing bytes, is governed strictly by `Config.undo_limit`; `UndoLog` maintains no internal limit state, and `close_with_limit` evicts oversized closed groups when `limit > 0`. | Type (`UndoLog::record(self, edit, limit, clean_epoch)`, `UndoLog::close_with_limit(self, limit)`) |
 | **I-36** | `write-file` updates buffer path and name strictly upon `Event::Written` success. | Type (`Event::Written { id, path, result }`) |
 | **I-37** | `FilePath` is constructed exclusively through `FilePath::resolve` (lexical folding of `.` and `..`); strictly one buffer visits a given path. | Type (`FilePath`) + Runtime (`commands/file.rs`) |
 | **I-38** | `LastCommand::Yank` remains valid strictly until the immediately following command or edit. | Runtime (`Editor::apply`) |
 | **I-39** | Command-line parsing is deterministic via single-pass `parse_args`. `-v` and `-h` exit 0 without initializing subsystems. `--` treats remaining flags as files. Unknown flags exit 2. | Type (`Invocation`) + Boundary (`parse_args`) |
 | **I-40** | *Retired*: Renumbered as I-39. | - |
 | **I-41** | An undo group opened on clean text records the save epoch. Undoing the entire group clears `modified` iff the epoch matches. | Runtime (`Editor::undo`) |
-| **I-42** | `Backing::Scratch` is instantiated strictly for the unique buffer named `*scratch*`. | Runtime (`BufferPool`, `switch-to-buffer`) |
+| **I-42** | `Backing::Scratch { .. }` is reserved for the unique scratch slot named `*scratch*`. Outside the core crate the variant cannot be constructed directly; the pool also rejects copied scratch backing in other slots. | Type (`Backing`) + Runtime (`BufferPool`, `switch-to-buffer`) |
 | **I-43..45** | *Retired*: Scratch WAL slot, stale WAL quarantine, and WAL probe removed in favor of Registore. | - |
 | **I-46** | Modal confirmations (`Confirm`, `query-replace`) handle ASCII case folding (`y`/`n`/`q`), Korean aliases (I-48), and `Esc`/`C-g` cancellations. Unrecognized keys reprompt without state mutation. | Runtime (`answer`, `query_key`) |
-| **I-47** | Active mark forms the active region; selected window inverts active region and current search/replace match; pending prefix keys echo `C-x-` or `ESC-`. | Type (`Mark`) + Runtime (`shell::render::render_into`) |
-| **I-48** | Key aliases map a single character to an ASCII graphic character. Applied strictly to modal confirmation prompts and fallback prefix/modifier lookups; never to regular text insertion, prompts, or search queries. | Type (`AliasTarget`) + Runtime (`answer_char`, `lookup_binding`) |
+| **I-47** | Active mark forms the active region; selected window inverts active region and current search/replace match; pending prefix keys echo `C-x-` or `ESC-`. | Type (`Mark`) + Runtime (`shell::render::render_windows_into`) |
+| **I-48** | Key aliases map a single character to an ASCII graphic character. Applied strictly to modal confirmation prompts and fallback prefix/modifier lookups; never to regular text insertion, prompts, or search queries. | Type (`AliasTarget`) + Runtime (`answer_char`, `handle_normal_key`) |
 | **I-49** | `SyntaxDef` requires at least one extension or filename. Filename exact match takes precedence over extension. `heading` prefix colors entire line as keyword without further tokenization. | Runtime (`SyntaxDef::new`, `highlight_line`) |
 | **I-50** | `SyntaxDef` maintains keyword and type token lists sorted and deduplicated for binary search lookup. | Runtime (`SyntaxDef::new`) |
 | **I-51** | Line lexer is a pure state-transition function (`LexState -> (Vec<TokenKind>, LexState)`) operating one line at a time. | Runtime (`LineLexer`) |
 | **I-52** | Configuration settings are members of the closed `Setting` enum. `get` is total, `set` is exhaustive, and `set(s, get(s))` preserves state equality. | Type (`Setting`) + Runtime round-trip tests |
 | **I-53** | Panic room invariants (terminal restoration, save conflict checks, confirmations, `C-g`/`Esc` cancel) cannot be disabled by configuration, Lua code, or key unbinding. | Type (`Setting` closed set) + Runtime (`C-g` priority) |
 | **I-54** | Starting configuration and Lua state is either bundled scripts plus entire `init.lua`, or bundled scripts alone. `reload-init` results in either entire new state or existing state. Partial execution is never observed. | Runtime (`configure`, `ShellSession::reload_init`) |
-| **I-55** | An unapplied `init.lua` is never silent: rejection logs full source to `*init-log*` and the first error line to the echo area. | Type (`InitSource`, `InitLoad`) + Boundary (`read_init`) |
+| **I-55** | An unapplied `init.lua` is never silent: rejection logs full error/traceback text to `*init-log*` and its first line to the echo area. | Type (`InitSource`, `InitLoad`) + Boundary (`init_source`, `read_init_path`) |
 | **I-56** | Startup notices never overwrite earlier notices: init error and file notices are concatenated with `; `. | Runtime (`Editor::append_message`) |
-| **I-57** | Lua runtime accesses host filesystem and processes strictly via exposed editor APIs; sandbox restricts access to base, `string`, `table`, `math`, and `utf8` without `dofile` or `loadfile`. | Boundary (`lua::new_state`) |
+| **I-57** | Lua runtime accesses host filesystem and processes strictly via exposed editor APIs; sandbox restricts access to base, `string`, `table`, `math`, and `utf8` without `dofile`, `loadfile`, `load`, `print`, or `warn`. Lua GC finalizers (`__gc`) are not allowed because Lua runs them without instruction hooks. | Boundary (`lua::new_state`) |
 | **I-58** | Successful `reload-init` swaps configuration and Lua runtime while preserving buffers, windows, and kill ring. Rejected or Lua-invoked reloads preserve existing state. | Type (`Editor::adopt_settings`) + Runtime (`reload_init`) |
-| **I-59** | Core top-level crate module references are strictly acyclic, except the documented cycle between `commands` and `dispatch`. | Purity scan (`crates/neonemacs-core/tests/purity.rs`) |
-| **I-60** | `Frame` and `render_into` maintain a flat row-major grid where `cells.len() == cols * rows`. | Runtime (`shell::render::{Frame, render_into}`) |
-| **I-61** | Recovery and idle timer state never leaks into `neonemacs-core`; `tests/purity.rs` passes unmodified. | Boundary (`src/shell/recovery.rs`) + Purity scan |
+| **I-59** | Explicit `crate::` references between top-level modules in `neonemacs-core` and `weave-tree` are acyclic, except the `commands` ↔ `dispatch` cycle. The scan is syntactic; it does not resolve relative paths, re-exports, or macros. | Purity scan (`crates/neonemacs-core/tests/purity.rs`) |
+| **I-60** | `Frame` and `render_windows_into` maintain a flat row-major grid where `cells.len() == cols * rows`. | Runtime (`shell::render::{Frame, render_windows_into}`) |
+| **I-61** | Recovery file I/O, `.rec` serialization, worker queue, and idle timer state never leak into `neonemacs-core` (which models only pure `Effect`/`Event`/`Confirm` recovery contracts); `crates/neonemacs-core/tests/purity.rs` passes. | Boundary (`src/shell/recovery.rs`, `src/shell/recovery/format.rs`) + Purity scan |
 | **I-62** | Idle backups never write to `Backing::File` original paths; they target `$XDG_STATE_HOME/neonemacs/recovery/` only. | Boundary (`recovery_dir`, `write_recovery_file`) |
 | **I-63** | *Retired*: Unix-only `SIGHUP`/`SIGTERM` signal-triggered `emergency_dump` and `signal-hook` removed in favor of unified cross-platform idle auto-backup (`I-64`) and clean/exit cleanup (`I-65`). | - |
-| **I-64** | Idle backup triggers only clone `Doc` ($O(1)$ CoW) and enqueue into a non-blocking coalescing queue without blocking the main loop on disk I/O. | Runtime (`RecoveryWorker::enqueue_write`) |
+| **I-64** | Idle backup triggers only clone `Doc` ($O(1)$ CoW) and enqueue into a coalescing queue without blocking the main loop on disk I/O. A failed write of the still-current snapshot is retried while idle, no sooner than the configured idle delay (minimum one second); repeated failures of the same snapshot do not repeat the notice. | Runtime (`ShellSession`, `RecoveryWorker`) |
 | **I-65** | Clean buffers (`!modified`) and killed buffers (`kill-buffer`) have their `.rec` artifacts removed; normal exit cleans all `.rec` files for the current `pid`. | Runtime (`ShellSession::sync_clean_and_killed_buffers`, `drain_and_stop`) |
-| **I-66** | Every `.rec` recovery file is written atomically via `registore::persist_with_header` (`tmp` + `sync_data` + `rename`). | Schema (`registore::persist_with_header`) |
+| **I-66** | Every `.rec` file is written atomically (`tmp` + `sync_data` + `rename`). Recovery reads and writes share a 1 GiB encoded-body limit, independent of `max-file-size`. Backup workers and restore probes reject symlinked recovery directories, require a private, user-owned directory on Unix, and perform I/O relative to the opened directory handle. Workers check that the configured path still names the held directory before and after writing. Probes only accept regular, non-symlink snapshots. Cleanup after confirmation checks the directory and snapshot identities recorded by the probe, then moves each candidate into a private staging directory and verifies it again before unlinking. A mismatched staged entry is preserved and its location is reported. Backup write failures, unreadable bodies in the newest matching snapshot, and cleanup failures are reported. | Boundary (`src/shell/recovery.rs`, `registore::persist_with_header_in`) |
 
 ### 5.1 Weave Tree Data Structure Invariants (`D-01`..`D-05`)
 
@@ -257,7 +257,7 @@ This table consolidates all operational and structural invariants governing `neo
 | :--- | :--- | :--- |
 | **D-01** | **Unit Boundary & Strict UTF-8 Integrity**: Every `ByteSlice` endpoint, split point, edit endpoint, and boundary-checked query endpoint lies on a valid `Unit` boundary. Edits, slice streams, and `offset_to_line` return `DocError::InvalidBoundary` for offsets inside a unit; raw byte reads (`byte_at`) may read inside a unit. Only RFC 3629 UTF-8 sequences decode as `Unit::Char`; all other bytes remain `Unit::Raw(u8)`. Adjacent `Unit::Raw` bytes (up to 3B) across edit seams are re-merged into `Unit::Char` (`k_left`/`k_right` 3-way and 2-way seam merge) without splitting any `Unit` across slice boundaries. | Boundary validation + `compute_seam_merge` (crate-internal `crates/weave-tree/src/utf8.rs`, `proptest`) |
 | **D-02** | **Tree Balance, Fanout & Chunk Bounds**: All leaves share equal depth; non-root nodes hold `[MIN_FANOUT, MAX_FANOUT]` children (`16..=32`), root `Leaf` holds `1..=MAX_FANOUT`, root `Internal` holds `2..=MAX_FANOUT`, empty `Doc` has `root == None`. Every `ByteSlice` satisfies `1 <= range.len() <= MAX_SLICE_BYTES` (`16384`). | Encapsulated B-Tree storage `try_from_slices`, `split_at`, `join` (`crates/weave-tree/src/tree.rs`, `assert_invariants`) |
-| **D-03** | **Summary Metadata Consistency**: `ByteSlice.summary` equals `Summary::from_slice(&buf[range])`; `ChildEntry.(bytes, summary)` equals the sum of its subtree. `Doc::total_bytes()` and `total_lines(&doc)` equal `(bytes, 1 + total_metric())` of `root` (`(0, 1)` when empty). | `summarize_leaf`, `summarize_internal` (`crates/weave-tree/src/tree.rs`, `assert_invariants`) |
+| **D-03** | **Summary Metadata Consistency**: `ByteSlice.line_breaks` equals `count_line_breaks(&buf[range])`; `ChildEntry.(bytes, line_breaks)` equals the sum of its subtree. `Doc::total_bytes()` and `Doc::total_lines()` equal `(bytes, 1 + line_breaks)` of `root` (`(0, 1)` when empty). | `summarize_leaf`, `summarize_internal` (`crates/weave-tree/src/tree.rs`, `check_entry`) |
 | **D-04** | **Operation Reversibility & Position Independence**: Every successful `apply`/`replace` returns an inverse `Replace` such that `next_doc.apply(inv)` succeeds and restores `doc' == doc`. `Replace` stores only logical offsets and an immutable `Doc`, eliminating dangling references across tree rebalancing. | `Doc::apply` + `weave_tree_proptest` |
 | **D-05** | **Observational Purity & Core Isolation**: `Doc` forbids `std::io` and `&mut` in all signatures, return types, and persistent struct fields (`I-18`), exposing bidirectional zero-copy streaming via `ControlFlow<B>` closures (`try_for_each_slice`, `try_for_each_slice_rev`, `try_for_each_unit`, `try_for_each_unit_rev`). | `tests/purity.rs` (`I-14`, `I-18`) |
 

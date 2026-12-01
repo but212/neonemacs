@@ -3,15 +3,15 @@
 
 use crate::commands::BUILTINS;
 use crate::commands::find;
-use crate::editor::{Mode, Prefix, Window};
-use crate::test_support::{editor, keys, point, set_mark, text, typ};
+use crate::editor::{Editor, Mode, Prefix, Window};
+use crate::test_support::{keys, set_mark, text, typ};
 use alloc::vec::Vec;
 
 #[test]
 fn empty_buffer_all_builtins_do_not_panic() {
     // Every single built-in command must be safe against a completely empty buffer.
     for (name, builtin) in BUILTINS {
-        let ed = editor();
+        let ed = Editor::default();
         let fx = Vec::new();
         let (result_ed, _) = builtin(ed, fx);
         // Editor must still have a valid buffer and valid point
@@ -30,35 +30,35 @@ fn hostile_out_of_bounds_and_multibyte_point_recovery() {
     let delete_backward_char = find("delete-backward-char").unwrap();
 
     // UTF-8 Korean: each character is 3 bytes: 가(0..3), 나(3..6), 다(6..9)
-    let ed = typ(editor(), "가나다");
+    let ed = typ(Editor::default(), "가나다");
 
     // Force point into the middle of a 3-byte UTF-8 character (point = 1 or 2)
     let bad_ed = ed.with_window(|w| Window { point: 1, ..w });
     let (after_fwd, _) = forward_char(bad_ed, Vec::new());
     // next_boundary from 1 should safely snap or move to next character boundary (3)
-    assert_eq!(point(&after_fwd), 3);
+    assert_eq!(after_fwd.window().point, 3);
 
-    let bad_ed2 = typ(editor(), "가나다").with_window(|w| Window { point: 1, ..w });
+    let bad_ed2 = typ(Editor::default(), "가나다").with_window(|w| Window { point: 1, ..w });
     let (after_del, _) = delete_char(bad_ed2, Vec::new());
     // Deleting from middle of unit should delete to boundary without panic
-    assert!(point(&after_del) <= after_del.buffer().text().total_bytes());
+    assert!(after_del.window().point <= after_del.buffer().text().total_bytes());
 
     // Force point way past end of buffer (e.g. 9999)
-    let oob_ed = typ(editor(), "가나다").with_window(|w| Window { point: 9999, ..w });
+    let oob_ed = typ(Editor::default(), "가나다").with_window(|w| Window { point: 9999, ..w });
     let (after_bkwd, _) = delete_backward_char(oob_ed, Vec::new());
-    assert!(point(&after_bkwd) <= after_bkwd.buffer().text().total_bytes());
+    assert!(after_bkwd.window().point <= after_bkwd.buffer().text().total_bytes());
 
-    let ed = typ(editor(), "abc").move_point(9999);
-    assert_eq!(point(&ed), 3);
+    let ed = typ(Editor::default(), "abc").move_point(9999);
+    assert_eq!(ed.window().point, 3);
     assert_eq!(text(&ed.self_insert('x')), "abcx");
 
-    let oob_ed = typ(editor(), "abc").with_window(|w| Window { point: 9999, ..w });
+    let oob_ed = typ(Editor::default(), "abc").with_window(|w| Window { point: 9999, ..w });
     assert_eq!(text(&oob_ed.self_insert('!')), "abc!");
 }
 
 #[test]
 fn prompt_hostile_backspaces_and_cancellation() {
-    let mut ed = editor();
+    let mut ed = Editor::default();
     // Enter M-x prompt
     ed = keys(ed, "M-x");
     assert!(matches!(ed.mode(), Mode::Prompt(_)));
@@ -85,7 +85,7 @@ fn prompt_hostile_backspaces_and_cancellation() {
     assert_eq!(ed.message(), "Quit");
 
     // Empty RET on goto-line should fail gracefully
-    let ed = keys(editor(), "M-x");
+    let ed = keys(Editor::default(), "M-x");
     let ed = typ(ed, "goto-line");
     let ed = keys(ed, "RET");
     assert!(matches!(ed.mode(), Mode::Prompt(_)));
@@ -93,7 +93,7 @@ fn prompt_hostile_backspaces_and_cancellation() {
     assert_eq!(ed.message(), "Not a line number: ");
 
     // Garbage non-number string on goto-line
-    let ed = keys(editor(), "M-x");
+    let ed = keys(Editor::default(), "M-x");
     let ed = typ(ed, "goto-line");
     let ed = keys(ed, "RET");
     let ed = typ(ed, "not_a_number");
@@ -101,7 +101,7 @@ fn prompt_hostile_backspaces_and_cancellation() {
     assert_eq!(ed.message(), "Not a line number: not_a_number");
 
     // Empty RET on shell-command prompt must be a clean no-op
-    let ed = keys(editor(), "M-x");
+    let ed = keys(Editor::default(), "M-x");
     let ed = typ(ed, "shell-command");
     let ed = keys(ed, "RET");
     assert!(matches!(ed.mode(), Mode::Prompt(_)));
@@ -116,7 +116,7 @@ fn prompt_hostile_backspaces_and_cancellation() {
 
 #[test]
 fn isearch_invalid_regex_and_rapid_reversals() {
-    let mut ed = typ(editor(), "alpha beta gamma alpha");
+    let mut ed = typ(Editor::default(), "alpha beta gamma alpha");
 
     // Start regex isearch
     ed = keys(ed, "M-x");
@@ -139,11 +139,11 @@ fn isearch_invalid_regex_and_rapid_reversals() {
     assert!(matches!(ed.mode(), Mode::Isearch(_)));
 
     // Cancel restores origin
-    let start_p = point(&ed);
+    let start_p = ed.window().point;
     ed = typ(ed, "gamma");
-    assert_ne!(point(&ed), start_p);
+    assert_ne!(ed.window().point, start_p);
     ed = keys(ed, "C-g");
-    assert_eq!(point(&ed), start_p);
+    assert_eq!(ed.window().point, start_p);
     assert_eq!(
         ed.mode(),
         &Mode::Normal {
@@ -160,23 +160,23 @@ fn kill_ring_empty_and_illegal_operations() {
     let kill_ring_save = find("kill-ring-save").unwrap();
 
     // 1. Yank on empty kill ring
-    let (ed1, _) = yank(editor(), Vec::new());
+    let (ed1, _) = yank(Editor::default(), Vec::new());
     assert_eq!(ed1.message(), "Kill ring is empty");
 
     // 2. Yank-pop when last command was not yank
-    let (ed2, _) = yank_pop(editor(), Vec::new());
+    let (ed2, _) = yank_pop(Editor::default(), Vec::new());
     assert_eq!(ed2.message(), "Previous command was not a yank");
 
     // 3. Kill-region without mark
-    let (ed3, _) = kill_region(editor(), Vec::new());
+    let (ed3, _) = kill_region(Editor::default(), Vec::new());
     assert_eq!(ed3.message(), "The mark is not set now");
 
     // 4. Kill-ring-save without mark
-    let (ed4, _) = kill_ring_save(editor(), Vec::new());
+    let (ed4, _) = kill_ring_save(Editor::default(), Vec::new());
     assert_eq!(ed4.message(), "The mark is not set now");
 
     // 5. Normal kill-ring-save (M-w) with mark sets kill ring but keeps text
-    let mut ed5 = typ(editor(), "hello world");
+    let mut ed5 = typ(Editor::default(), "hello world");
     ed5 = set_mark(keys(ed5, "C-a"));
     ed5 = keys(ed5, "C-f C-f C-f C-f C-f"); // mark "hello"
     let (ed5, _) = kill_ring_save(ed5, Vec::new());
@@ -189,17 +189,54 @@ fn kill_ring_empty_and_illegal_operations() {
 
 #[test]
 fn massive_kill_pop_and_undo_reversibility() {
+    let yank_pop = find("yank-pop").unwrap();
     let initial_text = "The quick brown fox jumps over the lazy dog.\nSecond line.\nThird line.";
-    let mut ed = typ(editor(), initial_text);
+    let mut ed = typ(Editor::default(), initial_text);
 
-    // Perform a series of edits: kill lines, insert, delete, replace
-    ed = keys(ed, "C-a C-k C-k"); // Kill first line and newline
+    // Kill "The quick " on line 1 via survival bindings + M-x set-mark-command.
+    ed = set_mark(keys(ed, "C-p C-p C-a"));
+    for _ in 0..10 {
+        ed = keys(ed, "C-f");
+    }
+    ed = keys(ed, "C-w");
+    assert_eq!(
+        ed.kill_ring().entries(),
+        &[crate::Doc::from_bytes(b"The quick ")]
+    );
+
+    // Move to line 2 (non-kill command breaks kill amalgamation) and kill "Second line.".
+    ed = set_mark(keys(ed, "C-n C-a"));
+    ed = keys(ed, "C-e C-w");
+    assert_eq!(
+        ed.kill_ring().entries(),
+        &[
+            crate::Doc::from_bytes(b"The quick "),
+            crate::Doc::from_bytes(b"Second line."),
+        ]
+    );
+
+    // Insert text, yank the latest kill ("Second line."), then yank-pop to "The quick ".
     ed = typ(ed, "INSERTED ");
-    ed = keys(ed, "C-y"); // Yank back
-    ed = keys(ed, "M-y"); // Yank-pop
+    ed = keys(ed, "C-y");
+    assert_eq!(
+        text(&ed),
+        "brown fox jumps over the lazy dog.\nINSERTED Second line.\nThird line."
+    );
+    let (next, _) = crate::dispatch::command(ed, Vec::new(), yank_pop);
+    ed = next;
+    assert_eq!(
+        text(&ed),
+        "brown fox jumps over the lazy dog.\nINSERTED The quick \nThird line."
+    );
+    assert_eq!(
+        ed.kill_ring().entries(),
+        &[
+            crate::Doc::from_bytes(b"Second line."),
+            crate::Doc::from_bytes(b"The quick "),
+        ]
+    );
 
-    // Now undo all operations back to the initial state
-    // Consecutive undos should walk back through each edit group
+    // Undo all operations back to the initial state.
     let mut steps = 0;
     let initial_doc = crate::Doc::from_bytes(initial_text.as_bytes());
     while *ed.buffer().text() != initial_doc && steps < 50 {
@@ -217,7 +254,7 @@ fn massive_kill_pop_and_undo_reversibility() {
 fn view_mode_toggle_and_protection() {
     let view_mode = find("view-mode").unwrap();
 
-    let ed = typ(editor(), "immutable text");
+    let ed = typ(Editor::default(), "immutable text");
     assert!(!ed.buffer().view_only());
 
     // Toggle view-mode ON
@@ -246,7 +283,7 @@ fn buffer_prompt_hostile_names_and_lifecycle() {
     let kill_buffer = find("kill-buffer").unwrap();
 
     // 1. switch-to-buffer with empty name is no-op
-    let (ed, _) = switch_to_buffer(editor(), Vec::new());
+    let (ed, _) = switch_to_buffer(Editor::default(), Vec::new());
     assert!(matches!(ed.mode(), Mode::Prompt(_)));
     let ed = keys(ed, "RET");
     assert_eq!(ed.buffers().len(), 1);
@@ -276,14 +313,14 @@ fn buffer_prompt_hostile_names_and_lifecycle() {
 fn split_window_right_and_motion_boundaries() {
     let split_window_right = find("split-window-right").unwrap();
 
-    let mut ed = typ(editor(), "single line");
+    let mut ed = typ(Editor::default(), "single line");
 
     // split_window_right
     let (ed_split, _) = split_window_right(ed, Vec::new());
-    assert_eq!(ed_split.leaf_count(), 2);
+    assert_eq!(ed_split.windows().leaf_count(), 2);
 
     // motion boundary messages
-    ed = typ(editor(), "hello\nworld");
+    ed = typ(Editor::default(), "hello\nworld");
     // At line 2, next_line hits end of buffer
     ed = keys(ed, "C-n");
     assert_eq!(ed.message(), "End of buffer");
@@ -295,17 +332,64 @@ fn split_window_right_and_motion_boundaries() {
 
 #[test]
 fn hostile_fuzz_sequence_no_panic() {
-    let mut ed = editor();
-    let hostile_inputs = [
-        "C-x", "C-g", "M-x", "C-g", "C-s", "C-g", "C-w", "M-w", "C-y", "M-y", "C-k", "C-/", "C-a",
-        "C-e", "C-n", "C-p", "DEL", "RET", "C-x b", "C-g", "C-x k", "C-g", "C-x 1", "C-x 2",
-        "C-x 3", "C-x o", "C-d", "C-x C-s",
+    enum Step {
+        Keys(&'static str),
+        Mx(&'static str),
+        MxCancel(&'static str),
+        Builtin(&'static str),
+    }
+
+    let mut ed = Editor::default();
+    // Only exercise survival bindings and real built-ins via M-x / run_command (never unbound keys).
+    let steps = [
+        Step::Keys("C-x"),
+        Step::Keys("C-g"),
+        Step::Keys("M-x"),
+        Step::Keys("C-g"),
+        Step::Keys("C-s"),
+        Step::Keys("C-g"),
+        Step::Mx("set-mark-command"),
+        Step::Keys("C-f"),
+        Step::Keys("C-w"),
+        Step::Mx("set-mark-command"),
+        Step::Keys("C-a"),
+        Step::Keys("M-w"),
+        Step::Keys("C-y"),
+        Step::Builtin("yank-pop"),
+        Step::Keys("C-/"),
+        Step::Builtin("redo"),
+        Step::Keys("C-_"),
+        Step::Keys("C-a"),
+        Step::Keys("C-e"),
+        Step::Keys("C-n"),
+        Step::Keys("C-p"),
+        Step::Keys("DEL"),
+        Step::Keys("RET"),
+        Step::Keys("C-d"),
+        Step::Keys("C-x C-s"),
+        Step::MxCancel("switch-to-buffer"),
+        Step::MxCancel("kill-buffer"),
+        Step::Mx("split-window-below"),
+        Step::Mx("split-window-right"),
+        Step::Mx("other-window"),
+        Step::Mx("delete-other-windows"),
+        Step::Mx("recenter"),
+        Step::Mx("toggle-eol"),
+        Step::Mx("view-mode"),
+        Step::Mx("view-mode"),
     ];
 
     // Execute arbitrary hostile interleavings
     for _ in 0..3 {
-        for &seq in &hostile_inputs {
-            ed = keys(ed, seq);
+        for step in &steps {
+            ed = match *step {
+                Step::Keys(seq) => keys(ed, seq),
+                Step::Mx(cmd) => keys(typ(keys(ed, "M-x"), cmd), "RET"),
+                Step::MxCancel(cmd) => keys(typ(keys(ed, "M-x"), cmd), "RET C-g"),
+                Step::Builtin(cmd) => {
+                    crate::dispatch::command(ed, Vec::new(), find(cmd).unwrap()).0
+                }
+            };
             ed = typ(ed, "가a ");
         }
     }
@@ -313,11 +397,13 @@ fn hostile_fuzz_sequence_no_panic() {
     // Must never panic, buffer must remain intact and valid UTF-8
     assert!(ed.buffers().len() >= 1);
     assert!(ed.window().point <= ed.buffer().text().total_bytes());
+    assert!(ed.buffer().text().is_boundary(ed.window().point));
+    assert!(ed.buffer().text().total_bytes() > 0);
 }
 
 #[test]
 fn prompt_hostile_tab_completion_and_common_prefix() {
-    let mut ed = editor();
+    let mut ed = Editor::default();
     ed = keys(ed, "M-x");
     assert!(matches!(ed.mode(), Mode::Prompt(_)));
 
@@ -380,7 +466,7 @@ fn prompt_hostile_tab_completion_and_common_prefix() {
 
 #[test]
 fn prompt_buffer_completion_and_existing_buffer_switch() {
-    let mut ed = editor();
+    let mut ed = Editor::default();
 
     // Create multiple buffers including Korean multibyte names
     let switch_to_buffer = find("switch-to-buffer").unwrap();
@@ -462,7 +548,7 @@ fn prompt_buffer_completion_and_existing_buffer_switch() {
 #[test]
 fn prompt_query_replace_chained_adversarial() {
     // Empty search pattern via prompt
-    let ed0 = keys(typ(editor(), "foo bar foo"), "M-x");
+    let ed0 = keys(typ(Editor::default(), "foo bar foo"), "M-x");
     let ed0 = keys(typ(ed0, "query-replace"), "RET RET");
     assert_eq!(ed0.message(), "Query replace needs a pattern");
     assert_eq!(
@@ -472,7 +558,7 @@ fn prompt_query_replace_chained_adversarial() {
         }
     );
 
-    let mut ed = typ(editor(), "alpha beta alpha gamma");
+    let mut ed = typ(Editor::default(), "alpha beta alpha gamma");
 
     // Boundary check: Point is at end of buffer -> query-replace has no match forward
     ed = keys(ed, "M-x");
@@ -540,39 +626,39 @@ fn isearch_backward_extends_pattern_at_position_zero_and_current_match() {
     let isearch_backward = find("isearch-backward").unwrap();
 
     // 1. Backward search from 0 typing letters must not immediately fail
-    let mut ed = typ(editor(), "hello world");
+    let mut ed = typ(Editor::default(), "hello world");
     ed = ed.move_point(0);
     let (after_start, _) = isearch_backward(ed, Vec::new());
     ed = after_start;
     assert!(matches!(ed.mode(), Mode::Isearch(_)));
     ed = typ(ed, "h");
-    assert_eq!(point(&ed), 0);
+    assert_eq!(ed.window().point, 0);
     assert_eq!(ed.message(), "I-search: h");
     ed = typ(ed, "e");
-    assert_eq!(point(&ed), 0);
+    assert_eq!(ed.window().point, 0);
     assert_eq!(ed.message(), "I-search: he");
     ed = typ(ed, "l");
-    assert_eq!(point(&ed), 0);
+    assert_eq!(ed.window().point, 0);
     assert_eq!(ed.message(), "I-search: hel");
 
     // 2. Extending pattern on a match found by backward search must stay on current match
-    let mut ed2 = typ(editor(), "test test");
+    let mut ed2 = typ(Editor::default(), "test test");
     ed2 = ed2.move_point(9);
     let (after_start2, _) = isearch_backward(ed2, Vec::new());
     ed2 = after_start2;
     ed2 = typ(ed2, "t");
-    assert_eq!(point(&ed2), 8);
+    assert_eq!(ed2.window().point, 8);
     ed2 = typ(ed2, "e");
-    assert_eq!(point(&ed2), 5);
+    assert_eq!(ed2.window().point, 5);
     ed2 = typ(ed2, "s");
     assert_eq!(
-        point(&ed2),
+        ed2.window().point,
         5,
         "Extending 'te' to 'tes' jumped backwards unexpectedly"
     );
     ed2 = typ(ed2, "t");
     assert_eq!(
-        point(&ed2),
+        ed2.window().point,
         5,
         "Extending 'tes' to 'test' jumped backwards unexpectedly"
     );
@@ -587,7 +673,7 @@ fn isearch_backward_repeat_ctrl_r_navigates_and_wraps() {
     // 0..4:   "test"
     // 11..15: "test"
     // 21..25: "test"
-    let mut ed = typ(editor(), "test alpha test beta test");
+    let mut ed = typ(Editor::default(), "test alpha test beta test");
     assert_eq!(ed.buffer().text().total_bytes(), 25);
     ed = ed.move_point(25);
 
@@ -597,12 +683,12 @@ fn isearch_backward_repeat_ctrl_r_navigates_and_wraps() {
 
     // Type "test" -> backward search finds last occurrence at 21..25
     ed = typ(ed, "test");
-    assert_eq!(point(&ed), 21, "First match should be at offset 21");
+    assert_eq!(ed.window().point, 21, "First match should be at offset 21");
 
     // Press C-r to navigate to previous occurrence (11..15)
     ed = keys(ed, "C-r");
     assert_eq!(
-        point(&ed),
+        ed.window().point,
         11,
         "Repeat C-r must move to previous match at offset 11"
     );
@@ -610,7 +696,7 @@ fn isearch_backward_repeat_ctrl_r_navigates_and_wraps() {
     // Press C-r to navigate to first occurrence (0..4)
     ed = keys(ed, "C-r");
     assert_eq!(
-        point(&ed),
+        ed.window().point,
         0,
         "Repeat C-r must move to first match at offset 0"
     );
@@ -618,7 +704,7 @@ fn isearch_backward_repeat_ctrl_r_navigates_and_wraps() {
     // Press C-r at buffer start -> wraps around to last match at 21
     ed = keys(ed, "C-r");
     assert_eq!(
-        point(&ed),
+        ed.window().point,
         21,
         "C-r at buffer boundary must wrap around to last match at offset 21"
     );
@@ -631,13 +717,13 @@ fn isearch_backward_repeat_ctrl_r_navigates_and_wraps() {
     // Reverse direction with C-s -> finds next match forward (wrap from 21 back to 0)
     ed = keys(ed, "C-s");
     assert_eq!(
-        point(&ed),
+        ed.window().point,
         25,
         "C-s from 21 should re-anchor to end of current match (25)"
     );
     ed = keys(ed, "C-s");
     assert_eq!(
-        point(&ed),
+        ed.window().point,
         4,
         "C-s from 25 must wrap forward to end of first match (4)"
     );

@@ -1,26 +1,28 @@
 //! C-07, C-08, I-22: Syntax highlighting and styled render without character width or cursor distortion.
 
+use crate::common::bootstrap;
 use crossterm::queue;
-use crossterm::style::{Color, Print, ResetColor, SetForegroundColor};
+use crossterm::style::{Color, Print, SetForegroundColor};
 use neonemacs::core::Backing;
 use neonemacs::core::Config;
 use neonemacs::core::Doc;
 use neonemacs::core::render;
 use neonemacs::core::{Editor, Window};
 use neonemacs::core::{TokenKind, highlight_line};
+use neonemacs::shell::SessionConfig;
 use neonemacs::shell::lua;
-use neonemacs::shell::render as shell_render;
+use neonemacs::shell::render::render_windows_into;
 use neonemacs::shell::session::ShellSession;
 
 #[test]
 fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
     let lua = lua::new_state().unwrap();
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua);
+    let ed = bootstrap(Editor::new(Config::default()), &lua);
     let reg = ed.syntax_registry();
 
     // Rust
     assert_eq!(
-        reg.find_by_filename("lib.rs").map(|d| d.name.as_str()),
+        reg.find_by_filename("lib.rs").map(|d| d.name()),
         Some("rust")
     );
     let rust_line = "let x = 10; // assign";
@@ -35,7 +37,7 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
 
     // Python
     assert_eq!(
-        reg.find_by_filename("script.py").map(|d| d.name.as_str()),
+        reg.find_by_filename("script.py").map(|d| d.name()),
         Some("python")
     );
     let py_line = "def foo(): # comment";
@@ -48,10 +50,7 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
     assert_eq!(py_tokens[11], TokenKind::Comment); // "# comment"
 
     // C
-    assert_eq!(
-        reg.find_by_filename("main.c").map(|d| d.name.as_str()),
-        Some("c")
-    );
+    assert_eq!(reg.find_by_filename("main.c").map(|d| d.name()), Some("c"));
     let c_line = "int a = 0; return a;";
     let c_tokens = highlight_line(
         reg.find_by_filename("main.c"),
@@ -65,7 +64,7 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
 
     // Lua
     assert_eq!(
-        reg.find_by_filename("init.lua").map(|d| d.name.as_str()),
+        reg.find_by_filename("init.lua").map(|d| d.name()),
         Some("lua")
     );
     let lua_line = "local v = 'str' -- comment";
@@ -82,38 +81,43 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
 #[test]
 fn styled_render_preserves_column_and_cursor_positions() {
     let lua = lua::new_state().unwrap();
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua).with_current_buffer(|b| {
+    let ed = bootstrap(Editor::new(Config::default()), &lua).with_current_buffer(|b| {
         b.set_name("test.rs")
             .with_text(Doc::from_bytes(b"fn main() {\n    let x = 42;\n}\n"))
             .set_backing(Backing::None)
     });
 
     let (cols, rows) = (40, 10);
-    let ed = render::scroll(ed, cols, rows);
-    let frame = shell_render::frame(&ed, cols, rows);
+    let (ed, windows) = render::scroll_with_areas(ed, cols, rows);
+    let mut cells = Vec::new();
+    let cursor = render_windows_into(&ed, cols, rows, windows, &mut cells);
+    assert_eq!(cells.len(), cols * rows);
+    let mut rendered = cells.chunks_exact(cols);
+    let first = rendered.next().unwrap();
+    let second = rendered.next().unwrap();
 
     // Rows must be exactly formatted text without ANSI codes embedded
-    assert_eq!(frame.row_count(), rows);
-    let row_texts = frame.row_strings();
-    assert!(row_texts[0].starts_with("fn main() {"));
-    assert!(row_texts[1].starts_with("    let x = 42;"));
+    let first_text: String = first.iter().map(|c| c.glyph.as_str()).collect();
+    let second_text: String = second.iter().map(|c| c.glyph.as_str()).collect();
+    assert!(first_text.starts_with("fn main() {"));
+    assert!(second_text.starts_with("    let x = 42;"));
 
     // Style in Cell grid must be populated with 1:1 cell alignment
-    assert_eq!(frame.row(0)[0].style, TokenKind::Keyword); // "f"
-    assert_eq!(frame.row(0)[1].style, TokenKind::Keyword); // "n"
-    assert_eq!(frame.row(0)[2].style, TokenKind::Normal); // " "
-    assert_eq!(frame.row(0)[3].style, TokenKind::Normal); // "m"
+    assert_eq!(first[0].style, TokenKind::Keyword); // "f"
+    assert_eq!(first[1].style, TokenKind::Keyword); // "n"
+    assert_eq!(first[2].style, TokenKind::Normal); // " "
+    assert_eq!(first[3].style, TokenKind::Normal); // "m"
 
     // "    let"
-    assert_eq!(frame.row(1)[4].style, TokenKind::Keyword); // "l"
-    assert_eq!(frame.row(1)[5].style, TokenKind::Keyword); // "e"
-    assert_eq!(frame.row(1)[6].style, TokenKind::Keyword); // "t"
-    let pos_42 = row_texts[1].find("42").unwrap();
-    assert_eq!(frame.row(1)[pos_42].style, TokenKind::Number);
-    assert_eq!(frame.row(1)[pos_42 + 1].style, TokenKind::Number);
+    assert_eq!(second[4].style, TokenKind::Keyword); // "l"
+    assert_eq!(second[5].style, TokenKind::Keyword); // "e"
+    assert_eq!(second[6].style, TokenKind::Keyword); // "t"
+    let pos_42 = second_text.find("42").unwrap();
+    assert_eq!(second[pos_42].style, TokenKind::Number);
+    assert_eq!(second[pos_42 + 1].style, TokenKind::Number);
 
     // Cursor position remains unaffected (I-22)
-    assert_eq!(frame.cursor, (0, 0));
+    assert_eq!(cursor, (0, 0));
 }
 
 #[test]
@@ -132,7 +136,7 @@ fn shell_session_render_sized_wide_hangul_and_scroll_writeback() {
         });
 
     let lua = lua::new_state().unwrap();
-    let mut session = ShellSession::new(lua::bootstrap(ed, &lua), lua);
+    let mut session = ShellSession::start(bootstrap(ed, &lua), lua, SessionConfig::default());
     let mut out = Vec::new();
 
     // Height 3 (1 body row + 1 status row + 1 echo row): forces vertical scroll to line 4
@@ -153,15 +157,15 @@ fn shell_session_render_sized_wide_hangul_and_scroll_writeback() {
         &mut expected_fragment,
         SetForegroundColor(Color::Green),
         Print("\"가나다\""),
-        ResetColor,
+        SetForegroundColor(Color::Reset),
         Print("; "),
         SetForegroundColor(Color::Cyan),
         Print("let"),
-        ResetColor,
+        SetForegroundColor(Color::Reset),
         Print(" n = "),
         SetForegroundColor(Color::Yellow),
         Print("7"),
-        ResetColor
+        SetForegroundColor(Color::Reset)
     )
     .unwrap();
 
@@ -178,18 +182,19 @@ fn raw_non_utf8_bytes_do_not_shift_syntax_highlighting() {
     let lua = lua::new_state().unwrap();
     // Raw invalid UTF-8 bytes: \xe4\xb8 inside string literal on the same line
     let src = b"let a = \"\xe4\xb8\"; let x = 7;\n";
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua).with_current_buffer(|b| {
+    let ed = bootstrap(Editor::new(Config::default()), &lua).with_current_buffer(|b| {
         b.set_name("test.rs")
             .with_text(Doc::from_bytes(src))
             .set_backing(Backing::None)
     });
 
     let (cols, rows) = (40, 5);
-    let frame = shell_render::frame(&ed, cols, rows);
-    let first_row = frame.row(0);
+    let windows = render::windows_with_areas(&ed, cols, rows);
+    let mut cells = Vec::new();
+    render_windows_into(&ed, cols, rows, windows, &mut cells);
+    let first_row = cells.chunks_exact(cols).next().unwrap();
 
     // Find "let x = 7;" in first_row
-    let _row_str: String = first_row.iter().map(|c| c.glyph.as_str()).collect();
     // 'l', 'e', 't' of second let are at cells 14, 15, 16
     assert_eq!(first_row[14].glyph, "l");
     assert_eq!(

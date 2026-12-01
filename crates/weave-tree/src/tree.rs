@@ -6,27 +6,52 @@ use core::ops::{ControlFlow, Range};
 use triomphe::{AllocError, Arc};
 
 use crate::utf8::floor_in_slice;
-use crate::{CHUNK_CAP, MAX_SLICE_BYTES, Summary};
+use memchr::memchr_iter;
+
+use crate::{CHUNK_CAP, MAX_SLICE_BYTES};
+
+fn count_line_breaks(bytes: &[u8]) -> usize {
+    memchr_iter(b'\n', bytes).count()
+}
+
+fn split_line_breaks(total: usize, left: &[u8], right: &[u8]) -> (usize, usize) {
+    if left.len() <= right.len() {
+        let l = count_line_breaks(left);
+        (l, total - l)
+    } else {
+        let r = count_line_breaks(right);
+        (total - r, r)
+    }
+}
+
+fn line_break_to_byte(slice: &[u8], line_idx: usize) -> usize {
+    if line_idx == 0 {
+        return 0;
+    }
+    memchr_iter(b'\n', slice)
+        .nth(line_idx - 1)
+        .map_or(slice.len(), |pos| pos + 1)
+}
 
 /// B-Tree node fanout bounds.
 const MAX_FANOUT: usize = 32;
 const MIN_FANOUT: usize = MAX_FANOUT / 2;
 
 #[derive(Clone, Debug)]
-pub(crate) struct ByteSlice<S: Summary> {
+pub struct ByteSlice {
     buf: Arc<Vec<u8>>,
-    summary: S,
+    line_breaks: usize,
     start: u16,
     end: u16,
 }
 
-const _: () = assert!(core::mem::size_of::<ByteSlice<crate::LineBreaks>>() <= 24);
+const _: () = assert!(core::mem::size_of::<ByteSlice>() <= 24);
 
-impl<S: Summary> ByteSlice<S> {
-    fn new(buf: Arc<Vec<u8>>, range: Range<usize>, summary: S) -> Self {
+impl ByteSlice {
+    fn new(buf: Arc<Vec<u8>>, range: Range<usize>, line_breaks: usize) -> Self {
         Self {
             buf,
-            summary,
+            line_breaks,
             start: u16::try_from(range.start).expect("slice start fits in u16"),
             end: u16::try_from(range.end).expect("slice end fits in u16"),
         }
@@ -46,24 +71,24 @@ impl<S: Summary> ByteSlice<S> {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ChildEntry<S: Summary> {
-    node: Arc<SliceNode<S>>,
+pub struct ChildEntry {
+    node: Arc<SliceNode>,
     bytes: usize,
     backing_bytes: usize,
-    summary: S,
+    line_breaks: usize,
 }
 
-impl<S: Summary> ChildEntry<S> {
-    pub(crate) fn bytes(&self) -> usize {
+impl ChildEntry {
+    pub(crate) const fn bytes(&self) -> usize {
         self.bytes
     }
 
-    pub(crate) fn backing_bytes(&self) -> usize {
+    pub(crate) const fn backing_bytes(&self) -> usize {
         self.backing_bytes
     }
 
-    pub(crate) fn summary_measure(&self) -> usize {
-        self.summary.measure()
+    pub(crate) const fn line_breaks(&self) -> usize {
+        self.line_breaks
     }
 
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
@@ -72,15 +97,15 @@ impl<S: Summary> ChildEntry<S> {
 }
 
 #[derive(Clone, Debug)]
-enum SliceNode<S: Summary> {
-    Internal { children: Vec<ChildEntry<S>> },
-    Leaf { slices: Vec<ByteSlice<S>> },
+enum SliceNode {
+    Internal { children: Vec<ChildEntry> },
+    Leaf { slices: Vec<ByteSlice> },
 }
 
-pub(crate) fn try_append_slices<S: Summary>(
-    mut slices: Vec<ByteSlice<S>>,
+pub fn try_append_slices(
+    mut slices: Vec<ByteSlice>,
     bytes: &[u8],
-) -> Result<Vec<ByteSlice<S>>, AllocError> {
+) -> Result<Vec<ByteSlice>, AllocError> {
     let mut start = 0;
     while start < bytes.len() {
         let max_end = (start + MAX_SLICE_BYTES).min(bytes.len());
@@ -102,57 +127,55 @@ pub(crate) fn try_append_slices<S: Summary>(
         v.try_reserve_exact(cap).map_err(|_| AllocError)?;
         v.extend_from_slice(chunk);
         let buf = Arc::try_new(v)?;
-        let summary = S::from_slice(chunk);
-        slices.push(ByteSlice::new(buf, 0..chunk.len(), summary));
+        let line_breaks = count_line_breaks(chunk);
+        slices.push(ByteSlice::new(buf, 0..chunk.len(), line_breaks));
         start = end;
     }
     Ok(slices)
 }
 
-fn try_summarize_node<T, S: Summary>(
+fn try_summarize_node<T>(
     items: Vec<T>,
-    metrics: impl Fn(&T) -> (usize, usize, &S),
-    wrap: impl FnOnce(Vec<T>) -> SliceNode<S>,
-) -> Result<ChildEntry<S>, AllocError> {
-    let (bytes, backing_bytes, summary) = recompute_summary(&items, metrics);
+    metrics: impl Fn(&T) -> (usize, usize, usize),
+    wrap: impl FnOnce(Vec<T>) -> SliceNode,
+) -> Result<ChildEntry, AllocError> {
+    let (bytes, backing_bytes, line_breaks) = recompute_summary(&items, metrics);
     Ok(ChildEntry {
         node: Arc::try_new(wrap(items))?,
         bytes,
         backing_bytes,
-        summary,
+        line_breaks,
     })
 }
 
-fn try_summarize_leaf<S: Summary>(slices: Vec<ByteSlice<S>>) -> Result<ChildEntry<S>, AllocError> {
+fn try_summarize_leaf(slices: Vec<ByteSlice>) -> Result<ChildEntry, AllocError> {
     try_summarize_node(
         slices,
-        |s| (s.len(), s.buf.len(), &s.summary),
+        |s| (s.len(), s.buf.len(), s.line_breaks),
         |slices| SliceNode::Leaf { slices },
     )
 }
 
-fn try_summarize_internal<S: Summary>(
-    children: Vec<ChildEntry<S>>,
-) -> Result<ChildEntry<S>, AllocError> {
+fn try_summarize_internal(children: Vec<ChildEntry>) -> Result<ChildEntry, AllocError> {
     try_summarize_node(
         children,
-        |c| (c.bytes, c.backing_bytes, &c.summary),
+        |c| (c.bytes, c.backing_bytes, c.line_breaks),
         |children| SliceNode::Internal { children },
     )
 }
 
 #[must_use]
-pub(crate) fn summarize_leaf<S: Summary>(slices: Vec<ByteSlice<S>>) -> ChildEntry<S> {
+pub fn summarize_leaf(slices: Vec<ByteSlice>) -> ChildEntry {
     try_summarize_leaf(slices).expect("cannot allocate document leaf")
 }
 
 #[must_use]
-pub(crate) fn summarize_internal<S: Summary>(children: Vec<ChildEntry<S>>) -> ChildEntry<S> {
+pub fn summarize_internal(children: Vec<ChildEntry>) -> ChildEntry {
     try_summarize_internal(children).expect("cannot allocate document node")
 }
 
 #[must_use]
-pub(crate) fn entry_height<S: Summary>(entry: &ChildEntry<S>) -> usize {
+pub fn entry_height(entry: &ChildEntry) -> usize {
     let mut cur = entry;
     let mut h = 1;
     while let SliceNode::Internal { children } = cur.node.as_ref() {
@@ -162,10 +185,10 @@ pub(crate) fn entry_height<S: Summary>(entry: &ChildEntry<S>) -> usize {
     h
 }
 
-fn try_pack_level<T, S: Summary>(
+fn try_pack_level<T>(
     items: Vec<T>,
-    summarize: impl Fn(Vec<T>) -> Result<ChildEntry<S>, AllocError>,
-) -> Result<Vec<ChildEntry<S>>, AllocError> {
+    summarize: impl Fn(Vec<T>) -> Result<ChildEntry, AllocError>,
+) -> Result<Vec<ChildEntry>, AllocError> {
     let mut items = items.into_iter();
     let mut level = Vec::new();
     level
@@ -186,9 +209,7 @@ fn try_pack_level<T, S: Summary>(
     Ok(level)
 }
 
-pub(crate) fn try_from_slices<S: Summary>(
-    slices: Vec<ByteSlice<S>>,
-) -> Result<Option<ChildEntry<S>>, AllocError> {
+pub fn try_from_slices(slices: Vec<ByteSlice>) -> Result<Option<ChildEntry>, AllocError> {
     let mut level = try_pack_level(slices, try_summarize_leaf)?;
     while level.len() > 1 {
         level = try_pack_level(level, try_summarize_internal)?;
@@ -196,7 +217,7 @@ pub(crate) fn try_from_slices<S: Summary>(
     Ok(level.pop())
 }
 
-fn from_children_list<S: Summary>(mut children: Vec<ChildEntry<S>>) -> Option<ChildEntry<S>> {
+fn from_children_list(mut children: Vec<ChildEntry>) -> Option<ChildEntry> {
     match children.len() {
         0 => None,
         1 => children.pop(),
@@ -204,7 +225,7 @@ fn from_children_list<S: Summary>(mut children: Vec<ChildEntry<S>>) -> Option<Ch
     }
 }
 
-fn non_empty_leaf<S: Summary>(slices: Vec<ByteSlice<S>>) -> Option<ChildEntry<S>> {
+fn non_empty_leaf(slices: Vec<ByteSlice>) -> Option<ChildEntry> {
     if slices.is_empty() {
         None
     } else {
@@ -212,18 +233,18 @@ fn non_empty_leaf<S: Summary>(slices: Vec<ByteSlice<S>>) -> Option<ChildEntry<S>
     }
 }
 
-fn can_merge_slices<S: Summary>(a: &ByteSlice<S>, b: &ByteSlice<S>) -> bool {
+fn can_merge_slices(a: &ByteSlice, b: &ByteSlice) -> bool {
     let combined = a.len() + b.len();
     (Arc::ptr_eq(&a.buf, &b.buf) && a.end == b.start && combined <= MAX_SLICE_BYTES)
         || combined <= CHUNK_CAP
 }
 
-fn merge_two_slices<S: Summary>(a: ByteSlice<S>, b: ByteSlice<S>) -> ByteSlice<S> {
+fn merge_two_slices(a: ByteSlice, b: ByteSlice) -> ByteSlice {
     let combined = a.len() + b.len();
     if Arc::ptr_eq(&a.buf, &b.buf) && a.end == b.start && combined <= MAX_SLICE_BYTES {
         return ByteSlice {
             buf: a.buf,
-            summary: a.summary.combine(&b.summary),
+            line_breaks: a.line_breaks + b.line_breaks,
             start: a.start,
             end: b.end,
         };
@@ -231,10 +252,10 @@ fn merge_two_slices<S: Summary>(a: ByteSlice<S>, b: ByteSlice<S>) -> ByteSlice<S
     let mut buf = Vec::with_capacity(combined);
     buf.extend_from_slice(a.bytes());
     buf.extend_from_slice(b.bytes());
-    ByteSlice::new(Arc::new(buf), 0..combined, a.summary.combine(&b.summary))
+    ByteSlice::new(Arc::new(buf), 0..combined, a.line_breaks + b.line_breaks)
 }
 
-fn edge_slice<S: Summary>(entry: &ChildEntry<S>, from_right: bool) -> &ByteSlice<S> {
+fn edge_slice(entry: &ChildEntry, from_right: bool) -> &ByteSlice {
     let mut cur = entry;
     loop {
         match cur.node.as_ref() {
@@ -256,20 +277,20 @@ fn edge_slice<S: Summary>(entry: &ChildEntry<S>, from_right: bool) -> &ByteSlice
     }
 }
 
-fn child_len<S: Summary>(entry: &ChildEntry<S>) -> usize {
+fn child_len(entry: &ChildEntry) -> usize {
     match entry.node.as_ref() {
         SliceNode::Leaf { slices } => slices.len(),
         SliceNode::Internal { children } => children.len(),
     }
 }
 
-fn rebalance_pair<T: Clone, S: Summary>(
+fn rebalance_pair<T: Clone>(
     left: &[T],
     right: &[T],
     steal_from_left: bool,
-    summarize: fn(Vec<T>) -> ChildEntry<S>,
-    mut out: Vec<ChildEntry<S>>,
-) -> Vec<ChildEntry<S>> {
+    summarize: fn(Vec<T>) -> ChildEntry,
+    mut out: Vec<ChildEntry>,
+) -> Vec<ChildEntry> {
     if steal_from_left && left.len() > MIN_FANOUT {
         let mut new_l = left.to_vec();
         let mut new_r = Vec::with_capacity(right.len() + 1);
@@ -291,12 +312,12 @@ fn rebalance_pair<T: Clone, S: Summary>(
     out
 }
 
-fn rebalance_adjacent<S: Summary>(
-    left: &ChildEntry<S>,
-    right: &ChildEntry<S>,
+fn rebalance_adjacent(
+    left: &ChildEntry,
+    right: &ChildEntry,
     steal_from_left: bool,
-    out: Vec<ChildEntry<S>>,
-) -> Vec<ChildEntry<S>> {
+    out: Vec<ChildEntry>,
+) -> Vec<ChildEntry> {
     match (left.node.as_ref(), right.node.as_ref()) {
         (SliceNode::Leaf { slices: l }, SliceNode::Leaf { slices: r }) => {
             rebalance_pair(l, r, steal_from_left, summarize_leaf, out)
@@ -308,11 +329,11 @@ fn rebalance_adjacent<S: Summary>(
     }
 }
 
-fn rebalance_edge_child<S: Summary>(
-    mut children: Vec<ChildEntry<S>>,
-    edge: Option<ChildEntry<S>>,
+fn rebalance_edge_child(
+    mut children: Vec<ChildEntry>,
+    edge: Option<ChildEntry>,
     from_right: bool,
-) -> Vec<ChildEntry<S>> {
+) -> Vec<ChildEntry> {
     let Some(edge_entry) = edge else {
         return children;
     };
@@ -338,10 +359,7 @@ fn rebalance_edge_child<S: Summary>(
     }
 }
 
-fn pop_edge_slice<S: Summary>(
-    entry: &ChildEntry<S>,
-    from_right: bool,
-) -> (Option<ChildEntry<S>>, ByteSlice<S>) {
+fn pop_edge_slice(entry: &ChildEntry, from_right: bool) -> (Option<ChildEntry>, ByteSlice) {
     match entry.node.as_ref() {
         SliceNode::Leaf { slices } => {
             let mut rest = slices.clone();
@@ -366,10 +384,10 @@ fn pop_edge_slice<S: Summary>(
     }
 }
 
-fn split_or_single<T, S: Summary>(
+fn split_or_single<T>(
     mut items: Vec<T>,
-    summarize: impl Fn(Vec<T>) -> ChildEntry<S>,
-) -> Vec<ChildEntry<S>> {
+    summarize: impl Fn(Vec<T>) -> ChildEntry,
+) -> Vec<ChildEntry> {
     if items.len() <= MAX_FANOUT {
         vec![summarize(items)]
     } else {
@@ -379,12 +397,7 @@ fn split_or_single<T, S: Summary>(
     }
 }
 
-fn join_at_height<S: Summary>(
-    l: ChildEntry<S>,
-    r: ChildEntry<S>,
-    hl: usize,
-    hr: usize,
-) -> Vec<ChildEntry<S>> {
+fn join_at_height(l: ChildEntry, r: ChildEntry, hl: usize, hr: usize) -> Vec<ChildEntry> {
     if hl == hr {
         match (l.node.as_ref(), r.node.as_ref()) {
             (SliceNode::Leaf { slices: ls }, SliceNode::Leaf { slices: rs }) => {
@@ -423,10 +436,7 @@ fn join_at_height<S: Summary>(
     }
 }
 
-fn join_trees_raw<S: Summary>(
-    left: Option<ChildEntry<S>>,
-    right: Option<ChildEntry<S>>,
-) -> Option<ChildEntry<S>> {
+fn join_trees_raw(left: Option<ChildEntry>, right: Option<ChildEntry>) -> Option<ChildEntry> {
     match (left, right) {
         (None, r) => r,
         (l, None) => l,
@@ -444,10 +454,7 @@ fn join_trees_raw<S: Summary>(
 }
 
 #[must_use]
-pub(crate) fn join<S: Summary>(
-    left: Option<ChildEntry<S>>,
-    right: Option<ChildEntry<S>>,
-) -> Option<ChildEntry<S>> {
+pub fn join(left: Option<ChildEntry>, right: Option<ChildEntry>) -> Option<ChildEntry> {
     let (l, r) = match (left, right) {
         (Some(l), Some(r)) => (l, r),
         (l, None) => return l,
@@ -462,16 +469,14 @@ pub(crate) fn join<S: Summary>(
     join_trees_raw(Some(l), Some(r))
 }
 
-fn split_byte_slice<S: Summary>(
-    slice: &ByteSlice<S>,
-    local: usize,
-) -> (ByteSlice<S>, ByteSlice<S>) {
+fn split_byte_slice(slice: &ByteSlice, local: usize) -> (ByteSlice, ByteSlice) {
     let start = usize::from(slice.start);
     let end = usize::from(slice.end);
     let split_pt = start + local;
     let left_range = start..split_pt;
     let right_range = split_pt..end;
-    let (ls, rs) = slice.summary.split_pair(
+    let (ls, rs) = split_line_breaks(
+        slice.line_breaks,
         &slice.buf[left_range.clone()],
         &slice.buf[right_range.clone()],
     );
@@ -481,13 +486,13 @@ fn split_byte_slice<S: Summary>(
     )
 }
 
-fn assemble_split_side<S: Summary>(
-    mut levels: Vec<Vec<ChildEntry<S>>>,
-    leaf: Option<ChildEntry<S>>,
+fn assemble_split_side(
+    mut levels: Vec<Vec<ChildEntry>>,
+    leaf: Option<ChildEntry>,
     start_child_h: usize,
     is_left: bool,
-) -> Option<ChildEntry<S>> {
-    let mut carry: Option<(ChildEntry<S>, usize)> = leaf.map(|e| (e, 1));
+) -> Option<ChildEntry> {
+    let mut carry: Option<(ChildEntry, usize)> = leaf.map(|e| (e, 1));
     let mut child_h = start_child_h;
     while let Some(mut level_children) = levels.pop() {
         if !level_children.is_empty() {
@@ -524,10 +529,7 @@ fn assemble_split_side<S: Summary>(
 }
 
 #[must_use]
-pub(crate) fn split_at<S: Summary>(
-    root: Option<ChildEntry<S>>,
-    pos: usize,
-) -> (Option<ChildEntry<S>>, Option<ChildEntry<S>>) {
+pub fn split_at(root: Option<ChildEntry>, pos: usize) -> (Option<ChildEntry>, Option<ChildEntry>) {
     let Some(entry) = root else {
         return (None, None);
     };
@@ -540,10 +542,10 @@ pub(crate) fn split_at<S: Summary>(
 
     let mut cur = entry;
     let mut rem = pos;
-    let mut left_levels: Vec<Vec<ChildEntry<S>>> = Vec::new();
-    let mut right_levels: Vec<Vec<ChildEntry<S>>> = Vec::new();
-    let mut left_leaf: Option<ChildEntry<S>> = None;
-    let mut right_leaf: Option<ChildEntry<S>> = None;
+    let mut left_levels: Vec<Vec<ChildEntry>> = Vec::new();
+    let mut right_levels: Vec<Vec<ChildEntry>> = Vec::new();
+    let mut left_leaf: Option<ChildEntry> = None;
+    let mut right_leaf: Option<ChildEntry> = None;
     let mut start_child_h = 1usize;
 
     loop {
@@ -605,20 +607,20 @@ pub(crate) fn split_at<S: Summary>(
     )
 }
 
-fn recompute_summary<T, S: Summary>(
+fn recompute_summary<T>(
     items: &[T],
-    metrics: impl Fn(&T) -> (usize, usize, &S),
-) -> (usize, usize, S) {
+    metrics: impl Fn(&T) -> (usize, usize, usize),
+) -> (usize, usize, usize) {
     let mut bytes = 0usize;
     let mut backing_bytes = 0usize;
-    let mut summary = S::default();
+    let mut line_breaks = 0usize;
     for item in items {
         let (b, bb, s) = metrics(item);
         bytes += b;
         backing_bytes = backing_bytes.saturating_add(bb);
-        summary = summary.combine(s);
+        line_breaks += s;
     }
-    (bytes, backing_bytes, summary)
+    (bytes, backing_bytes, line_breaks)
 }
 
 fn mutate_vec_item<T, R>(
@@ -656,12 +658,12 @@ fn mutate_vec_item<T, R>(
     }
 }
 
-fn mutate_internal_child<S: Summary, R>(
-    mut entry: ChildEntry<S>,
+fn mutate_internal_child<R>(
+    mut entry: ChildEntry,
     offset: usize,
     inclusive_end: bool,
-    f: impl FnOnce(ChildEntry<S>, usize) -> Result<(ChildEntry<S>, R), ChildEntry<S>>,
-) -> Result<(ChildEntry<S>, R), ChildEntry<S>> {
+    f: impl FnOnce(ChildEntry, usize) -> Result<(ChildEntry, R), ChildEntry>,
+) -> Result<(ChildEntry, R), ChildEntry> {
     let Some(SliceNode::Internal { children }) = Arc::get_mut(&mut entry.node) else {
         return Err(entry);
     };
@@ -669,11 +671,11 @@ fn mutate_internal_child<S: Summary, R>(
     match mutate_vec_item(taken, offset, inclusive_end, |c| c.bytes, f) {
         Ok((updated, out)) => {
             *children = updated;
-            let (total_bytes, total_backing, total_summary) =
-                recompute_summary(children, |c| (c.bytes, c.backing_bytes, &c.summary));
+            let (total_bytes, total_backing, total_breaks) =
+                recompute_summary(children, |c| (c.bytes, c.backing_bytes, c.line_breaks));
             entry.bytes = total_bytes;
             entry.backing_bytes = total_backing;
-            entry.summary = total_summary;
+            entry.line_breaks = total_breaks;
             Ok((entry, out))
         }
         Err(orig) => {
@@ -683,23 +685,23 @@ fn mutate_internal_child<S: Summary, R>(
     }
 }
 
-fn with_refreshed_leaf_entry<S: Summary>(mut entry: ChildEntry<S>) -> ChildEntry<S> {
+fn with_refreshed_leaf_entry(mut entry: ChildEntry) -> ChildEntry {
     if let SliceNode::Leaf { slices } = entry.node.as_ref() {
-        let (total_bytes, total_backing, total_summary) =
-            recompute_summary(slices, |s| (s.len(), s.buf.len(), &s.summary));
+        let (total_bytes, total_backing, total_breaks) =
+            recompute_summary(slices, |s| (s.len(), s.buf.len(), s.line_breaks));
         entry.bytes = total_bytes;
         entry.backing_bytes = total_backing;
-        entry.summary = total_summary;
+        entry.line_breaks = total_breaks;
     }
     entry
 }
 
-fn mutate_leaf_slice<S: Summary, R>(
-    mut entry: ChildEntry<S>,
+fn mutate_leaf_slice<R>(
+    mut entry: ChildEntry,
     offset: usize,
     inclusive_end: bool,
-    f: impl FnOnce(ByteSlice<S>, usize) -> Result<(ByteSlice<S>, R), ByteSlice<S>>,
-) -> Result<(ChildEntry<S>, R), ChildEntry<S>> {
+    f: impl FnOnce(ByteSlice, usize) -> Result<(ByteSlice, R), ByteSlice>,
+) -> Result<(ChildEntry, R), ChildEntry> {
     let Some(SliceNode::Leaf { slices }) = Arc::get_mut(&mut entry.node) else {
         return Err(entry);
     };
@@ -716,11 +718,11 @@ fn mutate_leaf_slice<S: Summary, R>(
     }
 }
 
-pub(crate) fn try_insert_in_place<S: Summary>(
-    entry: ChildEntry<S>,
+pub fn try_insert_in_place(
+    entry: ChildEntry,
     offset: usize,
     bytes: &[u8],
-) -> Result<ChildEntry<S>, ChildEntry<S>> {
+) -> Result<ChildEntry, ChildEntry> {
     if matches!(entry.node.as_ref(), SliceNode::Internal { .. }) {
         return mutate_internal_child(entry, offset, true, |child, local_off| {
             try_insert_in_place(child, local_off, bytes).map(|updated| (updated, ()))
@@ -735,7 +737,7 @@ pub(crate) fn try_insert_in_place<S: Summary>(
             buf.truncate(usize::from(slice.end));
             buf.extend_from_slice(bytes);
             slice.end += u16::try_from(bytes.len()).expect("slice end fits in u16");
-            slice.summary = slice.summary.combine(&S::from_slice(bytes));
+            slice.line_breaks += count_line_breaks(bytes);
             Ok((slice, ()))
         } else {
             Err(slice)
@@ -744,11 +746,11 @@ pub(crate) fn try_insert_in_place<S: Summary>(
     .map(|(updated, ())| updated)
 }
 
-pub(crate) fn try_delete_in_place<S: Summary>(
-    entry: ChildEntry<S>,
+pub fn try_delete_in_place(
+    entry: ChildEntry,
     offset: usize,
     delete_len: usize,
-) -> Result<(ChildEntry<S>, Vec<u8>), ChildEntry<S>> {
+) -> Result<(ChildEntry, Vec<u8>), ChildEntry> {
     if matches!(entry.node.as_ref(), SliceNode::Internal { .. }) {
         return mutate_internal_child(entry, offset, false, |child, local_off| {
             try_delete_in_place(child, local_off, delete_len)
@@ -766,17 +768,19 @@ pub(crate) fn try_delete_in_place<S: Summary>(
             let delta = u16::try_from(delete_len).expect("delete_len fits in u16");
             if local_end == len {
                 let kept_range = start..abs_start;
-                let (kept_s, _) = slice.summary.split_pair(&slice.buf[kept_range], &deleted);
+                let (kept_s, _) =
+                    split_line_breaks(slice.line_breaks, &slice.buf[kept_range], &deleted);
                 slice.end -= delta;
                 if let Some(buf) = Arc::get_mut(&mut slice.buf) {
                     buf.truncate(usize::from(slice.end));
                 }
-                slice.summary = kept_s;
+                slice.line_breaks = kept_s;
             } else {
                 let kept_range = abs_end..end;
-                let (_, kept_s) = slice.summary.split_pair(&deleted, &slice.buf[kept_range]);
+                let (_, kept_s) =
+                    split_line_breaks(slice.line_breaks, &deleted, &slice.buf[kept_range]);
                 slice.start += delta;
-                slice.summary = kept_s;
+                slice.line_breaks = kept_s;
             }
             Ok((slice, deleted))
         } else {
@@ -785,10 +789,7 @@ pub(crate) fn try_delete_in_place<S: Summary>(
     })
 }
 
-fn descend_to_byte<S: Summary>(
-    root: &ChildEntry<S>,
-    offset: usize,
-) -> (&ByteSlice<S>, usize, usize) {
+fn descend_to_byte(root: &ChildEntry, offset: usize) -> (&ByteSlice, usize, usize) {
     let mut cur = root;
     let mut rem = offset;
     let mut base = 0usize;
@@ -803,7 +804,7 @@ fn descend_to_byte<S: Summary>(
                     }
                     rem -= child.bytes;
                     base += child.bytes;
-                    metric_acc += child.summary.measure();
+                    metric_acc += child.line_breaks;
                 }
             }
             SliceNode::Leaf { slices } => {
@@ -814,7 +815,7 @@ fn descend_to_byte<S: Summary>(
                     }
                     rem -= len;
                     base += len;
-                    metric_acc += slice.summary.measure();
+                    metric_acc += slice.line_breaks;
                 }
                 unreachable!("offset < total_bytes");
             }
@@ -822,15 +823,12 @@ fn descend_to_byte<S: Summary>(
     }
 }
 
-pub(crate) fn locate_slice_bytes<S: Summary>(
-    root: &ChildEntry<S>,
-    offset: usize,
-) -> (&[u8], usize) {
+pub fn locate_slice_bytes(root: &ChildEntry, offset: usize) -> (&[u8], usize) {
     let (slice, base, _) = descend_to_byte(root, offset);
     (slice.bytes(), base)
 }
 
-pub(crate) fn metric_to_byte<S: Summary>(root: &ChildEntry<S>, pos: usize) -> usize {
+pub fn line_to_byte(root: &ChildEntry, pos: usize) -> usize {
     let mut cur = root;
     let mut rem = pos;
     let mut byte_acc = 0usize;
@@ -838,7 +836,7 @@ pub(crate) fn metric_to_byte<S: Summary>(root: &ChildEntry<S>, pos: usize) -> us
         match cur.node.as_ref() {
             SliceNode::Internal { children } => {
                 for child in children {
-                    let cm = child.summary.measure();
+                    let cm = child.line_breaks;
                     if rem <= cm {
                         cur = child;
                         break;
@@ -849,22 +847,22 @@ pub(crate) fn metric_to_byte<S: Summary>(root: &ChildEntry<S>, pos: usize) -> us
             }
             SliceNode::Leaf { slices } => {
                 for slice in slices {
-                    let sm = slice.summary.measure();
+                    let sm = slice.line_breaks;
                     if rem <= sm {
-                        return byte_acc + S::to_byte_offset(slice.bytes(), rem);
+                        return byte_acc + line_break_to_byte(slice.bytes(), rem);
                     }
                     rem -= sm;
                     byte_acc += slice.len();
                 }
-                unreachable!("Summary invariant guarantees match");
+                unreachable!("line_breaks invariant guarantees match");
             }
         }
     }
 }
 
-pub(crate) fn byte_to_metric<S: Summary>(root: &ChildEntry<S>, offset: usize) -> usize {
+pub fn byte_to_line(root: &ChildEntry, offset: usize) -> usize {
     let (slice, slice_start, metric_acc) = descend_to_byte(root, offset);
-    metric_acc + S::from_byte_offset(slice.bytes(), offset - slice_start)
+    metric_acc + count_line_breaks(&slice.bytes()[..offset - slice_start])
 }
 
 fn visit_dir_items<const REV: bool, T, B, St>(
@@ -912,8 +910,8 @@ fn visit_dir_items<const REV: bool, T, B, St>(
     (ControlFlow::Continue(()), state)
 }
 
-pub(crate) fn visit_slices<const REV: bool, B, S: Summary, F: FnMut(&[u8]) -> ControlFlow<B>>(
-    entry: &ChildEntry<S>,
+pub fn visit_slices<const REV: bool, B, F: FnMut(&[u8]) -> ControlFlow<B>>(
+    entry: &ChildEntry,
     base: usize,
     range: &Range<usize>,
     f: F,
@@ -927,7 +925,7 @@ pub(crate) fn visit_slices<const REV: bool, B, S: Summary, F: FnMut(&[u8]) -> Co
             f,
             |c| c.bytes,
             |child, child_start, _, next_f| {
-                visit_slices::<REV, B, S, F>(child, child_start, range, next_f)
+                visit_slices::<REV, B, F>(child, child_start, range, next_f)
             },
         ),
         SliceNode::Leaf { slices } => visit_dir_items::<REV, _, B, F>(
@@ -947,36 +945,31 @@ pub(crate) fn visit_slices<const REV: bool, B, S: Summary, F: FnMut(&[u8]) -> Co
     }
 }
 
-fn assert_entry_totals<S: Summary>(
-    entry: &ChildEntry<S>,
-    bytes: usize,
-    backing: usize,
-    summary: S,
-) {
+fn assert_entry_totals(entry: &ChildEntry, bytes: usize, backing: usize, line_breaks: usize) {
     assert_eq!(entry.bytes, bytes);
     assert_eq!(entry.backing_bytes, backing);
-    assert!(entry.summary == summary);
+    assert_eq!(entry.line_breaks, line_breaks);
 }
 
-pub(crate) fn check_entry<S: Summary>(entry: &ChildEntry<S>, is_root: bool) -> usize {
+pub fn check_entry(entry: &ChildEntry, is_root: bool) -> usize {
     let min_fanout = if is_root { 1 } else { MIN_FANOUT };
     match entry.node.as_ref() {
         SliceNode::Leaf { slices } => {
             assert!((min_fanout..=MAX_FANOUT).contains(&slices.len()));
             let mut sum_bytes = 0usize;
             let mut sum_backing = 0usize;
-            let mut sum_summary = S::default();
+            let mut sum_breaks = 0usize;
             for slice in slices {
                 let len = slice.len();
                 assert!(len > 0);
                 assert!(len <= MAX_SLICE_BYTES);
                 let raw = slice.bytes();
-                assert!(slice.summary == S::from_slice(raw));
+                assert_eq!(slice.line_breaks, count_line_breaks(raw));
                 sum_bytes += len;
                 sum_backing = sum_backing.saturating_add(slice.buf.len());
-                sum_summary = sum_summary.combine(&slice.summary);
+                sum_breaks += slice.line_breaks;
             }
-            assert_entry_totals(entry, sum_bytes, sum_backing, sum_summary);
+            assert_entry_totals(entry, sum_bytes, sum_backing, sum_breaks);
             1
         }
         SliceNode::Internal { children } => {
@@ -985,7 +978,7 @@ pub(crate) fn check_entry<S: Summary>(entry: &ChildEntry<S>, is_root: bool) -> u
             let mut expected_depth = None;
             let mut sum_bytes = 0usize;
             let mut sum_backing = 0usize;
-            let mut sum_summary = S::default();
+            let mut sum_breaks = 0usize;
             for child in children {
                 let d = check_entry(child, false);
                 match expected_depth {
@@ -994,33 +987,33 @@ pub(crate) fn check_entry<S: Summary>(entry: &ChildEntry<S>, is_root: bool) -> u
                 }
                 sum_bytes += child.bytes;
                 sum_backing = sum_backing.saturating_add(child.backing_bytes);
-                sum_summary = sum_summary.combine(&child.summary);
+                sum_breaks += child.line_breaks;
             }
-            assert_entry_totals(entry, sum_bytes, sum_backing, sum_summary);
+            assert_entry_totals(entry, sum_bytes, sum_backing, sum_breaks);
             expected_depth.expect("non-empty internal") + 1
         }
     }
 }
 
 #[derive(Clone, Debug)]
-enum CursorFrame<'a, S: Summary> {
+enum CursorFrame<'a> {
     Internal {
-        children: &'a [ChildEntry<S>],
+        children: &'a [ChildEntry],
         idx: usize,
         base: usize,
     },
     Leaf {
-        slices: &'a [ByteSlice<S>],
+        slices: &'a [ByteSlice],
         idx: usize,
         in_slice: usize,
     },
 }
 
-fn push_leftmost<'a, S: Summary>(
-    mut stack: Vec<CursorFrame<'a, S>>,
-    entry: &'a ChildEntry<S>,
+fn push_leftmost<'a>(
+    mut stack: Vec<CursorFrame<'a>>,
+    entry: &'a ChildEntry,
     base: usize,
-) -> Vec<CursorFrame<'a, S>> {
+) -> Vec<CursorFrame<'a>> {
     let mut cur = entry;
     loop {
         match cur.node.as_ref() {
@@ -1044,9 +1037,7 @@ fn push_leftmost<'a, S: Summary>(
     }
 }
 
-fn advance_internal_past<S: Summary>(
-    mut stack: Vec<CursorFrame<'_, S>>,
-) -> Vec<CursorFrame<'_, S>> {
+fn advance_internal_past(mut stack: Vec<CursorFrame<'_>>) -> Vec<CursorFrame<'_>> {
     while let Some(CursorFrame::Internal {
         children,
         idx,
@@ -1066,10 +1057,10 @@ fn advance_internal_past<S: Summary>(
     stack
 }
 
-fn advance_eq_cursor<S: Summary>(
-    mut stack: Vec<CursorFrame<'_, S>>,
+fn advance_eq_cursor(
+    mut stack: Vec<CursorFrame<'_>>,
     bytes_consumed: usize,
-) -> Vec<CursorFrame<'_, S>> {
+) -> Vec<CursorFrame<'_>> {
     let Some(CursorFrame::Leaf {
         slices,
         idx,
@@ -1092,10 +1083,7 @@ fn advance_eq_cursor<S: Summary>(
     advance_internal_past(stack)
 }
 
-fn can_skip_shared_subtree<S: Summary>(
-    sa: &[CursorFrame<'_, S>],
-    sb: &[CursorFrame<'_, S>],
-) -> bool {
+fn can_skip_shared_subtree(sa: &[CursorFrame<'_>], sb: &[CursorFrame<'_>]) -> bool {
     let (Some(top_a), Some(top_b)) = (sa.len().checked_sub(2), sb.len().checked_sub(2)) else {
         return false;
     };
@@ -1132,7 +1120,7 @@ fn can_skip_shared_subtree<S: Summary>(
         && Arc::ptr_eq(&ca[*ia].node, &cb[*ib].node)
 }
 
-pub(crate) fn entries_eq<S: Summary>(a: &ChildEntry<S>, b: &ChildEntry<S>) -> bool {
+pub fn entries_eq(a: &ChildEntry, b: &ChildEntry) -> bool {
     let mut sa = push_leftmost(Vec::new(), a, 0);
     let mut sb = push_leftmost(Vec::new(), b, 0);
 

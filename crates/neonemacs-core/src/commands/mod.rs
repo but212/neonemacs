@@ -7,6 +7,7 @@ pub mod load;
 pub mod prompt;
 pub mod search;
 pub mod shell_output;
+pub mod text;
 
 pub use basic::switch_to;
 pub use file::{confirmed, declined, disk_checked, written};
@@ -14,6 +15,7 @@ pub use load::{file_read, recovery_probed, request_open};
 pub use prompt::prompt_key;
 pub use search::{isearch_key, query_key};
 pub use shell_output::{init_loaded, lua_done, record_init_error, shell_done};
+pub use text::word_range;
 
 use crate::commands::basic::{
     backward_char, delete_backward_char, delete_char, delete_other_windows, forward_char,
@@ -24,22 +26,29 @@ use crate::commands::file::{save_buffer, save_buffers_kill_emacs, toggle_eol};
 use crate::commands::load::revert_buffer;
 use crate::commands::prompt::prompt;
 use crate::commands::search::start_isearch;
+use crate::commands::text::{
+    capitalize_word, comment_dwim_cmd, downcase_word, fill_paragraph_cmd, upcase_word,
+};
 use crate::editor::{Dir, Direction, Editor, MatchKind, Purpose};
 use crate::effect::{Effect, Effects};
 
 /// Function signature of a built-in command.
-pub type BuiltinFn = fn(Editor, Effects) -> (Editor, Effects);
+pub(crate) type BuiltinFn = fn(Editor, Effects) -> (Editor, Effects);
 
 /// Every built-in command, by name in alphabetical order (§4).
 /// Kept sorted so lookup is O(log N) via binary search.
-pub const BUILTINS: &[(&str, BuiltinFn)] = &[
+pub(crate) const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("backward-char", backward_char),
+    ("capitalize-word", capitalize_word),
+    ("comment-dwim", comment_dwim_cmd),
     ("delete-backward-char", delete_backward_char),
     ("delete-char", delete_char),
     ("delete-other-windows", delete_other_windows),
+    ("downcase-word", downcase_word),
     ("execute-extended-command", |ed, fx| {
         (prompt(ed, "M-x ", Purpose::ExecuteCommand), fx)
     }),
+    ("fill-paragraph", fill_paragraph_cmd),
     ("find-file", |ed, fx| {
         (prompt(ed, "Find file: ", Purpose::FindFile), fx)
     }),
@@ -123,6 +132,7 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
     }),
     ("toggle-eol", toggle_eol),
     ("undo", Editor::undo),
+    ("upcase-word", upcase_word),
     ("view-mode", view_mode),
     ("write-file", |ed, fx| {
         (prompt(ed, "Write file: ", Purpose::WriteFile), fx)

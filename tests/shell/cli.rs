@@ -2,14 +2,21 @@
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// Runs the editor attached to a pseudo-terminal, since it requires a TTY for raw mode.
+/// If `input_when_ready` is `Some((marker, bytes))`, waits until `marker` appears in PTY
+/// output (ensuring raw mode is active) before sending `bytes`.
 /// Returns the exit code, or panics if the process does not exit within the timeout.
-fn run_in_pty(bin: &str, args: &[&Path], xdg_config_home: &Path) -> u32 {
+fn run_in_pty(
+    bin: &str,
+    args: &[&Path],
+    xdg_config_home: &Path,
+    input_when_ready: Option<(&str, &[u8])>,
+) -> u32 {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -24,13 +31,12 @@ fn run_in_pty(bin: &str, args: &[&Path], xdg_config_home: &Path) -> u32 {
     let mut child = pair.slave.spawn_command(cmd).expect("spawn in pty");
     drop(pair.slave);
 
+    let mut writer = pair.master.take_writer().expect("take pty writer");
     // ConPTY asks for the cursor position (ESC[6n) at startup and stalls until answered.
     #[cfg(windows)]
     {
-        use std::io::Write;
-        let mut writer = pair.master.take_writer().expect("take pty writer");
         writer.write_all(b"\x1b[1;1R").expect("answer cursor query");
-        std::mem::forget(writer);
+        writer.flush().expect("flush cursor query");
     }
 
     // Drain output so the child never blocks on a full pty buffer.
@@ -47,14 +53,24 @@ fn run_in_pty(bin: &str, args: &[&Path], xdg_config_home: &Path) -> u32 {
         }
     });
 
+    let mut pending_input = input_when_ready;
     let deadline = Instant::now() + Duration::from_secs(20);
     let code = loop {
+        if let Some((marker, input)) = pending_input {
+            let ready = String::from_utf8_lossy(&seen.lock().unwrap()).contains(marker);
+            if ready {
+                writer.write_all(input).expect("write pty input");
+                writer.flush().expect("flush pty input");
+                pending_input = None;
+            }
+        }
         if let Some(status) = child.try_wait().expect("poll child") {
             break status.exit_code();
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let out = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+            std::mem::forget(writer);
             std::mem::forget(pair.master);
             panic!("neonemacs did not exit within 20s; pty output: {out:?}");
         }
@@ -63,6 +79,7 @@ fn run_in_pty(bin: &str, args: &[&Path], xdg_config_home: &Path) -> u32 {
     // ConPTY can block on close until its output pipe is fully drained, so tear down
     // off-thread instead of letting a hung close stall the test.
     std::thread::spawn(move || {
+        drop(writer);
         drop(pair.master);
         let _ = drain.join();
     });
@@ -142,7 +159,7 @@ fn cli_clean_lifecycle_with_init_lua_exit() {
     let target_file = temp.path().join("sample.txt");
     fs::write(&target_file, "hello neonemacs\n").expect("write target_file");
 
-    let code = run_in_pty(bin, &[target_file.as_path()], temp.path());
+    let code = run_in_pty(bin, &[target_file.as_path()], temp.path(), None);
 
     assert_eq!(
         code, 0,
@@ -158,27 +175,13 @@ fn cli_init_lua_error_survives_without_crashing() {
     fs::create_dir_all(&conf_dir).expect("create neonemacs dir");
     let init_path = conf_dir.join("init.lua");
 
-    // Broken Lua code, followed by safe quit
-    fs::write(
-        &init_path,
-        "syntax error line not valid lua\nrun(\"save-buffers-kill-emacs\")",
-    )
-    .expect("write init.lua");
+    // Boot with syntax-invalid init.lua; once rendered in raw mode, exit via C-x C-c.
+    fs::write(&init_path, "syntax error line not valid lua\n").expect("write init.lua");
 
-    // When syntax error occurs in load_init, it reports message and continues to open files.
-    // To cleanly quit, we can also pass a file or test that invalid init.lua does not crash process.
-    // Because syntax error aborts init.lua before the second line, we invoke with valid command or verify exit.
-    // Instead of hanging on event_loop, let's test that load_init handles it gracefully without panic:
-    fs::write(
-        &init_path,
-        "command(\"bad\", function() error(\"runtime fault\") end)\nrun(\"save-buffers-kill-emacs\")",
-    )
-    .expect("write init.lua");
-
-    let code = run_in_pty(bin, &[], temp.path());
+    let code = run_in_pty(bin, &[], temp.path(), Some(("init.lua:", b"\x18\x03")));
 
     assert_eq!(
         code, 0,
-        "Process should execute init.lua and exit 0 without panic"
+        "Process should survive syntax-invalid init.lua and exit 0 on C-x C-c"
     );
 }

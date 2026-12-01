@@ -4,7 +4,7 @@
 //! Also the outcome of loading `init.lua`, whose errors go to `*init-log*` (§12).
 
 use crate::Doc;
-use crate::commands::basic::{split, switch_to};
+use crate::commands::basic::split;
 use crate::editor::{Buffer, BufferId, Dir, Editor};
 use crate::effect::{Effect, Effects, InitLoad};
 use crate::file::Backing;
@@ -13,13 +13,13 @@ use alloc::format;
 use alloc::string::String;
 
 /// Asks the shell to run `command`. The output comes back as `ShellDone`.
-pub(crate) fn run_shell(ed: &Editor, command: &str, mut fx: Effects) -> Effects {
+pub fn run_shell(ed: &Editor, command: &str, mut fx: Effects) -> Effects {
     if command.is_empty() {
         return fx;
     }
     fx.push(Effect::RunShell {
         command: command.to_owned(),
-        shell: ed.config().shell_spec(),
+        shell: ed.config().shell_spec().clone(),
     });
     fx
 }
@@ -48,8 +48,10 @@ pub fn shell_done(ed: Editor, result: Result<String, String>) -> Editor {
 
 /// Makes `text` the whole content of buffer `id` and leaves the buffer clean.
 fn fill_buffer(ed: Editor, id: BufferId, text: &str) -> Editor {
-    ed.replace_text(id, Doc::from_bytes(text.as_bytes()))
-        .with_buffer(id, Buffer::mark_clean)
+    ed.with_buffer(id, |b| {
+        b.with_text(Doc::from_bytes(text.as_bytes())).mark_clean()
+    })
+    .snap_windows_for_buffer(id)
 }
 
 /// Makes `text` the whole content of the buffer named `name`, which is created if it is missing.
@@ -64,17 +66,16 @@ fn fill_named_buffer(ed: Editor, name: &str, text: &str) -> (Editor, BufferId) {
 /// Puts `text` in the output buffer and shows it in the other window.
 fn show_output(ed: Editor, text: &str) -> Editor {
     let (mut ed, id) = fill_named_buffer(ed, "*Shell Command Output*", text);
-    if ed.leaf_count() == 1 {
+    if ed.windows().leaf_count() == 1 {
         ed = split(ed, Dir::Below);
     }
     let orig = ed.windows().selected();
-    let other = if orig + 1 < ed.leaf_count() {
+    let other = if orig + 1 < ed.windows().leaf_count() {
         orig + 1
     } else {
         orig - 1
     };
-    let ed = switch_to(ed.with_windows(|wm| wm.set_selected(other)), id);
-    ed.with_windows(|wm| wm.set_selected(orig))
+    ed.show_buffer_in_window(other, id)
 }
 
 /// Ends a Lua command: shows the first line of its error, then closes its undo group like any command.
@@ -109,44 +110,42 @@ fn clear_init_log(ed: Editor) -> Editor {
     }
 }
 
-/// Reports how `reload-init` ended. `Ignored` means that the shell could not reload: the command
-/// was run from Lua.
+/// Reports the result of configuring `init.lua` during an interactive reload.
 #[must_use]
 pub fn init_loaded(ed: Editor, load: InitLoad) -> Editor {
     match load {
         InitLoad::Applied => clear_init_log(ed).set_message("Loaded init.lua"),
         InitLoad::Absent => clear_init_log(ed).set_message("No init.lua"),
         InitLoad::Rejected(text) => record_init_error(ed.clear_message(), &text),
-        InitLoad::Ignored => ed.set_message("reload-init: not available from Lua"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{editor, typ};
+    use crate::test_support::typ;
     use crate::window::Window;
     use alloc::vec::Vec;
 
     #[test]
     fn the_effect_carries_the_configured_shell() {
-        use crate::config::{Config, ShellSpec};
-        let ed = crate::editor::Editor::new(Config {
-            shell: ShellSpec {
-                program: "pwsh".to_owned(),
-                switch: "-Command".to_owned(),
-            },
-            ..Config::default()
-        });
+        use crate::config::{Config, Setting, ShellSpec, Value};
+        let shell = ShellSpec::new("pwsh", "-Command").unwrap();
+        let config = Config::default()
+            .set(Setting::ShellFileName, Value::Str("pwsh".to_owned()))
+            .unwrap()
+            .set(
+                Setting::ShellCommandSwitch,
+                Value::Str("-Command".to_owned()),
+            )
+            .unwrap();
+        let ed = crate::editor::Editor::new(config);
         let fx = run_shell(&ed, "echo hi", Vec::new());
         assert_eq!(
             fx,
             [Effect::RunShell {
                 command: "echo hi".to_owned(),
-                shell: ShellSpec {
-                    program: "pwsh".to_owned(),
-                    switch: "-Command".to_owned()
-                },
+                shell,
             }]
         );
     }
@@ -154,7 +153,7 @@ mod tests {
     #[test]
     fn shell_command_one_line_echoes_many_lines_open_buffer() {
         let ed = shell_done(
-            editor(),
+            Editor::default(),
             Ok("hi
 "
             .to_owned()),
@@ -174,7 +173,7 @@ b
             .find(|b| b.name() == "*Shell Command Output*")
             .expect("output buffer");
         assert_eq!(*out.text(), crate::Doc::from_bytes(b"a\nb"));
-        assert_eq!(ed.leaf_count(), 2);
+        assert_eq!(ed.windows().leaf_count(), 2);
     }
 
     fn output_id(ed: &Editor) -> crate::editor::BufferId {
@@ -188,14 +187,14 @@ b
     #[test]
     fn shell_output_replacement_resets_undo() {
         let ed = shell_done(
-            editor(),
+            Editor::default(),
             Ok("a
 b
 "
             .to_owned()),
         );
         let out = output_id(&ed);
-        let ed = switch_to(ed, out);
+        let ed = crate::commands::switch_to(ed, out);
         let ed = typ(ed, "X");
 
         let ed = shell_done(
@@ -216,14 +215,14 @@ d
     #[test]
     fn shell_output_replacement_snaps_windows() {
         let ed = shell_done(
-            editor(),
+            Editor::default(),
             Ok("aaaaaaaaaaaa
 b
 "
             .to_owned()),
         );
         let out = output_id(&ed);
-        let ed = switch_to(ed, out);
+        let ed = crate::commands::switch_to(ed, out);
         let ed = ed.with_window(|w| Window {
             point: 12,
             top: 1,
@@ -245,14 +244,14 @@ d
     fn init_log(ed: &Editor) -> Option<Vec<u8>> {
         ed.buffers()
             .find_by_name("*init-log*")
-            .map(|b| crate::test_support::doc_bytes(b.text()))
+            .map(|b| crate::doc_range_bytes(b.text(), 0..b.text().total_bytes()))
     }
 
     #[test]
     fn a_rejected_init_is_logged_in_full_and_echoed_by_its_first_line() {
         // I-55
         let ed = record_init_error(
-            editor().set_message("earlier"),
+            Editor::default().set_message("earlier"),
             "init.lua:2: boom
 traceback",
         );
@@ -266,14 +265,14 @@ traceback"
             )
         );
         assert_eq!(ed.buffer().name(), "*scratch*");
-        assert_eq!(ed.leaf_count(), 1);
+        assert_eq!(ed.windows().leaf_count(), 1);
         assert!(!ed.buffers().find_by_name("*init-log*").unwrap().modified());
     }
 
     #[test]
     fn init_loaded_reports_every_outcome() {
         let ed = init_loaded(
-            editor().set_message("old"),
+            Editor::default().set_message("old"),
             InitLoad::Rejected(
                 "bad
 more"
@@ -298,18 +297,15 @@ more"
         assert_eq!(none.message(), "No init.lua");
         assert_eq!(init_log(&none), Some(Vec::new()));
 
-        let fresh = init_loaded(editor(), InitLoad::Applied);
+        let fresh = init_loaded(Editor::default(), InitLoad::Applied);
         assert_eq!(init_log(&fresh), None);
-
-        let lua = init_loaded(editor(), InitLoad::Ignored);
-        assert_eq!(lua.message(), "reload-init: not available from Lua");
     }
 
     #[test]
     fn a_file_buffer_named_like_the_log_is_never_overwritten() {
         use crate::file::{DiskState, FilePath};
         let path = FilePath::resolve("", "*init-log*");
-        let (ed, file) = editor().add_buffer(
+        let (ed, file) = Editor::default().add_buffer(
             "*init-log*",
             Doc::from_bytes(b"mine"),
             Backing::file(path, DiskState::Unknown),
@@ -331,13 +327,13 @@ more"
 
     #[test]
     fn reload_init_asks_the_shell() {
-        let (_, fx) = crate::commands::find("reload-init").unwrap()(editor(), Vec::new());
+        let (_, fx) = crate::commands::find("reload-init").unwrap()(Editor::default(), Vec::new());
         assert_eq!(fx, [Effect::ReloadInit]);
     }
 
     #[test]
     fn shell_done_and_lua_done_hostile_and_edge_branches() {
-        let ed = editor();
+        let ed = Editor::default();
 
         // Empty shell output
         let ed_empty = shell_done(ed.clone(), Ok(String::new()));
@@ -355,21 +351,21 @@ more"
 
         // Multi-line shell output when windows are already split
         let ed_split = split(ed.clone(), Dir::Below);
-        assert_eq!(ed_split.leaf_count(), 2);
+        assert_eq!(ed_split.windows().leaf_count(), 2);
         let ed_out1 = shell_done(ed_split, Ok("line 1\r\nline 2".into()));
-        assert_eq!(ed_out1.leaf_count(), 2);
+        assert_eq!(ed_out1.windows().leaf_count(), 2);
         assert_eq!(
             ed_out1
                 .buffers()
                 .iter()
                 .find(|b| b.name() == "*Shell Command Output*")
-                .map(|b| crate::test_support::doc_bytes(b.text())),
+                .map(|b| crate::doc_range_bytes(b.text(), 0..b.text().total_bytes())),
             Some(b"line 1\nline 2".to_vec())
         );
 
         // Re-running reuses the existing *Shell Command Output* buffer and selects other window from leaf
         let ed_out2 = shell_done(ed_out1, Ok("new 1\nnew 2\nnew 3".into()));
-        assert_eq!(ed_out2.leaf_count(), 2);
+        assert_eq!(ed_out2.windows().leaf_count(), 2);
         assert_eq!(
             ed_out2
                 .buffers()
@@ -388,5 +384,25 @@ more"
             Err("first error line\nsecond traceback line\nthird line".into()),
         );
         assert_eq!(ed_lua_err.message(), "first error line");
+    }
+
+    #[test]
+    fn multiline_shell_done_keeps_undo_chain_in_selected_buffer() {
+        use crate::test_support::{keys, typ};
+
+        let ed = keys(typ(Editor::default(), "abc"), "C-/").set_message("Cannot save notes.txt");
+        assert_eq!(ed.buffer().text().total_bytes(), 0);
+        let selected = ed.window().buffer;
+        let ed = shell_done(ed, Ok("line 1\nline 2\n".to_owned()));
+        assert_eq!(ed.message(), "Cannot save notes.txt");
+        assert_eq!(ed.window().buffer, selected);
+        let other = ed.windows().layout().leaf(1);
+        assert_eq!(
+            ed.buffer_by_id(other.buffer).name(),
+            "*Shell Command Output*"
+        );
+        let ed = keys(ed, "C-/");
+        assert_eq!(ed.buffer().text().total_bytes(), 0);
+        assert_eq!(ed.message(), "No further undo information");
     }
 }

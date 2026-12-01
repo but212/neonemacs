@@ -1,5 +1,6 @@
 //! C-02, C-03, I-24: Async shell task queue execution without blocking.
 
+use crate::common::bootstrap;
 use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
 };
@@ -7,18 +8,17 @@ use neonemacs::core::Config;
 use neonemacs::core::Editor;
 use neonemacs::core::ShellSpec;
 use neonemacs::core::effect::Event;
-use neonemacs::core::parse_keys;
+use neonemacs::core::parse_key;
 use neonemacs::shell::lua;
-use neonemacs::shell::session::{ActiveShell, ShellSession};
-use neonemacs::shell::{ShellOutcome, handle_interactive, spawn_shell};
+use neonemacs::shell::session::ShellSession;
+use neonemacs::shell::{
+    RecoveryPolicy, SessionConfig, ShellOutcome, handle_interactive, spawn_shell,
+};
 use std::time::{Duration, Instant};
 
 #[test]
 fn an_unrunnable_shell_program_reports_an_error() {
-    let shell = ShellSpec {
-        program: "neonemacs-no-such-shell".to_owned(),
-        switch: "-c".to_owned(),
-    };
+    let shell = ShellSpec::new("neonemacs-no-such-shell", "-c").unwrap();
     let task = spawn_shell("echo x".to_owned(), shell);
     let res = task
         .recv_timeout(Duration::from_secs(5))
@@ -42,8 +42,9 @@ fn async_shell_spawns_and_receives_output() {
 fn handle_interactive_dispatches_async_shell_without_blocking() {
     let ed = Editor::new(Config::default());
     // Type M-x shell-command RET echo hello RET
-    let mx = parse_keys("M-x").unwrap()[0];
-    let (mut ed, _) = handle_interactive(ed, None, Event::Key(mx), false);
+    let mx = parse_key("M-x").unwrap();
+    let (mut ed, _) =
+        handle_interactive(ed, None, Event::Key(mx), false, &RecoveryPolicy::Disabled);
 
     for c in "shell-command\n".chars() {
         let code = if c == '\n' {
@@ -56,6 +57,7 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
             None,
             Event::Key(neonemacs::core::Key::plain(code)),
             false,
+            &RecoveryPolicy::Disabled,
         );
         ed = e;
     }
@@ -66,6 +68,7 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
             None,
             Event::Key(neonemacs::core::Key::plain(neonemacs::core::Code::Char(c))),
             false,
+            &RecoveryPolicy::Disabled,
         );
         ed = e;
     }
@@ -76,6 +79,7 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
         None,
         Event::Key(neonemacs::core::Key::plain(neonemacs::core::Code::Enter)),
         false,
+        &RecoveryPolicy::Disabled,
     );
 
     let ShellOutcome::Spawned(task) = outcome else {
@@ -92,8 +96,9 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
 #[test]
 fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
     let ed = Editor::new(Config::default());
-    let mx = parse_keys("M-x").unwrap()[0];
-    let (mut ed, _) = handle_interactive(ed, None, Event::Key(mx), false);
+    let mx = parse_key("M-x").unwrap();
+    let (mut ed, _) =
+        handle_interactive(ed, None, Event::Key(mx), false, &RecoveryPolicy::Disabled);
 
     for c in "shell-command\n".chars() {
         let code = if c == '\n' {
@@ -106,6 +111,7 @@ fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
             None,
             Event::Key(neonemacs::core::Key::plain(code)),
             false,
+            &RecoveryPolicy::Disabled,
         );
         ed = e;
     }
@@ -116,6 +122,7 @@ fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
             None,
             Event::Key(neonemacs::core::Key::plain(neonemacs::core::Code::Char(c))),
             false,
+            &RecoveryPolicy::Disabled,
         );
         ed = e;
     }
@@ -126,6 +133,7 @@ fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
         None,
         Event::Key(neonemacs::core::Key::plain(neonemacs::core::Code::Enter)),
         true,
+        &RecoveryPolicy::Disabled,
     );
 
     // Must NOT spawn a new task, must return BusyRejected, and format message
@@ -137,25 +145,10 @@ fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
 }
 
 #[test]
-fn active_shell_tracks_spinner_and_typed_notice() {
-    let task = spawn_shell("echo hi".to_owned(), ShellSpec::default());
-    let mut active = ActiveShell::new(task);
-
-    // Initially plain spinner
-    let s1 = active.format_status();
-    assert!(s1.starts_with("[Running... /]"));
-
-    // Set notice
-    active.set_already_running();
-    let s2 = active.format_status();
-    assert!(s2.starts_with("[Running... -] A shell command is already running"));
-}
-
-#[test]
 fn shell_session_end_to_end_async_lifecycle_and_isearch_protection() {
     let ed = Editor::new(Config::default());
     let lua = lua::new_state().unwrap();
-    let mut session = ShellSession::new(lua::bootstrap(ed, &lua), lua);
+    let mut session = ShellSession::start(bootstrap(ed, &lua), lua, SessionConfig::default());
 
     let press = |code: KeyCode, modifiers: KeyModifiers| {
         TermEvent::Key(KeyEvent {

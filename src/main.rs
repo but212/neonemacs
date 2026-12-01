@@ -2,25 +2,22 @@
 
 #![forbid(unsafe_code)]
 
-use neonemacs::shell::session::ShellSession;
 use neonemacs::shell::startup::{
-    FileArg, Invocation, USAGE, init_source, open_files, parse_args, start,
+    FileArg, Invocation, USAGE, init_source, parse_args, start_session,
 };
 use neonemacs::shell::terminal::TerminalGuard;
 use std::env;
 use std::io::{self, Write};
 
 fn run(files: &[FileArg]) -> io::Result<()> {
-    let (ed, lua) =
-        start(env::current_dir()?, init_source()).map_err(|e| io::Error::other(e.to_string()))?;
-    let ed = open_files(ed, Some(&lua), files);
+    let session = start_session(&env::current_dir()?, init_source(), files)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     let mut guard = TerminalGuard::enter()?;
-    ShellSession::new(ed, lua).run(&mut io::stdout(), &mut guard)
+    session.run(&mut io::stdout(), &mut guard)
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    match parse_args(&args) {
+    match parse_args(env::args_os().skip(1)) {
         Ok(Invocation::Run(files)) => {
             if let Err(e) = run(&files) {
                 eprintln!("neonemacs: {e}");

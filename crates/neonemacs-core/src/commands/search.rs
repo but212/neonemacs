@@ -1,9 +1,9 @@
 //! Incremental search and interactive query-replace commands (§9).
 
-use crate::config::Toggles;
 use crate::dispatch::answer_char;
 use crate::editor::{
     CANCEL_MESSAGE, Direction, Editor, Isearch, MatchKind, Mode, Prefix, QueryReplace,
+    SearchProgress,
 };
 use crate::effect::Effects;
 use crate::keymap::{Code, Key};
@@ -12,18 +12,15 @@ use crate::undo::Edit;
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
-#[cfg(test)]
-use alloc::vec::Vec;
 
-pub(crate) fn start_isearch(ed: Editor, direction: Direction, kind: MatchKind) -> Editor {
+pub fn start_isearch(ed: Editor, direction: Direction, kind: MatchKind) -> Editor {
     let origin = ed.window().point;
     ed.set_mode(Mode::Isearch(Isearch {
         direction,
         kind,
         text: String::new(),
         origin,
-        anchor: origin,
-        found: None,
+        progress: SearchProgress::Anchor(origin),
     }))
     .set_message("I-search: ")
 }
@@ -52,19 +49,24 @@ pub fn isearch_key(ed: Editor, key: Key, fx: Effects) -> (Editor, Effects) {
         } else {
             Direction::Backward
         };
-        let from = ed.window().point;
+        let from = if s.direction == Direction::Forward
+            && let Some(at) = s.progress.empty_hit()
+        {
+            resume(&ed, at, true)
+        } else {
+            ed.window().point
+        };
         isearch_step(ed, s, from, true)
     } else if key == Key::plain(Code::Backspace) {
         s.text.pop();
         let origin = s.origin;
-        s.anchor = origin;
         isearch_step(ed, s, origin, false)
     } else if let Some(c) = key.text() {
         s.text.push(c);
-        let anchor = s.anchor;
+        let anchor = s.progress.anchor();
         isearch_step(ed, s, anchor, false)
     } else {
-        let ed = ed.set_mode(Mode::normal());
+        let ed = ed.set_mode(Mode::normal()).clear_message();
         return crate::dispatch::handle_normal_key(ed, Prefix::None, key, fx);
     };
     (ed.set_mode(Mode::Isearch(s)), fx)
@@ -80,18 +82,22 @@ fn compile_pattern(kind: MatchKind, text: &str) -> Result<Pattern, String> {
 }
 
 fn isearch_step(ed: Editor, mut s: Isearch, from: usize, wrap: bool) -> (Editor, Isearch) {
+    s.progress = if wrap {
+        s.progress.empty_hit().map_or(
+            SearchProgress::Anchor(s.progress.anchor()),
+            SearchProgress::MissAfterEmptyHit,
+        )
+    } else {
+        SearchProgress::Anchor(from)
+    };
     if s.text.is_empty() {
-        s.found = None;
         return (ed.set_message("I-search: "), s);
     }
     let pattern = match compile_pattern(s.kind, &s.text) {
         Ok(p) => p,
-        Err(e) => {
-            s.found = None;
-            return (ed.set_message(format!("Invalid regexp: {e}")), s);
-        }
+        Err(e) => return (ed.set_message(format!("Invalid regexp: {e}")), s),
     };
-    let fold = ed.config().toggles.contains(Toggles::CASE_FOLD_SEARCH);
+    let fold = ed.config().case_fold_search();
     let mut wrapped = false;
     let text = ed.buffer().text();
     let mut found = if !wrap && s.direction == Direction::Backward && from <= text.total_bytes() {
@@ -102,7 +108,7 @@ fn isearch_step(ed: Editor, mut s: Isearch, from: usize, wrap: bool) -> (Editor,
     } else {
         find_in_direction(&ed, &pattern, s.direction, from, fold)
     };
-    if found.is_none() && wrap && ed.config().toggles.contains(Toggles::ISEARCH_WRAP) {
+    if found.is_none() && wrap && ed.config().isearch_wrap() {
         let other_end = if s.direction == Direction::Forward {
             0
         } else {
@@ -111,9 +117,8 @@ fn isearch_step(ed: Editor, mut s: Isearch, from: usize, wrap: bool) -> (Editor,
         found = find_in_direction(&ed, &pattern, s.direction, other_end, fold);
         wrapped = found.is_some();
     }
-    s.found = found;
     let ed = if let Some((start, end)) = found {
-        s.anchor = start;
+        s.progress = SearchProgress::Hit(start, end);
         ed.move_point(if s.direction == Direction::Forward {
             end
         } else {
@@ -161,7 +166,7 @@ pub fn start_query_replace(
         Ok(p) => p,
         Err(e) => return (ed, Err(e)),
     };
-    let fold = ed.config().toggles.contains(Toggles::CASE_FOLD_SEARCH);
+    let fold = ed.config().case_fold_search();
     let from = ed.window().point;
     let Some(current) = search::find_forward(ed.buffer().text(), &pattern, from, fold) else {
         return (ed.set_message("No match"), Ok(()));
@@ -175,6 +180,7 @@ pub fn start_query_replace(
         count: 0,
     };
     let ed = ed
+        .move_point(current.1)
         .set_mode(Mode::QueryReplace(q))
         .set_message("Query replacing from point (y, n, !, q)");
     (ed, Ok(()))
@@ -274,7 +280,9 @@ fn resume(ed: &Editor, after: usize, matched_empty: bool) -> usize {
 
 fn step(ed: Editor, q: QueryReplace, from: usize) -> Editor {
     match search::find_forward(ed.buffer().text(), &q.pattern, from, q.fold) {
-        Some(current) => ed.set_mode(Mode::QueryReplace(QueryReplace { current, ..q })),
+        Some(current) => ed
+            .move_point(current.1)
+            .set_mode(Mode::QueryReplace(QueryReplace { current, ..q })),
         None => finish(ed, &q),
     }
 }
@@ -287,10 +295,11 @@ fn finish(ed: Editor, q: &QueryReplace) -> Editor {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
-
     use super::*;
-    use crate::test_support::{editor, keys, point, run_command, text, typ};
+    use crate::test_support::{keys, run_command, text, typ};
+    use crate::{Config, Setting, Value};
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     fn start_query(ed: Editor, pattern: &str, replacement: &str, kind: MatchKind) -> Editor {
         let (ed, result) = start_query_replace(ed, pattern, replacement, kind);
@@ -301,18 +310,18 @@ mod tests {
     #[test]
     fn isearch_moves_and_cancels_on_ctrl_g_and_esc() {
         for cancel in ["C-g", "ESC"] {
-            let ed = typ(editor(), "abc abd");
+            let ed = typ(Editor::default(), "abc abd");
             let ed = keys(ed, "C-a C-s");
             let ed = typ(ed, "a");
-            assert_eq!(point(&ed), 1);
+            assert_eq!(ed.window().point, 1);
             let ed = typ(ed, "b");
-            assert_eq!(point(&ed), 2);
+            assert_eq!(ed.window().point, 2);
             let ed = keys(ed, "C-s");
-            assert_eq!(point(&ed), 6);
+            assert_eq!(ed.window().point, 6);
             let ed = keys(ed, "DEL");
-            assert_eq!(point(&ed), 1);
+            assert_eq!(ed.window().point, 1);
             let ed = keys(ed, cancel);
-            assert_eq!(point(&ed), 0);
+            assert_eq!(ed.window().point, 0);
             assert_eq!(ed.mode(), &Mode::normal());
             if cancel == "ESC" {
                 assert_eq!(ed.message(), "Quit");
@@ -323,7 +332,7 @@ mod tests {
     fn with_jamo() -> Editor {
         use crate::keymap::AliasTarget;
         let to = |s| AliasTarget::parse(s).unwrap();
-        editor().with_key_aliases(|a| a.alias('ㅜ', to("n")).alias('ㅂ', to("q")))
+        Editor::default().with_key_aliases(|a| a.alias('ㅜ', to("n")).alias('ㅂ', to("q")))
     }
 
     #[test]
@@ -358,7 +367,7 @@ mod tests {
 
     #[test]
     fn query_replace_start_says_it_searches_from_point() {
-        let ed = typ(editor(), "foo");
+        let ed = typ(Editor::default(), "foo");
         let ed = keys(ed, "C-a");
         let ed = start_query(ed, "foo", "qux", MatchKind::Literal);
         assert_eq!(ed.message(), "Query replacing from point (y, n, !, q)");
@@ -367,7 +376,7 @@ mod tests {
     #[test]
     fn query_replace_unrecognized_keys_hint_and_keep_session() {
         // I-46: both unknown chars and non-character keys (arrow) hint without ending the session.
-        let base = typ(editor(), "foo");
+        let base = typ(Editor::default(), "foo");
         let base = keys(base, "C-a");
         let base = run_command(base, |e, fx| {
             (start_query(e, "foo", "qux", MatchKind::Literal), fx)
@@ -382,58 +391,59 @@ mod tests {
 
     #[test]
     fn isearch_failure_follows_the_match() {
-        let ed = typ(editor(), "abc");
+        let ed = typ(Editor::default(), "abc");
         let ed = keys(ed, "C-a C-s");
         let ed = typ(ed, "b");
-        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found == Some((1, 2)) && !s.failed()));
+        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found() == Some((1, 2)) && !s.failed()));
         let ed = typ(ed, "z");
-        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found.is_none() && s.failed()));
+        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found().is_none() && s.failed()));
         assert!(ed.message().starts_with("Failing I-search"));
         let ed = keys(ed, "DEL");
-        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found.is_some() && !s.failed()));
+        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found().is_some() && !s.failed()));
         let ed = keys(ed, "DEL");
-        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found.is_none() && !s.failed()));
+        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found().is_none() && !s.failed()));
     }
 
     #[test]
     fn isearch_wraps_after_last_match() {
-        let ed = typ(editor(), "abc abd");
+        let ed = typ(Editor::default(), "abc abd");
         let ed = keys(ed, "C-a C-s");
         let ed = typ(ed, "c");
-        assert_eq!(point(&ed), 3);
+        assert_eq!(ed.window().point, 3);
         let ed = keys(ed, "C-s");
-        assert_eq!(point(&ed), 3);
+        assert_eq!(ed.window().point, 3);
         assert!(ed.message().contains("Wrapped"));
     }
 
     #[test]
     fn isearch_wrap_off_fails_at_the_end_instead_of_wrapping() {
-        let ed = Editor::new(crate::config::Config {
-            toggles: Toggles::DEFAULT.difference(Toggles::ISEARCH_WRAP),
-            ..crate::config::Config::default()
-        });
+        let ed = Editor::new(
+            Config::default()
+                .set(Setting::IsearchWrap, Value::Bool(false))
+                .unwrap(),
+        );
         let ed = typ(ed, "abc abd");
         let ed = keys(ed, "C-a C-s");
         let ed = typ(ed, "c");
-        assert_eq!(point(&ed), 3);
+        assert_eq!(ed.window().point, 3);
         let ed = keys(ed, "C-s");
-        assert_eq!(point(&ed), 3);
+        assert_eq!(ed.window().point, 3);
         assert!(!ed.message().contains("Wrapped"));
         assert!(ed.message().starts_with("Failing I-search"));
     }
 
     #[test]
     fn isearch_regexp_extends_pattern() {
-        let ed = typ(editor(), "x1 x22");
+        let ed = typ(Editor::default(), "x1 x22");
         let ed = keys(ed, "C-a");
         let (ed, _) = crate::commands::find("isearch-forward-regexp").unwrap()(ed, Vec::new());
         let ed = typ(ed, "x[0-9]*");
-        assert_eq!(point(&ed), 2);
+        assert_eq!(ed.window().point, 2);
     }
 
     #[test]
     fn query_replace_answers_each_match() {
-        let ed = typ(editor(), "foo bar foo baz foo");
+        let ed = typ(Editor::default(), "foo bar foo baz foo");
         let ed = keys(ed, "C-a");
         let ed = run_command(ed, |e, fx| {
             (start_query(e, "foo", "qux", MatchKind::Literal), fx)
@@ -456,7 +466,7 @@ mod tests {
 
     #[test]
     fn query_replace_empty_matches_terminate() {
-        let ed = typ(editor(), "ab");
+        let ed = typ(Editor::default(), "ab");
         let ed = keys(ed, "C-a");
         let ed = run_command(ed, |e, fx| {
             (start_query(e, "x*", "-", MatchKind::Regex), fx)
@@ -467,7 +477,6 @@ mod tests {
 
     #[test]
     fn bulk_query_replace_keeps_small_inverses_undoable() {
-        use crate::config::Config;
         use crate::{Doc, MAX_SLICE_BYTES};
 
         const MATCHES: usize = 257;
@@ -476,11 +485,12 @@ mod tests {
             chunk[MAX_SLICE_BYTES / 2] = b'X';
         }
         let original = Doc::from_bytes(&bytes);
-        let ed = editor()
-            .set_config(Config {
-                toggles: Toggles::empty(),
-                ..Config::default()
-            })
+        let ed = Editor::default()
+            .set_config(
+                Config::default()
+                    .set(Setting::CaseFoldSearch, Value::Bool(false))
+                    .unwrap(),
+            )
             .with_current_buffer(|b| b.with_text(original.clone()));
         let ed = keys(start_query(ed, "X", "Y", MatchKind::Literal), "!");
         assert_eq!(ed.message(), "Replaced 257 occurrence(s)");
@@ -491,7 +501,7 @@ mod tests {
 
     #[test]
     fn query_replace_continues_after_joining_utf8_bytes() {
-        let ed = editor()
+        let ed = Editor::default()
             .with_current_buffer(|b| b.with_text(crate::Doc::from_bytes(&[0xC3, b'X', 0xA9, b'X'])))
             .move_point(1);
         let ed = start_query(ed, "X*", "", MatchKind::Regex);
@@ -502,7 +512,7 @@ mod tests {
 
     #[test]
     fn query_replace_regexp_bang_and_ampersand() {
-        let ed = typ(editor(), "a1 a2");
+        let ed = typ(Editor::default(), "a1 a2");
         let ed = keys(ed, "C-a");
         let ed = run_command(ed, |e, fx| {
             (start_query(e, "a[0-9]", "<&>", MatchKind::Regex), fx)
@@ -510,7 +520,7 @@ mod tests {
         let ed = keys(ed, "!");
         assert_eq!(text(&ed), "<a1> <a2>");
 
-        let lit = typ(editor(), "a1 a2");
+        let lit = typ(Editor::default(), "a1 a2");
         let lit = keys(lit, "C-a");
         let lit = run_command(lit, |e, fx| {
             (start_query(e, "a1", "<&>", MatchKind::Literal), fx)
@@ -518,7 +528,7 @@ mod tests {
         let lit = keys(lit, "!");
         assert_eq!(text(&lit), "<&> a2");
 
-        let esc = typ(editor(), "a1 a2");
+        let esc = typ(Editor::default(), "a1 a2");
         let esc = keys(esc, "C-a");
         let esc = run_command(esc, |e, fx| {
             (start_query(e, "a[0-9]", "\\&", MatchKind::Regex), fx)
@@ -529,7 +539,7 @@ mod tests {
 
     #[test]
     fn query_replace_refuses_view_only() {
-        let ed = typ(editor(), "foo");
+        let ed = typ(Editor::default(), "foo");
         let ed = ed.with_current_buffer(|b| b.set_view_only(true));
         let (ed, result) = start_query_replace(ed, "foo", "bar", MatchKind::Literal);
         assert_eq!(result, Err("Buffer is read-only".to_owned()));
@@ -544,7 +554,7 @@ mod tests {
 
     #[test]
     fn query_replace_ctrl_g_keeps_one_group() {
-        let ed = typ(editor(), "foo foo foo");
+        let ed = typ(Editor::default(), "foo foo foo");
         let ed = keys(ed, "C-a");
         let ed = run_command(ed, |e, fx| {
             (start_query(e, "foo", "qux", MatchKind::Literal), fx)
@@ -554,5 +564,110 @@ mod tests {
         // Replacements made before C-g stay, and one undo restores them all.
         let ed = keys(ed, "C-/");
         assert_eq!(text(&ed), "foo foo foo");
+    }
+
+    #[test]
+    fn query_replace_moves_point_and_scroll_reveals_offscreen_matches() {
+        use core::fmt::Write;
+
+        let mut content = String::new();
+        for i in 0..50 {
+            if i == 30 || i == 42 {
+                writeln!(content, "line {i:02} hit").unwrap();
+            } else {
+                writeln!(content, "line {i:02}").unwrap();
+            }
+        }
+        let ed = Editor::default()
+            .with_current_buffer(|b| b.with_text(crate::Doc::from_bytes(content.as_bytes())))
+            .move_point(0);
+        // rows = 12 => body area height 11 => window.height = 10.
+        let ed = crate::render::scroll_with_areas(ed, 80, 12).0;
+        assert_eq!(ed.window().height, 10);
+        assert_eq!(ed.window().top, 0);
+
+        let ed = run_command(ed, |e, fx| {
+            (start_query(e, "hit", "rep", MatchKind::Literal), fx)
+        });
+        assert_eq!(crate::line_at(ed.buffer().text(), ed.window().point), 30);
+        let ed = crate::render::scroll_with_areas(ed, 80, 12).0;
+        let top_line = crate::line_at(ed.buffer().text(), ed.window().top);
+        let point_line = crate::line_at(ed.buffer().text(), ed.window().point);
+        assert!(point_line >= top_line && point_line - top_line < 10);
+
+        let ed = keys(ed, "n");
+        assert_eq!(crate::line_at(ed.buffer().text(), ed.window().point), 42);
+        let ed = crate::render::scroll_with_areas(ed, 80, 12).0;
+        let top_line = crate::line_at(ed.buffer().text(), ed.window().top);
+        let point_line = crate::line_at(ed.buffer().text(), ed.window().point);
+        assert!(point_line >= top_line && point_line - top_line < 10);
+    }
+
+    #[test]
+    fn isearch_ctrl_s_advances_past_zero_width_matches_and_wraps() {
+        let ed = typ(Editor::default(), "abc\ndef");
+        let ed = keys(ed, "C-p C-a");
+        let (ed, _) = crate::commands::find("isearch-forward-regexp").unwrap()(ed, Vec::new());
+        let ed = typ(ed, "^");
+        assert_eq!(ed.window().point, 0);
+        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found() == Some((0, 0))));
+
+        let ed = keys(ed, "C-s");
+        assert_eq!(ed.window().point, 4);
+        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found() == Some((4, 4))));
+
+        let ed = keys(ed, "C-s");
+        assert_eq!(ed.window().point, 0);
+        assert!(ed.message().contains("Wrapped"));
+        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found() == Some((0, 0))));
+    }
+
+    #[test]
+    fn isearch_failed_backward_repeat_keeps_forward_zero_width_progress() {
+        let ed = Editor::new(
+            Config::default()
+                .set(Setting::IsearchWrap, Value::Bool(false))
+                .unwrap(),
+        );
+        let ed = typ(ed, "a\nb").move_point(0);
+        let ed = typ(start_isearch(ed, Direction::Forward, MatchKind::Regex), "^");
+        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found() == Some((0, 0))));
+
+        let ed = keys(ed, "C-r");
+        assert!(ed.message().starts_with("Failing"));
+        assert_eq!(ed.window().point, 0);
+        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found().is_none()));
+
+        let ed = keys(ed, "C-s");
+        assert_eq!(ed.window().point, 2);
+        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found() == Some((2, 2))));
+    }
+
+    #[test]
+    fn isearch_zero_width_at_eof_stays_failed_when_wrap_is_off() {
+        let ed = Editor::new(
+            Config::default()
+                .set(Setting::IsearchWrap, Value::Bool(false))
+                .unwrap(),
+        );
+        let ed = keys(typ(ed, "abc"), "C-a");
+        let ed = typ(start_isearch(ed, Direction::Forward, MatchKind::Regex), "$");
+        assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found() == Some((3, 3))));
+        let ed = keys(ed, "C-s");
+        assert!(ed.message().starts_with("Failing"));
+        let ed = keys(ed, "C-s");
+        assert!(ed.message().starts_with("Failing"));
+        assert_eq!(ed.window().point, 3);
+    }
+
+    #[test]
+    fn isearch_exit_via_nontext_key_clears_message() {
+        let ed = typ(Editor::default(), "abc");
+        let ed = keys(ed, "C-a C-s");
+        let ed = typ(ed, "z");
+        assert!(ed.message().starts_with("Failing I-search"));
+        let ed = keys(ed, "right");
+        assert_eq!(ed.mode(), &Mode::normal());
+        assert_eq!(ed.message(), "");
     }
 }

@@ -1,5 +1,4 @@
-//! Documents group: the buffers, the window layout, and the kill ring (I-32).
-//! Fields are visible only to `editor`.
+//! The kill ring: killed text history and ring rotation for `yank-pop`.
 
 use crate::{Doc, Replace};
 use alloc::vec::Vec;
@@ -16,13 +15,6 @@ impl KillRing {
         Self {
             entries: Vec::new(),
         }
-    }
-
-    /// Builds a ring from entries without the `max` check, so tests only (I-26).
-    #[cfg(test)]
-    #[must_use]
-    pub const fn from_entries(entries: Vec<Doc>) -> Self {
-        Self { entries }
     }
 
     #[must_use]
@@ -84,7 +76,6 @@ impl KillRing {
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
-    use alloc::vec;
 
     use super::*;
 
@@ -102,11 +93,10 @@ mod tests {
             Some(&Doc::from_bytes(max.to_string().as_bytes()))
         );
 
-        let kr = KillRing::from_entries(vec![
-            Doc::from_bytes(b"a"),
-            Doc::from_bytes(b"b"),
-            Doc::from_bytes(b"c"),
-        ]);
+        let kr = KillRing::new()
+            .push(Doc::from_bytes(b"a"), 3)
+            .push(Doc::from_bytes(b"b"), 3)
+            .push(Doc::from_bytes(b"c"), 3);
         let kr = kr.push(Doc::from_bytes(b"d"), 2);
         assert_eq!(
             kr.entries(),

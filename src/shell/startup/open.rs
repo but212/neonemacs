@@ -2,23 +2,17 @@
 
 use super::args::FileArg;
 use crate::core::{Buffer, Editor, Mode, request_open, switch_to};
-use crate::shell::perform_all_with_recovery_dir;
-use std::path::Path;
+use crate::shell::{RecoveryPolicy, perform_all};
 
 /// Opens every file in the background. The first one that opens is shown. A `+n` sets its starting line.
 ///
 /// The notices of all files follow the earlier message (for example an `init.lua` error), joined
 /// by `; ` (I-56).
-pub fn open_files(ed: Editor, lua: Option<&mlua::Lua>, files: &[FileArg]) -> Editor {
-    open_files_with_recovery_dir(ed, lua, files, None)
-}
-
-/// Like [`open_files`], but uses `rec_dir` when probing for orphan `.rec` files.
-pub fn open_files_with_recovery_dir(
+pub fn open_files(
     mut ed: Editor,
     lua: Option<&mlua::Lua>,
     files: &[FileArg],
-    rec_dir: Option<&Path>,
+    probe: &RecoveryPolicy,
 ) -> Editor {
     let first_new = ed.buffers().len();
     let before = ed.message().to_owned();
@@ -28,8 +22,8 @@ pub fn open_files_with_recovery_dir(
         ed = ed.clear_message();
         ed = if let Some(raw_path) = f.path.to_str() {
             let path = ed.resolve_path(raw_path);
-            let fx = request_open(&ed, path.as_str(), f.line, false, Vec::new());
-            perform_all_with_recovery_dir(ed, lua, fx, rec_dir)
+            let (ed, fx) = request_open(ed, path, f.line, false, Vec::new());
+            perform_all(ed, lua, fx, probe)
         } else {
             ed.append_message(format!(
                 "Cannot open {}: path is not valid UTF-8",
@@ -65,7 +59,7 @@ pub fn open_files_with_recovery_dir(
 mod tests {
     use super::*;
     use crate::core::Config;
-    use crate::shell::startup::files_of;
+    use crate::shell::startup::{Invocation, parse_args};
     use std::fs;
 
     #[test]
@@ -80,37 +74,62 @@ mod tests {
             "+3".to_owned(),
             b.display().to_string(),
         ];
-        let files = files_of(&args);
+        let Invocation::Run(files) = parse_args(&args).unwrap() else {
+            panic!("expected file arguments");
+        };
 
-        let ed = open_files(Editor::new(Config::default()), None, &files);
+        let ed = open_files(
+            Editor::new(Config::default()),
+            None,
+            &files,
+            &RecoveryPolicy::Disabled,
+        );
         assert_eq!(ed.buffer().name(), "a.txt");
         let other = ed.buffers().iter().find(|x| x.name() == "b.txt").unwrap();
         assert_eq!(other.saved_point(), 4);
     }
 
     #[test]
-    fn duplicate_args_make_one_buffer() {
+    fn duplicate_args_make_one_buffer_and_keep_the_first_starting_line() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.txt");
-        fs::write(&a, b"a\n").unwrap();
+        fs::write(&a, b"a\nb\nc\n").unwrap();
         // Both `.` and `sub/..` fold lexically to the same file, so each must reuse the buffer.
         for alias in [
             dir.path().join(".").join("a.txt"),
             dir.path().join("sub").join("..").join("a.txt"),
         ] {
-            let args = [a.display().to_string(), alias.display().to_string()];
-            let files = files_of(&args);
-            let ed = open_files(Editor::new(Config::default()), None, &files);
+            let args = [
+                "+2".to_owned(),
+                a.display().to_string(),
+                "+3".to_owned(),
+                alias.display().to_string(),
+            ];
+            let Invocation::Run(files) = parse_args(&args).unwrap() else {
+                panic!("expected file arguments");
+            };
+            let ed = open_files(
+                Editor::new(Config::default()),
+                None,
+                &files,
+                &RecoveryPolicy::Disabled,
+            );
             assert_eq!(
                 ed.buffers().iter().filter(|b| b.name() == "a.txt").count(),
                 1
             );
+            assert_eq!(ed.window().point, 2);
         }
     }
 
     #[test]
     fn open_files_empty_arguments() {
-        let ed = open_files(Editor::new(Config::default()), None, &[]);
+        let ed = open_files(
+            Editor::new(Config::default()),
+            None,
+            &[],
+            &RecoveryPolicy::Disabled,
+        );
         assert_eq!(ed.buffers().len(), 1);
         assert_eq!(ed.buffer().name(), "*scratch*");
         assert_eq!(ed.message(), "");
@@ -123,7 +142,7 @@ mod tests {
         fs::write(&path, "a").unwrap();
         let files = vec![FileArg { path, line: None }];
         let ed = Editor::new(Config::default()).set_message("init.lua: boom");
-        let ed = open_files(ed, None, &files);
+        let ed = open_files(ed, None, &files, &RecoveryPolicy::Disabled);
         assert_eq!(ed.message(), "init.lua: boom");
     }
 
@@ -134,7 +153,13 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let rec_dir = dir.path().join("rec");
-        fs::create_dir_all(&rec_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&rec_dir).unwrap();
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(&rec_dir).unwrap();
 
         let good = dir.path().join("a.txt");
         fs::write(&good, b"disk").unwrap();
@@ -166,7 +191,7 @@ mod tests {
             },
         ];
         let ed = Editor::new(Config::default()).set_message("init.lua: boom");
-        let ed = open_files_with_recovery_dir(ed, None, &files, Some(&rec_dir));
+        let ed = open_files(ed, None, &files, &RecoveryPolicy::explicit(rec_dir));
         assert!(matches!(ed.mode(), Mode::Confirm { .. }));
         assert!(ed.message().contains("init.lua: boom"));
         assert!(ed.message().contains("Cannot open"));
@@ -174,5 +199,30 @@ mod tests {
             ed.message()
                 .contains("Recover a.txt from crash backup? (y or n)")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_os_arg_passes_through_parse_args_and_is_rejected_cleanly() {
+        use crate::shell::startup::parse_args;
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = OsString::from_vec(vec![b'-', 0xff, b'a']);
+        let crate::shell::startup::Invocation::Run(files) =
+            parse_args([raw]).expect("non-UTF-8 arg must not panic or fail parse_args")
+        else {
+            panic!("expected Invocation::Run");
+        };
+        assert_eq!(files.len(), 1);
+
+        let ed = open_files(
+            Editor::new(Config::default()),
+            None,
+            &files,
+            &RecoveryPolicy::Disabled,
+        );
+        assert!(ed.message().contains("path is not valid UTF-8"));
+        assert_eq!(ed.buffers().len(), 1);
     }
 }

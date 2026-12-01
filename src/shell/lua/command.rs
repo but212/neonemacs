@@ -1,58 +1,66 @@
 //! Lua `command`, `message`, and `run`: registers Lua commands and runs built-in or Lua commands by name.
 
-use super::{COMMANDS, mutate_editor};
+use super::{COMMANDS, LuaContext, active_context, mutate_editor};
 use crate::core::effect::Event;
 use crate::core::is_builtin;
-use crate::shell::{perform_in, with_editor_cell};
-use mlua::{Function, Lua, Scope, Table};
-use std::cell::{Cell, RefCell};
+use crate::shell::{perform_effects, with_editor_cell};
+use mlua::{Function, Lua, Table};
+use std::rc::Rc;
 
 /// Most nested `run` calls allowed. A command that runs itself stops with an error here, before the native stack runs out.
 const MAX_RUN_DEPTH: usize = 50;
 
-pub(super) fn install_command_api<'lua, 'scope>(
-    scope: &'lua Scope<'lua, 'scope>,
-    g: &Table,
-    cell: &'scope RefCell<crate::shell::EditorSlot>,
-    depth: &'scope Cell<usize>,
-) -> mlua::Result<()> {
+pub(super) fn install_command_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
     g.set(
         "command",
-        scope.create_function(|lua, (name, f): (String, Function)| {
+        lua.create_function(|lua, (name, f): (String, Function)| {
             if is_builtin(&name) {
                 return Err(mlua::Error::RuntimeError(format!(
                     "{name} is a built-in command"
                 )));
             }
-            lua.globals().get::<Table>(COMMANDS)?.set(name.clone(), f)?;
-            mutate_editor(cell, |ed| ed.register_command(&name));
+            // Table writes can invoke Lua metamethods; release the app-data borrow first.
+            let cell = Rc::clone(&active_context(lua)?.cell);
+            lua.named_registry_value::<Table>(COMMANDS)?
+                .set(name.clone(), f)?;
+            mutate_editor(&cell, |ed| ed.register_command(&name));
             Ok(())
         })?,
     )?;
     g.set(
         "message",
-        scope.create_function(|_, msg: String| {
-            mutate_editor(cell, |ed| ed.set_message(msg));
+        lua.create_function(|lua, msg: String| {
+            let ctx = active_context(lua)?;
+            mutate_editor(&ctx.cell, |ed| ed.set_message(msg));
             Ok(())
         })?,
     )?;
     g.set(
         "run",
-        scope.create_function(|lua, name: String| {
-            if depth.get() >= MAX_RUN_DEPTH {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{name}: run nested too deeply"
-                )));
-            }
-            depth.set(depth.get() + 1);
-            let result = if is_builtin(&name) {
-                let effects = with_editor_cell(cell, |ed| crate::core::step(ed, Event::Run(name)));
-                perform_in(cell, Some(lua), effects);
+        lua.create_function(|lua, name: String| {
+            let (cell, probe) = {
+                let ctx = active_context(lua)?;
+                if ctx.depth.get() >= MAX_RUN_DEPTH {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{name}: run nested too deeply"
+                    )));
+                }
+                ctx.depth.set(ctx.depth.get() + 1);
+                (
+                    Rc::clone(&ctx.cell),
+                    is_builtin(&name).then(|| Rc::clone(&ctx.probe)),
+                )
+            };
+            let result = if let Some(probe) = probe {
+                let effects = with_editor_cell(&cell, |ed| crate::core::step(ed, Event::Run(name)));
+                perform_effects(&cell, Some(lua), effects, &probe);
                 Ok(())
             } else {
                 call_lua(lua, &name)
             };
-            depth.set(depth.get() - 1);
+            if let Some(ctx) = lua.app_data_ref::<LuaContext>() {
+                ctx.depth.set(ctx.depth.get().saturating_sub(1));
+            }
             result
         })?,
     )?;
@@ -61,7 +69,7 @@ pub(super) fn install_command_api<'lua, 'scope>(
 
 /// Calls the Lua command `name`, which must have been defined with `command`.
 pub fn call_lua(lua: &Lua, name: &str) -> mlua::Result<()> {
-    let table: Table = lua.globals().get(COMMANDS)?;
+    let table: Table = lua.named_registry_value(COMMANDS)?;
     table.get::<Option<Function>>(name)?.map_or_else(
         || {
             Err(mlua::Error::RuntimeError(format!(
@@ -74,13 +82,18 @@ pub fn call_lua(lua: &Lua, name: &str) -> mlua::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::COMMANDS;
     use crate::core::Config;
     use crate::core::Editor;
     use crate::core::effect::Event;
     use crate::core::request_open;
     use crate::core::{Code, Key};
-    use crate::shell::lua::{bootstrap, new_state, test_script as script};
-    use crate::shell::{handle, perform_all};
+    use crate::shell::RecoveryPolicy;
+    use crate::shell::lua::new_state;
+    use crate::shell::lua::tests::script;
+    use crate::shell::perform_all;
+    use crate::shell::test_helpers::{bootstrap, handle};
+    use mlua::{Function, Table};
     use std::fs;
 
     #[test]
@@ -93,11 +106,36 @@ mod tests {
         );
         result.unwrap();
         let ed = handle(ed, Some(&lua), Event::Run("wide".to_owned()));
-        assert_eq!(ed.config().fill_column, 33);
+        assert_eq!(ed.config().fill_column(), 33);
         let (ed, result) = script(&lua, ed, r#"command("undo", function() end)"#);
         assert!(result.is_err());
         let (_, result) = script(&lua, ed, r#"run("nope")"#);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn command_registry_newindex_can_set_host_app_data() {
+        let lua = new_state().unwrap();
+        let commands: Table = lua.named_registry_value(COMMANDS).unwrap();
+        let metatable = lua.create_table().unwrap();
+        let newindex = lua
+            .create_function(|lua, (table, key, value): (Table, String, Function)| {
+                lua.set_app_data(true);
+                table.raw_set(key, value)
+            })
+            .unwrap();
+        metatable.raw_set("__newindex", newindex).unwrap();
+        commands.set_metatable(Some(metatable)).unwrap();
+
+        let (ed, result) = script(
+            &lua,
+            Editor::default(),
+            r#"command("test-command", function() message("registered") end)"#,
+        );
+        result.unwrap();
+        assert!(lua.app_data_ref::<bool>().is_some_and(|value| *value));
+        let ed = handle(ed, Some(&lua), Event::Run("test-command".to_owned()));
+        assert_eq!(ed.message(), "registered");
     }
 
     #[test]
@@ -112,7 +150,7 @@ mod tests {
         result.unwrap();
         let ed = handle(ed, Some(&lua), Event::Run("outer".to_owned()));
         assert_eq!(ed.message(), "");
-        assert_eq!(ed.config().fill_column, 40);
+        assert_eq!(ed.config().fill_column(), 40);
     }
 
     #[test]
@@ -122,8 +160,9 @@ mod tests {
         fs::write(&path, b"abc").unwrap();
         let lua = new_state().unwrap();
         let ed = Editor::new(Config::default());
-        let fx = request_open(&ed, path.to_str().unwrap(), None, true, Vec::new());
-        let ed = perform_all(ed, None, fx);
+        let path_arg = ed.resolve_path(path.to_str().unwrap());
+        let (ed, fx) = request_open(ed, path_arg, None, true, Vec::new());
+        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
         let ed = handle(ed, None, Event::Key(Key::plain(Code::Char('x'))));
 
         let (ed, result) = script(

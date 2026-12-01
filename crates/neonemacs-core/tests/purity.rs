@@ -5,7 +5,9 @@
 //!
 //! I-14: no I/O crate in `neonemacs-core` (`std::fs`, `std::process`, `mlua`, `crossterm`). The
 //! scan parses source AST, so it catches multi-line signatures and grouped `use` trees, though
-//! it still does not expand macros.
+//! it still does not expand macros. The same scans also check the sibling `weave-tree` crate.
+//! I-59: explicit `crate::` references between top-level modules are acyclic, except for the
+//! core commands/dispatch pair. This scan does not resolve names or expand macros.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,19 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     files
+}
+
+fn collect_hits(root: &Path, check: fn(&str) -> Vec<String>) -> Vec<String> {
+    let mut hits = Vec::new();
+    for file in rust_files(root) {
+        let source = fs::read_to_string(&file).expect("readable source file");
+        hits.extend(
+            check(&source)
+                .into_iter()
+                .map(|hit| format!("{}: {hit}", file.display())),
+        );
+    }
+    hits
 }
 
 struct MutSigVisitor {
@@ -75,13 +90,7 @@ impl<'ast> Visit<'ast> for MutSigVisitor {
 #[test]
 fn core_has_no_mut_signatures() {
     let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut hits = Vec::new();
-    for file in rust_files(&core) {
-        let source = fs::read_to_string(&file).expect("readable source file");
-        for hit in MutSigVisitor::check_source(&source) {
-            hits.push(format!("{}: {hit}", file.display()));
-        }
-    }
+    let hits = collect_hits(&core, MutSigVisitor::check_source);
     assert!(
         hits.is_empty(),
         "I-18: &mut in a core signature:\n{}",
@@ -179,13 +188,7 @@ impl<'ast> Visit<'ast> for IoImportVisitor {
 #[test]
 fn core_imports_no_io_crate() {
     let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut hits = Vec::new();
-    for file in rust_files(&core) {
-        let source = fs::read_to_string(&file).expect("readable source file");
-        for hit in IoImportVisitor::check_source(&source) {
-            hits.push(format!("{}: {hit}", file.display()));
-        }
-    }
+    let hits = collect_hits(&core, IoImportVisitor::check_source);
     assert!(
         hits.is_empty(),
         "I-14: I/O import in core:\n{}",
@@ -214,12 +217,128 @@ fn io_scanner_tells_imports_from_comments() {
     assert!(!has_io("fn f() { let filesystem = 1; }"));
 }
 
-/// I-59: the `crate::<module>` references between top-level core modules. Test code (everything from
-/// the first `#[cfg(test)]` on) and `lib.rs`, the root that declares the modules, are left out.
-fn module_edges(core: &Path) -> std::collections::BTreeSet<(String, String)> {
+#[test]
+fn weave_tree_has_no_mut_signatures() {
+    let weave = Path::new(env!("CARGO_MANIFEST_DIR")).join("../weave-tree/src");
+    let hits = collect_hits(&weave, MutSigVisitor::check_source);
+    assert!(
+        hits.is_empty(),
+        "I-18: &mut in a weave-tree signature:\n{}",
+        hits.join("\n")
+    );
+}
+
+#[test]
+fn weave_tree_imports_no_io_crate() {
+    let weave = Path::new(env!("CARGO_MANIFEST_DIR")).join("../weave-tree/src");
+    let hits = collect_hits(&weave, IoImportVisitor::check_source);
+    assert!(
+        hits.is_empty(),
+        "I-14: I/O import in weave-tree:\n{}",
+        hits.join("\n")
+    );
+}
+
+fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Path>()
+                .is_ok_and(|p| p.is_ident("test"))
+    })
+}
+
+struct ModuleEdgeVisitor {
+    top: String,
+    edges: std::collections::BTreeSet<(String, String)>,
+}
+
+impl ModuleEdgeVisitor {
+    fn check_source(top: &str, source: &str) -> std::collections::BTreeSet<(String, String)> {
+        let syntax = syn::parse_file(source).expect("valid Rust source file");
+        let mut visitor = Self {
+            top: top.to_owned(),
+            edges: std::collections::BTreeSet::new(),
+        };
+        visitor.visit_file(&syntax);
+        visitor.edges
+    }
+
+    fn record_ident(&mut self, ident: &syn::Ident) {
+        let name = ident.to_string();
+        if name != self.top {
+            self.edges.insert((self.top.clone(), name));
+        }
+    }
+
+    fn walk_use_tree(&mut self, tree: &syn::UseTree) {
+        match tree {
+            syn::UseTree::Path(p) if p.ident == "crate" => self.walk_crate_use_tree(&p.tree),
+            syn::UseTree::Group(g) => {
+                for item in &g.items {
+                    self.walk_use_tree(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_crate_use_tree(&mut self, tree: &syn::UseTree) {
+        match tree {
+            syn::UseTree::Path(p) => self.record_ident(&p.ident),
+            syn::UseTree::Name(n) => self.record_ident(&n.ident),
+            syn::UseTree::Rename(r) => self.record_ident(&r.ident),
+            syn::UseTree::Group(g) => {
+                for item in &g.items {
+                    self.walk_crate_use_tree(item);
+                }
+            }
+            syn::UseTree::Glob(_) => {}
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ModuleEdgeVisitor {
+    fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
+        if !has_cfg_test(&i.attrs) {
+            visit::visit_item_mod(self, i);
+        }
+    }
+
+    fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
+        if !has_cfg_test(&i.attrs) {
+            visit::visit_item_fn(self, i);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, i: &'ast syn::ImplItemFn) {
+        if !has_cfg_test(&i.attrs) {
+            visit::visit_impl_item_fn(self, i);
+        }
+    }
+
+    fn visit_item_use(&mut self, i: &'ast syn::ItemUse) {
+        if !has_cfg_test(&i.attrs) {
+            self.walk_use_tree(&i.tree);
+        }
+    }
+
+    fn visit_path(&mut self, i: &'ast syn::Path) {
+        if i.segments.len() >= 2 && i.segments[0].ident == "crate" {
+            self.record_ident(&i.segments[1].ident);
+        }
+        visit::visit_path(self, i);
+    }
+}
+
+/// I-59: explicit `crate::<module>` references in module files, excluding `lib.rs` and
+/// test-support files. Skip the repository's `#[cfg(test)]` modules, functions and imports.
+fn module_edges(src: &Path) -> std::collections::BTreeSet<(String, String)> {
     let mut edges = std::collections::BTreeSet::new();
-    for file in rust_files(core) {
-        let rel = file.strip_prefix(core).expect("file is under core/src");
+    for file in rust_files(src) {
+        let rel = file
+            .strip_prefix(src)
+            .expect("file is under crate source root");
         let top = rel
             .components()
             .next()
@@ -232,19 +351,7 @@ fn module_edges(core: &Path) -> std::collections::BTreeSet<(String, String)> {
             continue;
         }
         let source = fs::read_to_string(&file).expect("readable source file");
-        let production = source.split("#[cfg(test)]").next().unwrap_or("");
-        for line in production.lines() {
-            let code = line.split("//").next().unwrap_or("");
-            for (at, _) in code.match_indices("crate::") {
-                let name: String = code[at + "crate::".len()..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_lowercase() || *c == '_')
-                    .collect();
-                if !name.is_empty() && name != top {
-                    edges.insert((top.clone(), name));
-                }
-            }
-        }
+        edges.extend(ModuleEdgeVisitor::check_source(&top, &source));
     }
     edges
 }
@@ -287,6 +394,16 @@ fn core_modules_form_no_cycle_but_commands_and_dispatch() {
 }
 
 #[test]
+fn weave_tree_modules_form_no_cycle() {
+    let weave = Path::new(env!("CARGO_MANIFEST_DIR")).join("../weave-tree/src");
+    let cycles = mutual_pairs(&module_edges(&weave));
+    assert!(
+        cycles.is_empty(),
+        "I-59: module cycles in weave-tree: {cycles:?}"
+    );
+}
+
+#[test]
 fn cycle_finder_sees_indirect_cycles() {
     let edge = |a: &str, b: &str| (a.to_owned(), b.to_owned());
     let edges = std::collections::BTreeSet::from([edge("a", "b"), edge("b", "c"), edge("c", "a")]);
@@ -294,4 +411,35 @@ fn cycle_finder_sees_indirect_cycles() {
     assert_eq!(pairs.len(), 3);
     let line = std::collections::BTreeSet::from([edge("a", "b"), edge("b", "c")]);
     assert!(mutual_pairs(&line).is_empty());
+}
+
+#[test]
+fn module_edges_ast_skips_cfg_test_without_truncating_later_items() {
+    let src = r#"
+        #[cfg(test)]
+        use crate::test_support::editor;
+
+        use {crate::file::Backing, {crate::{eol::Eol, key::Key}}};
+
+        pub fn f() -> crate::undo::Edit {
+            let _ = crate::width::bytes_width(b"", crate::config::Config::default().metrics());
+            loop {}
+        }
+
+        #[cfg(test)]
+        mod tests {
+            fn helper() {
+                let _ = crate::render::scroll_with_areas;
+            }
+        }
+    "#;
+    let edges = ModuleEdgeVisitor::check_source("buffer", src);
+    assert!(edges.contains(&("buffer".to_owned(), "file".to_owned())));
+    assert!(edges.contains(&("buffer".to_owned(), "eol".to_owned())));
+    assert!(edges.contains(&("buffer".to_owned(), "key".to_owned())));
+    assert!(edges.contains(&("buffer".to_owned(), "undo".to_owned())));
+    assert!(edges.contains(&("buffer".to_owned(), "width".to_owned())));
+    assert!(edges.contains(&("buffer".to_owned(), "config".to_owned())));
+    assert!(!edges.contains(&("buffer".to_owned(), "test_support".to_owned())));
+    assert!(!edges.contains(&("buffer".to_owned(), "render".to_owned())));
 }

@@ -1,6 +1,6 @@
 //! File I/O for the shell: reads, atomic saves, and disk state (§8, A2, A12).
 
-use crate::core::{DiskState, Doc, Eol, EolStreamDecoder, RawFile};
+use crate::core::{DiskState, Doc, Eol, EolStreamDecoder, ReadOutcome};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -21,29 +21,27 @@ pub fn disk_state(path: &Path) -> DiskState {
 }
 
 /// Reads `path` in 64 KiB blocks directly into a `Doc` B-Tree without allocating a flat buffer.
-/// A missing file is `None`. A file longer than `max_size` is not read: `doc` is empty
-/// and `len` reports its size.
+/// Reports missing or oversized files without building a document.
 ///
 /// # Errors
 /// Returns `io::Error` if reading file metadata or blocks, or allocating the document, fails.
-pub fn read_raw(path: &Path, max_size: u64) -> io::Result<Option<RawFile>> {
+pub fn read_raw(path: &Path, max_size: u64) -> io::Result<ReadOutcome> {
     let mut file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReadOutcome::Missing),
         Err(e) => return Err(e),
     };
     let meta = file.metadata()?;
-    let (doc, eol) = if meta.len() > max_size {
-        (Doc::default(), None)
-    } else {
-        read_streamed(&mut file, meta.len())?
-    };
-    Ok(Some(RawFile {
-        len: meta.len(),
-        disk: state_of(&meta),
+    let len = meta.len();
+    if len > max_size {
+        return Ok(ReadOutcome::TooLarge { len, max_size });
+    }
+    let (doc, eol) = read_streamed(&mut file, len)?;
+    Ok(ReadOutcome::Loaded {
         doc,
+        disk: state_of(&meta),
         eol,
-    }))
+    })
 }
 
 /// Streams `reader` in 64 KiB buffered chunks through a fallible accumulator `step`.
@@ -78,16 +76,6 @@ fn read_streamed(file: &mut File, n: u64) -> io::Result<(Doc, Option<Eol>)> {
     .map_err(|_| io::ErrorKind::OutOfMemory.into())
 }
 
-/// Writes `bytes` to a temporary file beside the target, then renames it over
-/// the target. Symlinks are followed; permissions are kept (A2).
-///
-/// # Errors
-/// Returns `io::Error` if canonicalization or atomic file writing fails.
-#[cfg(any(test, feature = "test-support"))]
-pub fn save(path: &Path, bytes: &[u8]) -> io::Result<DiskState> {
-    save_doc(path, Eol::Lf, &crate::core::Doc::from_bytes(bytes))
-}
-
 /// Streams `doc` slices to `path` atomically, encoding line endings according to `eol`.
 /// Symlinks are followed; permissions are kept (A2).
 ///
@@ -107,8 +95,6 @@ pub fn save_doc(path: &Path, eol: Eol, doc: &crate::core::Doc) -> io::Result<Dis
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::Eol;
-    use crate::core::{FilePath, loaded_from};
 
     #[test]
     fn roundtrip_exact() {
@@ -117,16 +103,11 @@ mod tests {
         let bytes = [b'a', 0xE9, 0xC0, 0xAF, 0xE4, 0xB8, b'\n'];
         fs::write(&path, bytes).unwrap();
 
-        let read = read_raw(&path, 1 << 20).unwrap();
-        let loaded = loaded_from(
-            &FilePath::resolve("", path.to_str().unwrap()),
-            read,
-            1 << 20,
-            Eol::Lf,
-        )
-        .unwrap();
-        assert_eq!(loaded.text, crate::core::Doc::from_bytes(&bytes));
-        save_doc(&path, Eol::Lf, &loaded.text).unwrap();
+        let ReadOutcome::Loaded { doc, eol, .. } = read_raw(&path, 1 << 20).unwrap() else {
+            panic!("expected loaded file");
+        };
+        assert_eq!(doc, Doc::from_bytes(&bytes));
+        save_doc(&path, eol.unwrap_or(Eol::Lf), &doc).unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
@@ -136,18 +117,32 @@ mod tests {
         let path = dir.path().join("big.txt");
         fs::write(&path, b"0123456789").unwrap();
 
-        let Some(raw) = read_raw(&path, 4).unwrap() else {
-            panic!("expected Some");
-        };
-        assert_eq!(raw.len, 10);
-        assert_eq!(raw.doc, Doc::default());
+        assert_eq!(
+            read_raw(&path, 4).unwrap(),
+            ReadOutcome::TooLarge {
+                len: 10,
+                max_size: 4
+            },
+        );
+    }
+
+    #[test]
+    fn empty_file_is_loaded_and_not_reported_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.txt");
+        assert_eq!(read_raw(&path, 0).unwrap(), ReadOutcome::Missing);
+        fs::write(&path, b"").unwrap();
+        assert!(matches!(
+            read_raw(&path, 0).unwrap(),
+            ReadOutcome::Loaded { doc, eol: None, .. } if doc == Doc::default()
+        ));
     }
 
     #[test]
     fn save_leaves_no_temp_file_and_reports_disk_state() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.txt");
-        let state = save(&path, b"hi").unwrap();
+        let state = save_doc(&path, Eol::Lf, &crate::core::Doc::from_bytes(b"hi")).unwrap();
         assert!(matches!(state, DiskState::Known { size: 2, .. }));
         let names: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
@@ -168,15 +163,15 @@ mod tests {
         bytes.extend_from_slice("가".as_bytes()); // bytes 131070..131073 straddle 131072
         fs::write(&path, &bytes).unwrap();
 
-        let Some(raw) = read_raw(&path, 1 << 20).unwrap() else {
-            panic!("expected Some");
+        let ReadOutcome::Loaded { doc, .. } = read_raw(&path, 1 << 20).unwrap() else {
+            panic!("expected loaded file");
         };
-        assert_eq!(raw.doc, Doc::from_bytes(&bytes));
-        assert_eq!(raw.doc.decode_at(65_535), Some((Unit::Char('é'), 2)));
-        assert!(!raw.doc.is_boundary(65_536));
-        assert_eq!(raw.doc.decode_at(131_070), Some((Unit::Char('가'), 3)));
-        assert!(!raw.doc.is_boundary(131_071));
-        assert!(!raw.doc.is_boundary(131_072));
+        assert_eq!(doc, Doc::from_bytes(&bytes));
+        assert_eq!(doc.decode_at(65_535), Some((Unit::Char('é'), 2)));
+        assert!(!doc.is_boundary(65_536));
+        assert_eq!(doc.decode_at(131_070), Some((Unit::Char('가'), 3)));
+        assert!(!doc.is_boundary(131_071));
+        assert!(!doc.is_boundary(131_072));
     }
 
     #[test]
@@ -185,9 +180,11 @@ mod tests {
         let path = dir.path().join("exact.txt");
         fs::write(&path, b"0123456789").unwrap();
 
-        let raw = read_raw(&path, 10).unwrap().expect("expected Some");
-        assert_eq!(raw.len, 10);
-        assert_eq!(raw.doc, Doc::from_bytes(b"0123456789"));
+        let ReadOutcome::Loaded { doc, disk, .. } = read_raw(&path, 10).unwrap() else {
+            panic!("expected loaded file");
+        };
+        assert!(matches!(disk, DiskState::Known { size: 10, .. }));
+        assert_eq!(doc, Doc::from_bytes(b"0123456789"));
     }
 
     #[test]

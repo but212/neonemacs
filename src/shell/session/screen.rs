@@ -1,9 +1,9 @@
 //! Terminal screen drawing: redraws only the rows that changed, and prints styled cells.
 
-use super::{ShellSession, update_editor};
+use super::ShellSession;
 use crate::core::TokenKind;
 use crate::core::render as core_render;
-use crate::shell::render::{Cell, render_into};
+use crate::shell::render::{Cell, render_windows_into};
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::{cursor, queue, terminal};
 use std::io::{self, Write};
@@ -28,14 +28,10 @@ impl ShellSession {
         cols: usize,
         rows: usize,
     ) -> io::Result<()> {
-        update_editor(&mut self.ed, |ed| core_render::scroll(ed, cols, rows));
-        let cursor_pos = render_into(
-            &self.ed,
-            cols,
-            rows,
-            &mut self.curr_cells,
-            &mut self.render_scratch,
-        );
+        let (ed, windows) =
+            core_render::scroll_with_areas(std::mem::take(&mut self.ed), cols, rows);
+        self.ed = ed;
+        let cursor_pos = render_windows_into(&self.ed, cols, rows, windows, &mut self.curr_cells);
         self.paint(cursor_pos, out, cols, rows)
     }
 
@@ -113,7 +109,7 @@ pub(super) fn print_styled_row(
                 TokenKind::String => queue!(out, SetForegroundColor(Color::Green))?,
                 TokenKind::Comment => queue!(out, SetForegroundColor(Color::DarkGrey))?,
                 TokenKind::Number => queue!(out, SetForegroundColor(Color::Yellow))?,
-                TokenKind::Normal => queue!(out, ResetColor)?,
+                TokenKind::Normal => queue!(out, SetForegroundColor(Color::Reset))?,
             }
         }
         span.push_str(&cell.glyph);
