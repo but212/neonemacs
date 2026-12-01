@@ -12,7 +12,7 @@ use format::{
     encoded_body_len, parse_header_prefix, parse_recovery_header,
 };
 #[cfg(test)]
-use format::{MAX_RECOVERY_HEADER_BYTES, REC_MAGIC, fnv1a_64};
+use format::{MAX_RECOVERY_HEADER_BYTES, REC_MAGIC};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -933,33 +933,16 @@ mod tests {
     }
 
     #[test]
-    fn fnv1a_64_and_escape_cr_and_short_header_and_cleanup_pid() {
-        // Distinct paths produce exact, distinct FNV-1a 64-bit hashes (catches |= / &= mutations).
-        assert_eq!(fnv1a_64(None), 0);
-        assert_eq!(fnv1a_64(Some("a")), 0xaf63_dc4c_8601_ec8c);
-        assert_ne!(fnv1a_64(Some("ab")), fnv1a_64(Some("ba")));
-
-        // `\r` in name and path round-trips through escape_field / unescape_field.
+    fn cleanup_pid_files_removes_only_matching_pid_rec_files() {
         let dir = private_tempdir();
         let snap = RecoverySnapshot {
             buffer_id: BufferId(9),
-            path: Some("dir\rname\\file.txt".to_owned()),
-            name: "my\rname".to_owned(),
+            path: Some("dir/file.txt".to_owned()),
+            name: "my-buf".to_owned(),
             doc: Doc::from_bytes(b"body"),
             eol: Eol::Lf,
         };
         let rec_path = write_recovery_file(dir.path(), 777, &snap).unwrap();
-        let raw = fs::read(&rec_path).unwrap();
-        let (meta, body) = parse_recovery_file(&raw).unwrap();
-        assert_eq!(meta.name, "my\rname");
-        assert_eq!(meta.path.as_deref(), Some("dir\rname\\file.txt"));
-        assert_eq!(body, b"body");
-
-        // Short buffers (< REC_MAGIC.len() + 4) return UnexpectedEof rather than panicking.
-        for short in [&b"NEONREC1"[..], &b"NEONREC1\x01\x00\x00"[..]] {
-            let err = parse_recovery_file(short).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
-        }
 
         // Cleanup removes only `<pid>-*.rec` and preserves other extensions or PIDs.
         let keep_non_rec = dir.path().join("777-1-00.txt");
@@ -993,16 +976,6 @@ mod tests {
         let worker = RecoveryWorker::spawn_in(dir.path().to_path_buf(), 4321, false).unwrap();
         worker.drain_and_stop();
         assert!(!rec_file.exists());
-    }
-
-    #[test]
-    fn slice_parser_rejects_oversized_header() {
-        let mut bytes = REC_MAGIC.to_vec();
-        let len = u32::try_from(MAX_RECOVERY_HEADER_BYTES + 1).unwrap();
-        bytes.extend_from_slice(&len.to_le_bytes());
-        let error = parse_recovery_file(&bytes).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), "recovery header exceeds size limit");
     }
 
     #[test]

@@ -292,7 +292,6 @@ impl WeaveTree {
             && seam.abs_insert_left == 0
             && seam.abs_insert_right == 0
             && let InsertSource::Bytes(bytes) = insert
-            && !bytes.is_empty()
             && bytes.len() <= 1024
             && let Some(root) = tree.root.take()
         {
