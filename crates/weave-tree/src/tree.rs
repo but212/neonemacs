@@ -278,113 +278,6 @@ fn edge_slice(entry: &ChildEntry, from_right: bool) -> &ByteSlice {
     }
 }
 
-fn child_len(entry: &ChildEntry) -> usize {
-    match entry.node.as_ref() {
-        SliceNode::Leaf { slices } => slices.len(),
-        SliceNode::Internal { children } => children.len(),
-    }
-}
-
-fn rebalance_pair<T: Clone>(
-    left: &[T],
-    right: &[T],
-    steal_from_left: bool,
-    summarize: fn(Vec<T>) -> ChildEntry,
-    mut out: Vec<ChildEntry>,
-) -> Vec<ChildEntry> {
-    if steal_from_left && left.len() > MIN_FANOUT {
-        let mut new_l = left.to_vec();
-        let mut new_r = Vec::with_capacity(right.len() + 1);
-        new_r.push(new_l.pop().expect("left > MIN_FANOUT"));
-        new_r.extend_from_slice(right);
-        out.push(summarize(new_l));
-        out.push(summarize(new_r));
-    } else if !steal_from_left && right.len() > MIN_FANOUT {
-        let mut new_l = left.to_vec();
-        let mut new_r = right.to_vec();
-        new_l.push(new_r.remove(0));
-        out.push(summarize(new_l));
-        out.push(summarize(new_r));
-    } else {
-        let mut merged = left.to_vec();
-        merged.extend_from_slice(right);
-        out.push(summarize(merged));
-    }
-    out
-}
-
-fn rebalance_adjacent(
-    left: &ChildEntry,
-    right: &ChildEntry,
-    steal_from_left: bool,
-    out: Vec<ChildEntry>,
-) -> Vec<ChildEntry> {
-    match (left.node.as_ref(), right.node.as_ref()) {
-        (SliceNode::Leaf { slices: l }, SliceNode::Leaf { slices: r }) => {
-            rebalance_pair(l, r, steal_from_left, summarize_leaf, out)
-        }
-        (SliceNode::Internal { children: l }, SliceNode::Internal { children: r }) => {
-            rebalance_pair(l, r, steal_from_left, summarize_internal, out)
-        }
-        _ => unreachable!("D-02 uniform leaf depth"),
-    }
-}
-
-fn rebalance_edge_child(
-    mut children: Vec<ChildEntry>,
-    edge: Option<ChildEntry>,
-    from_right: bool,
-) -> Vec<ChildEntry> {
-    let Some(edge_entry) = edge else {
-        return children;
-    };
-    if child_len(&edge_entry) >= MIN_FANOUT || children.is_empty() {
-        if from_right {
-            children.push(edge_entry);
-            return children;
-        }
-        let mut out = Vec::with_capacity(children.len() + 1);
-        out.push(edge_entry);
-        out.extend(children);
-        return out;
-    }
-    if from_right {
-        let prev = children.pop().expect("non-empty children");
-        rebalance_adjacent(&prev, &edge_entry, true, children)
-    } else {
-        let next = children.remove(0);
-        let out = Vec::with_capacity(children.len() + 2);
-        let mut out = rebalance_adjacent(&edge_entry, &next, false, out);
-        out.extend(children);
-        out
-    }
-}
-
-fn pop_edge_slice(entry: &ChildEntry, from_right: bool) -> (Option<ChildEntry>, ByteSlice) {
-    match entry.node.as_ref() {
-        SliceNode::Leaf { slices } => {
-            let mut rest = slices.clone();
-            let slice = if from_right {
-                rest.pop().expect("non-empty leaf")
-            } else {
-                rest.remove(0)
-            };
-            (non_empty_leaf(rest), slice)
-        }
-        SliceNode::Internal { children } => {
-            let mut rest = children.clone();
-            let child = if from_right {
-                rest.pop().expect("non-empty internal")
-            } else {
-                rest.remove(0)
-            };
-            let (new_edge, popped) = pop_edge_slice(&child, from_right);
-            let balanced = rebalance_edge_child(rest, new_edge, from_right);
-            (from_children_list(balanced), popped)
-        }
-    }
-}
-
 fn split_or_single<T>(
     mut items: Vec<T>,
     summarize: impl Fn(Vec<T>) -> ChildEntry,
@@ -398,19 +291,45 @@ fn split_or_single<T>(
     }
 }
 
-fn join_at_height(l: ChildEntry, r: ChildEntry, hl: usize, hr: usize) -> Vec<ChildEntry> {
+fn join_at_height<const MERGE_EDGE: bool>(
+    l: ChildEntry,
+    r: ChildEntry,
+    hl: usize,
+    hr: usize,
+) -> Vec<ChildEntry> {
     match hl.cmp(&hr) {
         Ordering::Equal => match (l.node.as_ref(), r.node.as_ref()) {
             (SliceNode::Leaf { slices: ls }, SliceNode::Leaf { slices: rs }) => {
                 let mut all = Vec::with_capacity(ls.len() + rs.len());
-                all.extend_from_slice(ls);
-                all.extend_from_slice(rs);
+                if MERGE_EDGE {
+                    let (last, left) = ls.split_last().expect("non-empty leaf");
+                    let (first, right) = rs.split_first().expect("non-empty leaf");
+                    all.extend_from_slice(left);
+                    all.push(merge_two_slices(last.clone(), first));
+                    all.extend_from_slice(right);
+                } else {
+                    all.extend_from_slice(ls);
+                    all.extend_from_slice(rs);
+                }
                 split_or_single(all, summarize_leaf)
             }
             (SliceNode::Internal { children: lc }, SliceNode::Internal { children: rc }) => {
                 let mut all = Vec::with_capacity(lc.len() + rc.len());
-                all.extend_from_slice(lc);
-                all.extend_from_slice(rc);
+                if MERGE_EDGE {
+                    let (last, left) = lc.split_last().expect("non-empty internal");
+                    let (first, right) = rc.split_first().expect("non-empty internal");
+                    all.extend_from_slice(left);
+                    all.extend(join_at_height::<true>(
+                        last.clone(),
+                        first.clone(),
+                        hl - 1,
+                        hr - 1,
+                    ));
+                    all.extend_from_slice(right);
+                } else {
+                    all.extend_from_slice(lc);
+                    all.extend_from_slice(rc);
+                }
                 split_or_single(all, summarize_internal)
             }
             _ => unreachable!("hl == hr guarantees matching node variants"),
@@ -421,37 +340,19 @@ fn join_at_height(l: ChildEntry, r: ChildEntry, hl: usize, hr: usize) -> Vec<Chi
             };
             let mut all = children.clone();
             let last = all.pop().expect("non-empty internal");
-            all.extend(join_at_height(last, r, hl - 1, hr));
+            all.extend(join_at_height::<MERGE_EDGE>(last, r, hl - 1, hr));
             split_or_single(all, summarize_internal)
         }
         Ordering::Less => {
             let SliceNode::Internal { children } = r.node.as_ref() else {
                 unreachable!("hl < hr guarantees internal node");
             };
-            let mut all = children.clone();
-            let first = all.remove(0);
-            let mid = join_at_height(l, first, hl, hr - 1);
-            let mut combined = Vec::with_capacity(mid.len() + all.len());
-            combined.extend(mid);
-            combined.extend(all);
-            split_or_single(combined, summarize_internal)
-        }
-    }
-}
-
-fn join_trees_raw(left: Option<ChildEntry>, right: Option<ChildEntry>) -> Option<ChildEntry> {
-    match (left, right) {
-        (None, r) => r,
-        (l, None) => l,
-        (Some(l), Some(r)) => {
-            let hl = entry_height(&l);
-            let hr = entry_height(&r);
-            let mut res = join_at_height(l, r, hl, hr);
-            if res.len() == 1 {
-                res.pop()
-            } else {
-                Some(summarize_internal(res))
-            }
+            let (first, rest) = children.split_first().expect("non-empty internal");
+            let mid = join_at_height::<MERGE_EDGE>(l, first.clone(), hl, hr - 1);
+            let mut all = Vec::with_capacity(mid.len() + rest.len());
+            all.extend(mid);
+            all.extend_from_slice(rest);
+            split_or_single(all, summarize_internal)
         }
     }
 }
@@ -463,13 +364,16 @@ pub fn join(left: Option<ChildEntry>, right: Option<ChildEntry>) -> Option<Child
         (l, None) => return l,
         (None, r) => return r,
     };
-    if can_merge_slices(edge_slice(&l, true), edge_slice(&r, false)) {
-        let (l_rest, a) = pop_edge_slice(&l, true);
-        let (r_rest, b) = pop_edge_slice(&r, false);
-        let merged = summarize_leaf(vec![merge_two_slices(a, &b)]);
-        return join_trees_raw(l_rest, join_trees_raw(Some(merged), r_rest));
-    }
-    join_trees_raw(Some(l), Some(r))
+    let hl = entry_height(&l);
+    let hr = entry_height(&r);
+    let entries = if can_merge_slices(edge_slice(&l, true), edge_slice(&r, false)) {
+        // The seam loses at most one item at each level. Once either side is a
+        // non-root, its fanout plus the other side's >= 1 items covers that loss.
+        join_at_height::<true>(l, r, hl, hr)
+    } else {
+        join_at_height::<false>(l, r, hl, hr)
+    };
+    from_children_list(entries)
 }
 
 fn split_byte_slice(slice: &ByteSlice, local: usize) -> (ByteSlice, ByteSlice) {
@@ -510,12 +414,12 @@ fn assemble_split_side(
                 Some((c, ch)) => {
                     let combined = if is_left {
                         let last = level_children.pop().expect("non-empty level_children");
-                        let joined = join_at_height(last, c, child_h, ch);
+                        let joined = join_at_height::<false>(last, c, child_h, ch);
                         level_children.extend(joined);
                         level_children
                     } else {
                         let first = level_children.remove(0);
-                        let mut joined = join_at_height(c, first, ch, child_h);
+                        let mut joined = join_at_height::<false>(c, first, ch, child_h);
                         joined.extend(level_children);
                         joined
                     };
@@ -868,25 +772,20 @@ pub fn byte_to_line(root: &ChildEntry, offset: usize) -> usize {
     metric_acc + count_line_breaks(&slice.bytes()[..offset - slice_start])
 }
 
-fn visit_dir_items<const REV: bool, T, B, St>(
+fn visit_dir_items<const REV: bool, T, B>(
     items: &[T],
     base: usize,
     total_bytes: usize,
     range: &Range<usize>,
-    mut state: St,
     item_len: impl Fn(&T) -> usize,
-    mut visit: impl FnMut(&T, usize, usize, St) -> (ControlFlow<B>, St),
-) -> (ControlFlow<B>, St) {
+    mut visit: impl FnMut(&T, usize, usize) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     if REV {
         let mut cur_end = base + total_bytes;
         for item in items.iter().rev() {
             let item_start = cur_end - item_len(item);
             if cur_end > range.start && item_start < range.end {
-                let (flow, next_state) = visit(item, item_start, cur_end, state);
-                state = next_state;
-                if let ControlFlow::Break(b) = flow {
-                    return (ControlFlow::Break(b), state);
-                }
+                visit(item, item_start, cur_end)?;
             }
             cur_end = item_start;
             if cur_end <= range.start {
@@ -898,11 +797,7 @@ fn visit_dir_items<const REV: bool, T, B, St>(
         for item in items {
             let item_end = cur_base + item_len(item);
             if item_end > range.start && cur_base < range.end {
-                let (flow, next_state) = visit(item, cur_base, item_end, state);
-                state = next_state;
-                if let ControlFlow::Break(b) = flow {
-                    return (ControlFlow::Break(b), state);
-                }
+                visit(item, cur_base, item_end)?;
             }
             cur_base = item_end;
             if cur_base >= range.end {
@@ -910,39 +805,34 @@ fn visit_dir_items<const REV: bool, T, B, St>(
             }
         }
     }
-    (ControlFlow::Continue(()), state)
+    ControlFlow::Continue(())
 }
 
-pub fn visit_slices<const REV: bool, B, F: FnMut(&[u8]) -> ControlFlow<B>>(
+pub(super) fn visit_slices<const REV: bool, B, F: FnMut(&[u8]) -> ControlFlow<B>>(
     entry: &ChildEntry,
     base: usize,
     range: &Range<usize>,
-    f: F,
-) -> (ControlFlow<B>, F) {
+    f: &mut F,
+) -> ControlFlow<B> {
     match entry.node.as_ref() {
-        SliceNode::Internal { children } => visit_dir_items::<REV, _, B, F>(
+        SliceNode::Internal { children } => visit_dir_items::<REV, _, B>(
             children,
             base,
             entry.bytes,
             range,
-            f,
             |c| c.bytes,
-            |child, child_start, _, next_f| {
-                visit_slices::<REV, B, F>(child, child_start, range, next_f)
-            },
+            |child, child_start, _| visit_slices::<REV, B, F>(child, child_start, range, f),
         ),
-        SliceNode::Leaf { slices } => visit_dir_items::<REV, _, B, F>(
+        SliceNode::Leaf { slices } => visit_dir_items::<REV, _, B>(
             slices,
             base,
             entry.bytes,
             range,
-            f,
             ByteSlice::len,
-            |slice, slice_start, slice_end, mut next_f| {
+            |slice, slice_start, slice_end| {
                 let lo = range.start.saturating_sub(slice_start);
                 let hi = (range.end - slice_start).min(slice_end - slice_start);
-                let flow = next_f(&slice.bytes()[lo..hi]);
-                (flow, next_f)
+                f(&slice.bytes()[lo..hi])
             },
         ),
     }
@@ -1003,7 +893,6 @@ enum CursorFrame<'a> {
     Internal {
         children: &'a [ChildEntry],
         idx: usize,
-        base: usize,
     },
     Leaf {
         slices: &'a [ByteSlice],
@@ -1015,17 +904,12 @@ enum CursorFrame<'a> {
 fn push_leftmost<'a>(
     mut stack: Vec<CursorFrame<'a>>,
     entry: &'a ChildEntry,
-    base: usize,
 ) -> Vec<CursorFrame<'a>> {
     let mut cur = entry;
     loop {
         match cur.node.as_ref() {
             SliceNode::Internal { children } => {
-                stack.push(CursorFrame::Internal {
-                    children,
-                    idx: 0,
-                    base,
-                });
+                stack.push(CursorFrame::Internal { children, idx: 0 });
                 cur = &children[0];
             }
             SliceNode::Leaf { slices } => {
@@ -1041,19 +925,10 @@ fn push_leftmost<'a>(
 }
 
 fn advance_internal_past(mut stack: Vec<CursorFrame<'_>>) -> Vec<CursorFrame<'_>> {
-    while let Some(CursorFrame::Internal {
-        children,
-        idx,
-        base,
-    }) = stack.last_mut()
-    {
-        let b = children[*idx].bytes;
+    while let Some(CursorFrame::Internal { children, idx }) = stack.last_mut() {
         *idx += 1;
-        *base += b;
-        if *idx < children.len() {
-            let next = &children[*idx];
-            let nb = *base;
-            return push_leftmost(stack, next, nb);
+        if let Some(next) = children.get(*idx) {
+            return push_leftmost(stack, next);
         }
         stack.pop();
     }
@@ -1086,46 +961,50 @@ fn advance_eq_cursor(
     advance_internal_past(stack)
 }
 
-fn can_skip_shared_subtree(sa: &[CursorFrame<'_>], sb: &[CursorFrame<'_>]) -> bool {
-    let (Some(top_a), Some(top_b)) = (sa.len().checked_sub(2), sb.len().checked_sub(2)) else {
-        return false;
+// Both cursors have consumed the same number of bytes. Walk up from the leaf
+// while both are still at the start of the candidate subtree.
+fn shared_subtree_frames(sa: &[CursorFrame<'_>], sb: &[CursorFrame<'_>]) -> usize {
+    let at_leaf_start = |frame: Option<&CursorFrame<'_>>| {
+        matches!(
+            frame,
+            Some(CursorFrame::Leaf {
+                idx: 0,
+                in_slice: 0,
+                ..
+            })
+        )
     };
-    let (
-        CursorFrame::Internal {
-            children: ca,
-            idx: ia,
-            base: ba,
-        },
-        CursorFrame::Internal {
-            children: cb,
-            idx: ib,
-            base: bb,
-        },
-        CursorFrame::Leaf {
-            idx: left_idx,
-            in_slice: left_off,
-            ..
-        },
-        CursorFrame::Leaf {
-            idx: right_idx,
-            in_slice: right_off,
-            ..
-        },
-    ) = (&sa[top_a], &sb[top_b], &sa[top_a + 1], &sb[top_b + 1])
-    else {
-        return false;
-    };
-    *ba == *bb
-        && *left_idx == 0
-        && *left_off == 0
-        && *right_idx == 0
-        && *right_off == 0
-        && Arc::ptr_eq(&ca[*ia].node, &cb[*ib].node)
+    if !at_leaf_start(sa.last()) || !at_leaf_start(sb.last()) {
+        return 0;
+    }
+    let mut frames = 0;
+    for (depth, (a, b)) in sa.iter().rev().zip(sb.iter().rev()).enumerate().skip(1) {
+        let (
+            CursorFrame::Internal {
+                children: ca,
+                idx: ia,
+            },
+            CursorFrame::Internal {
+                children: cb,
+                idx: ib,
+            },
+        ) = (a, b)
+        else {
+            break;
+        };
+        if ca[*ia].ptr_eq(&cb[*ib]) {
+            frames = depth;
+        }
+        if *ia != 0 || *ib != 0 {
+            break;
+        }
+    }
+    frames
 }
 
 pub fn entries_eq(a: &ChildEntry, b: &ChildEntry) -> bool {
-    let mut sa = push_leftmost(Vec::new(), a, 0);
-    let mut sb = push_leftmost(Vec::new(), b, 0);
+    let mut sa = push_leftmost(Vec::new(), a);
+    let mut sb = push_leftmost(Vec::new(), b);
 
     loop {
         if sa.is_empty() && sb.is_empty() {
@@ -1134,9 +1013,10 @@ pub fn entries_eq(a: &ChildEntry, b: &ChildEntry) -> bool {
         if sa.is_empty() || sb.is_empty() {
             return false;
         }
-        if can_skip_shared_subtree(&sa, &sb) {
-            sa.pop();
-            sb.pop();
+        let skip = shared_subtree_frames(&sa, &sb);
+        if skip > 0 {
+            sa.truncate(sa.len() - skip);
+            sb.truncate(sb.len() - skip);
             sa = advance_internal_past(sa);
             sb = advance_internal_past(sb);
             continue;
@@ -1170,5 +1050,82 @@ pub fn entries_eq(a: &ChildEntry, b: &ChildEntry) -> bool {
         }
         sa = advance_eq_cursor(sa, take);
         sb = advance_eq_cursor(sb, take);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repeated_slice(count: usize, byte: u8) -> ChildEntry {
+        let slice = ByteSlice::new(Arc::new(vec![byte]), 0..1, usize::from(byte == b'\n'));
+        try_from_slices(vec![slice; count]).unwrap().unwrap()
+    }
+
+    #[test]
+    fn join_and_split_across_confirmed_heights() {
+        let height_three = MAX_FANOUT.pow(2) + 1;
+        let height_four = MAX_FANOUT.pow(3) + 1;
+        for (left_count, left_height, right_count, right_height) in [
+            (1, 1, height_three, 3),
+            (height_three, 3, 1, 1),
+            (height_three, 3, MAX_FANOUT + 1, 2),
+            (height_three, 3, height_three, 3),
+            (height_four, 4, height_three, 3),
+            (height_four, 4, height_four, 4),
+        ] {
+            let left = repeated_slice(left_count, b'\n');
+            let right = repeated_slice(right_count, b'x');
+            assert_eq!(check_entry(&left, true), left_height);
+            assert_eq!(check_entry(&right, true), right_height);
+
+            let joined = join(Some(left.clone()), Some(right.clone())).unwrap();
+            check_entry(&joined, true);
+            assert_eq!(joined.bytes, left_count + right_count);
+            assert_eq!(joined.line_breaks, left_count);
+            let (seam, base) = locate_slice_bytes(&joined, left_count - 1);
+            assert_eq!((seam, base), (&b"\nx"[..], left_count - 1));
+
+            let (split_left, split_right) = split_at(Some(joined), left_count);
+            let split_left = split_left.unwrap();
+            let split_right = split_right.unwrap();
+            check_entry(&split_left, true);
+            check_entry(&split_right, true);
+            assert!(entries_eq(&split_left, &left));
+            assert!(entries_eq(&split_right, &right));
+        }
+    }
+
+    #[test]
+    fn join_reuses_contiguous_backing_above_the_copy_limit() {
+        let len = CHUNK_CAP + 1;
+        let buf = Arc::new(vec![b'x'; len]);
+        let root = summarize_leaf(vec![ByteSlice::new(buf.clone(), 0..len, 0)]);
+        let (left, right) = split_at(Some(root), len / 2);
+        let joined = join(left, right).unwrap();
+        let edge = edge_slice(&joined, false);
+        assert!(Arc::ptr_eq(&edge.buf, &buf));
+        assert_eq!(edge.range(), 0..len);
+        check_entry(&joined, true);
+    }
+
+    #[test]
+    fn equality_skips_a_shared_internal_node_but_still_compares_the_rest() {
+        let original = repeated_slice(MAX_FANOUT.pow(2) + 1, b'a');
+        let SliceNode::Internal { children } = original.node.as_ref() else {
+            panic!("expected internal root");
+        };
+        let equal = summarize_internal(children.clone());
+        let mut changed_children = children.clone();
+        let last = changed_children.last_mut().unwrap();
+        *last = repeated_slice(last.bytes, b'b');
+        let changed = summarize_internal(changed_children);
+        assert_eq!(check_entry(&changed, true), 3);
+
+        let a = push_leftmost(Vec::new(), &original);
+        let b = push_leftmost(Vec::new(), &changed);
+        assert_eq!(shared_subtree_frames(&a, &b), 2);
+        assert!(entries_eq(&original, &equal));
+        assert!(!entries_eq(&original, &changed));
     }
 }

@@ -73,6 +73,35 @@ fn streaming_traverses_multi_slice_tree() {
     assert!(tree.total_lines() > 11);
 }
 
+#[test]
+fn streaming_stops_at_the_requested_slice_in_both_directions() {
+    let mut data = vec![b'a'; 33 * MAX_SLICE_BYTES];
+    let base = 17 * MAX_SLICE_BYTES;
+    data[base..base + MAX_SLICE_BYTES].fill(b'b');
+    data[base + MAX_SLICE_BYTES] = b'c';
+    let tree = WeaveTree::from_bytes(&data);
+    let range = base - 1..base + MAX_SLICE_BYTES + 1;
+
+    for (reverse, first) in [(false, b'a'), (true, b'c')] {
+        let mut seen = Vec::new();
+        let mut visit = |chunk: &[u8]| {
+            seen.push(chunk[0]);
+            if chunk[0] == b'b' {
+                ControlFlow::Break(chunk.len())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let result = if reverse {
+            tree.try_for_each_slice_rev(range.clone(), &mut visit)
+        } else {
+            tree.try_for_each_slice(range.clone(), &mut visit)
+        };
+        assert_eq!(result, Ok(ControlFlow::Break(MAX_SLICE_BYTES)));
+        assert_eq!(seen, [first, b'b']);
+    }
+}
+
 proptest! {
     #[test]
     fn proptest_summary_monoid_and_edits(
@@ -142,8 +171,77 @@ fn interleaved_front_delete_and_tail_insert_bounds_backing_and_u16_end() {
 }
 
 #[test]
-fn leading_raw_bytes3_near_usize_max_does_not_overflow_and_merges_utf8_seam() {
-    let target = usize::MAX - 5;
+fn edit_seams_merge_for_empty_short_and_long_inserts() {
+    let cases: &[(&[u8], usize, &[u8], &str)] = &[
+        (b"\xC3X\xA9", 1, b"", "é"),
+        (b"\xF0\x9FX\x80", 2, b"\x98", "😀"),
+        (b"\xF0X\x80", 1, b"\x9F\x98", "😀"),
+        (b"\xC3X\xA9", 1, b"\xA9\xC3", "éé"),
+        (b"\xC3X\xA9", 1, b"\xA9!\xC3", "é!é"),
+    ];
+    for &(original, offset, insert, expected) in cases {
+        let tree = WeaveTree::from_bytes(original);
+        let edits = [
+            tree.clone()
+                .replace(offset, 1, insert)
+                .expect("valid byte insertion"),
+            tree.clone()
+                .apply(Replace {
+                    offset,
+                    delete_len: 1,
+                    insert: WeaveTree::from_bytes(insert),
+                })
+                .expect("valid tree insertion"),
+        ];
+        for (next, inv) in edits {
+            next.assert_invariants();
+            assert_eq!(
+                collect_range(&next, 0..next.total_bytes()),
+                expected.as_bytes()
+            );
+            for (start, ch) in expected.char_indices() {
+                let end = start + ch.len_utf8();
+                assert_eq!(next.decode_at(start), Some((Unit::Char(ch), ch.len_utf8())));
+                for pos in start + 1..end {
+                    assert!(!next.is_boundary(pos));
+                    assert_eq!(next.floor_boundary(pos), start);
+                    assert_eq!(next.ceil_boundary(pos), end);
+                }
+            }
+            assert_eq!(next.apply(inv).expect("undo").0, tree);
+        }
+    }
+}
+
+#[test]
+fn inverse_captures_the_whole_expanded_range_across_slices() {
+    let offset = MAX_SLICE_BYTES;
+    let mut original = vec![b'x'; 2 * offset + 2];
+    original[offset - 1] = 0xC3;
+    original[2 * offset] = 0xA9;
+    let tree = WeaveTree::from_bytes(&original);
+    let (next, inverse) = tree
+        .clone()
+        .replace(offset, offset, b"\xA9!\xC3")
+        .expect("valid two-seam edit");
+
+    next.assert_invariants();
+    assert_eq!(
+        collect_range(&next, offset - 1..offset + 4),
+        "é!é".as_bytes()
+    );
+    assert_eq!(inverse.offset, offset - 1);
+    assert_eq!(inverse.delete_len, 5);
+    assert_eq!(
+        collect_range(&inverse.insert, 0..inverse.insert.total_bytes()),
+        original[offset - 1..2 * offset + 1],
+    );
+    assert_eq!(next.apply(inverse).expect("valid inverse").0, tree);
+}
+
+#[test]
+fn edit_seam_near_usize_max_does_not_overflow() {
+    let target = usize::MAX - 3;
     let mut acc = WeaveTree::default();
     let mut pow = WeaveTree::from_bytes(&[b'a'; CHUNK_CAP]);
     let mut rem_blocks = target / CHUNK_CAP;
@@ -178,23 +276,21 @@ fn leading_raw_bytes3_near_usize_max_does_not_overflow_and_merges_utf8_seam() {
         (acc, _) = acc.replace(off, 0, &tail_bytes).unwrap();
     }
 
-    // Append trailing UTF-8 continuation byte 0xA9 so total_bytes == usize::MAX - 4.
     let (tree, _) = acc.replace(target, 0, &[0xA9]).unwrap();
-    assert_eq!(tree.total_bytes(), usize::MAX - 4);
+    assert_eq!(tree.total_bytes(), usize::MAX - 2);
     assert_eq!(tree.decode_at(target), Some((Unit::Raw(0xA9), 1)));
 
-    // Insert leading 0xC3 at offset == usize::MAX - 5; end + 6 would overflow without saturating_add.
     let (merged, inv) = tree.replace(target, 0, &[0xC3]).unwrap();
-    assert_eq!(merged.total_bytes(), usize::MAX - 3);
+    assert_eq!(merged.total_bytes(), usize::MAX - 1);
     assert_eq!(merged.decode_at(target), Some((Unit::Char('é'), 2)));
     assert_eq!(
         collect_range(&merged, (target - 3)..merged.total_bytes()),
         b"aaa\xC3\xA9"
     );
 
-    // Undo also exercises leading_raw_bytes3 near usize::MAX - 3.
+    // Undo ends at usize::MAX - 1, where adding the window size before clamping would overflow.
     let (restored, _) = merged.apply(inv).unwrap();
-    assert_eq!(restored.total_bytes(), usize::MAX - 4);
+    assert_eq!(restored.total_bytes(), usize::MAX - 2);
     assert_eq!(restored.decode_at(target), Some((Unit::Raw(0xA9), 1)));
     assert_eq!(
         collect_range(&restored, (target - 3)..restored.total_bytes()),

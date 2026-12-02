@@ -17,7 +17,7 @@ The system partitions strictly into a pure functional core and an imperative she
 - **Core (`crates/neonemacs-core`, exposed as `neonemacs::core`)**:
   - `#![no_std]` + `alloc` pure state transition machine: `step(Editor, Event) -> (Editor, Effects)`.
   - Zero `std` / I/O dependencies (I-14): never imports `std`, `mlua`, `crossterm`, `std::fs`, or `std::process`.
-  - Zero `&mut` references in public and internal signatures (I-18); updates proceed via value ownership transfer (`Editor -> Editor`, `Buffer -> Buffer`, `WindowManager -> WindowManager`).
+  - Public APIs pass state by value (`Editor -> Editor`, `Buffer -> Buffer`, `WindowManager -> WindowManager`). I-18 permits internal helper parameters to borrow local state mutably, without returning or storing mutable references.
   - Built-in command dispatch: `BUILTINS` function-pointer table `fn(Editor, Effects) -> (Editor, Effects)`.
   - Module privacy: `lib.rs` curates the re-export surface (`effect`, `render`, and `width` are `pub mod`); internal modules (`editor/`, `commands/`, `dispatch.rs`) remain private.
 - **Shell (`src/shell`)**:
@@ -151,7 +151,7 @@ The system partitions strictly into a pure functional core and an imperative she
 
 ### 4.1 Core, Shell, and Output
 
-- **Pure state machine with value semantics**: Core state has zero `&mut` signatures (I-18); transitions move ownership via `step(Editor, Event) -> (Editor, Effects)`. When a shell callback needs to run a transition, it takes `Editor` from the optional slot and restores it without holding the slot borrow across `step` (I-21). Eliminates mutable borrow conflicts across Lua re-entrancy and workers; enables 100% in-memory deterministic testing of file saves and conflicts. *Rejected*: In-place interior mutability; persistent undo files (`.<name>.undo`).
+- **Pure state machine with value semantics**: Core transitions move ownership via `step(Editor, Event) -> (Editor, Effects)`; internal helpers may borrow local state mutably without exposing or storing mutable references (I-18). When a shell callback needs to run a transition, it takes `Editor` from the optional slot and restores it without holding the slot borrow across `step` (I-21). Eliminates mutable borrow conflicts across Lua re-entrancy and workers; enables 100% in-memory deterministic testing of file saves and conflicts. *Rejected*: In-place interior mutability; persistent undo files (`.<name>.undo`).
 - **Crate isolation**: Core is isolated in `crates/neonemacs-core`. Purity test (`tests/purity.rs`) forbids dependencies on I/O crates (`crossterm`, `mlua`) and std I/O (`std::fs`, `std::process`) (I-14). Prevents side-effect leakage into domain logic at compile time.
 - **Terminal escape isolation**: `Frame` cells store pure characters and stylistic token tags. ANSI escape generation is deferred entirely to terminal rendering (`session/screen.rs`) (I-22), preventing escapes from corrupting width calculations, cursor placement, and differential diffs.
 - **Synchronous background threads over async runtimes**: Background tasks use dedicated OS threads with standard channels (`mpsc`) polled at 50ms (I-24). Avoids async runtime bloat (Tokio/async-std) to meet the <= 5MB binary budget while keeping zero-latency UI.
@@ -163,7 +163,7 @@ The system partitions strictly into a pure functional core and an imperative she
 
 ### 4.3 Editing and Text Model
 
-- **Immutable CoW slice B-Tree (`Weave Tree`)**: `Doc` (`weave_tree::WeaveTree` in `crates/weave-tree/`, with line/offset and compaction helpers in `crates/neonemacs-core/src/lib.rs`) replaces the gap buffer (`text.rs`). Keeps strict RFC 3629 `Unit` boundaries (`D-01`), one-pass O(log P) split-based edits and O(log P) line-index queries (`D-02`, `D-03`), CoW sharing for `UndoLog` inverse `Replace` patches (`D-04`), and zero `&mut` signatures (`D-05`, I-18); `H1` (`Arc<Vec<u8>>` + `Arc::get_mut` in-place append) and `H2` (`criterion` sweeps in `crates/weave-tree/benches/weave_tree_bench.rs`) are active and benchmarked.
+- **Immutable CoW slice B-Tree (`Weave Tree`)**: `Doc` (`weave_tree::WeaveTree` in `crates/weave-tree/`, with line/offset and compaction helpers in `crates/neonemacs-core/src/lib.rs`) replaces the gap buffer (`text.rs`). Keeps strict RFC 3629 `Unit` boundaries (`D-01`), one-pass O(log P) split-based edits and O(log P) line-index queries (`D-02`, `D-03`), CoW sharing for `UndoLog` inverse `Replace` patches (`D-04`), and a value-passing public API (`D-05`, I-18); `H1` (`Arc<Vec<u8>>` + `Arc::get_mut` in-place append) and `H2` (`criterion` sweeps in `crates/weave-tree/benches/weave_tree_bench.rs`) are active and benchmarked.
 - **Safe edit pipeline**: All text modifications and EOL conversions pass through `Editor::apply(Edit)` (I-31). Centralizes undo recording, modified flags, and view-only checks.
 - **Save epoch clean tracking**: Undo groups record save epoch if opened while clean. Undoing restores clean status iff current epoch matches (I-03, I-41), accurately clearing dirty flags without diffing.
 - **Undo log wiping on external replacement**: Wholesale buffer text replacements (`Buffer::with_text`) invalidate and wipe the undo log (I-34). Prevents replaying historical relative offsets against replaced content.
@@ -205,7 +205,7 @@ This table consolidates all operational and structural invariants governing `neo
 | **I-15** | Every `Effect` is answered by at most one `Event` (interactive `RunShell`, `ReloadInit`, and `Suspend` are handed to `ShellSession`; concurrent `RunShell` rejection yields no event). | Type (`shell::perform`) + Runtime (`handle_interactive`) |
 | **I-16** | *Retired*: Removed along with persistent undo. | - |
 | **I-17** | *Retired*: Renumbered as I-21. | - |
-| **I-18** | Zero `&mut` references in any `neonemacs-core` function signatures, return types, or struct fields. | Purity scan (`crates/neonemacs-core/tests/purity.rs`) |
+| **I-18** | In `neonemacs-core` and `weave-tree`, internal function and inherent method parameters may use `&mut` for local work. Unrestricted `pub` signatures, trait declarations and implementations, return types, type aliases, and fields must not expose `&mut`. | Syntax-based purity scan (`crates/neonemacs-core/tests/purity.rs`) |
 | **I-19** | Selected window index is strictly bounded: `selected < layout.leaf_count()`. | Runtime (`WindowManager`) |
 | **I-20** | Any buffer ID passed to `with_buffer` exists within the buffer pool. | Runtime (`BufferPool::with_buffer`) |
 | **I-21** | Effect execution only holds a short immutable borrow scoped strictly to slice reads during `WriteFile`, and no borrow is held across Lua invocations. | Runtime (`shell::perform`, Lua `run`) |
@@ -259,7 +259,7 @@ This table consolidates all operational and structural invariants governing `neo
 | **D-02** | **Tree Balance, Fanout & Chunk Bounds**: All leaves share equal depth; non-root nodes hold `[MIN_FANOUT, MAX_FANOUT]` children (`16..=32`), root `Leaf` holds `1..=MAX_FANOUT`, root `Internal` holds `2..=MAX_FANOUT`, empty `Doc` has `root == None`. Every `ByteSlice` satisfies `1 <= range.len() <= MAX_SLICE_BYTES` (`16384`). | Encapsulated B-Tree storage `try_from_slices`, `split_at`, `join` (`crates/weave-tree/src/tree.rs`, `assert_invariants`) |
 | **D-03** | **Summary Metadata Consistency**: `ByteSlice.line_breaks` equals `count_line_breaks(&buf[range])`; `ChildEntry.(bytes, line_breaks)` equals the sum of its subtree. `Doc::total_bytes()` and `Doc::total_lines()` equal `(bytes, 1 + line_breaks)` of `root` (`(0, 1)` when empty). | `summarize_leaf`, `summarize_internal` (`crates/weave-tree/src/tree.rs`, `check_entry`) |
 | **D-04** | **Operation Reversibility & Position Independence**: Every successful `apply`/`replace` returns an inverse `Replace` such that `next_doc.apply(inv)` succeeds and restores `doc' == doc`. `Replace` stores only logical offsets and an immutable `Doc`, eliminating dangling references across tree rebalancing. | `Doc::apply` + `weave_tree_proptest` |
-| **D-05** | **Observational Purity & Core Isolation**: `Doc` forbids `std::io` and `&mut` in all signatures, return types, and persistent struct fields (`I-18`), exposing bidirectional zero-copy streaming via `ControlFlow<B>` closures (`try_for_each_slice`, `try_for_each_slice_rev`, `try_for_each_unit`, `try_for_each_unit_rev`). | `tests/purity.rs` (`I-14`, `I-18`) |
+| **D-05** | **Observational Purity & Core Isolation**: `Doc` isolates I/O and preserves value-passing public APIs (`I-18`). Internal helpers may borrow local state mutably. `Doc` exposes bidirectional zero-copy streaming via `ControlFlow<B>` closures (`try_for_each_slice`, `try_for_each_slice_rev`, `try_for_each_unit`, `try_for_each_unit_rev`). | `tests/purity.rs` (`I-14`, `I-18`) |
 
 ---
 

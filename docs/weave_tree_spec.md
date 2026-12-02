@@ -24,7 +24,7 @@
 
 ## 2. 데이터 모델 (Data Model)
 
-코어는 `std::io` 및 시그니처·필드 내 `&mut` 없는 순수 값 소유권 전달 모델을 따른다.
+코어는 `std::io`에 의존하지 않으며 공개 편집 API는 값을 소유권으로 전달한다. 내부 헬퍼는 작업 중인 로컬 상태를 `&mut`로 빌릴 수 있으나 가변 참조를 반환하거나 필드에 보관하지 않는다.
 
 ### 2.1. 핵심 타입 및 B-Tree 상수 (Rust)
 
@@ -115,7 +115,7 @@ pub enum DocError {
 | **D-02** | **트리 균형·팬아웃 및 청크 상한** | ① 모든 리프는 동일 깊이. ② 원소 수는 비루트 `[MIN_FANOUT, MAX_FANOUT]`, 루트 `Leaf` `1..=MAX_FANOUT`, 루트 `Internal` `2..=MAX_FANOUT`, 빈 문서는 `doc.root == None`. ③ 모든 `ByteSlice`는 `1 <= range.len() <= MAX_SLICE_BYTES`. |
 | **D-03** | **요약 메타데이터 정합성** | `ByteSlice.line_breaks`는 `count_line_breaks(&buf[range])`와 일치하고 `ChildEntry.(bytes, line_breaks)`는 하위 서브트리 합과 일치한다. `backing_bytes`는 서브트리의 각 슬라이스에 대해 `buf.len()`을 더한 포화 합이다. `total_bytes`·`total_lines`는 `root`의 `(bytes, 1 + line_breaks)`과 같다(빈 문서: `0`, `1`). |
 | **D-04** | **연산 가역성 및 상태 비의존성** | 성공한 `apply`/`replace`가 반환한 `inv: Replace`를 `next_doc.apply(inv)`에 적용하면 반드시 성공해 원문과 `doc' == doc`을 복원한다. `Replace`는 논리 오프셋과 불변 `Doc`만 보유해 트리 재구조화 후 댕글링 참조가 없다. |
-| **D-05** | **관측적 순수성 및 코어 격리** | `Doc`은 `std::io` 및 공개·비공개 시그니처, 반환 타입, 영속 구조체(`Doc`·`SliceNode`·`ChildEntry`·`ByteSlice`) 필드 내 `&mut`를 전면 배제한다(`I-18` 정합; 본문 내부 `let mut` 루프와 시그니처상 `&mut` 토큰 없는 `impl FnMut(&[u8]) -> ControlFlow<B>`만 허용). `H1`의 `Arc::get_mut` 최적화 시에도 `strong_count == 1` 조건으로 외부 관측 동작이 불변이어야 한다. |
+| **D-05** | **관측적 순수성 및 코어 격리** | `Doc`은 `std::io`를 사용하지 않는다. 공개 시그니처, 트레이트 선언과 구현, 반환 타입, 타입 별칭, 필드에 `&mut`를 두지 않되(`I-18`), 내부 함수와 고유 메서드의 매개변수는 콜백이나 누산기 등 로컬 상태를 가변 대여할 수 있다. `H1`의 `Arc::get_mut` 최적화도 공유 스냅샷의 관측 동작을 바꾸지 않아야 한다. |
 
 ---
 
@@ -127,15 +127,15 @@ pub enum DocError {
 
 1. `offset.checked_add(delete_len)` 오버플로우 또는 `offset + delete_len > doc.total_bytes()`면 `(self, DocError::OutOfBounds)`, 유효 `Unit` 경계(`D-01`)가 아니면 `(self, DocError::InvalidBoundary)`로 원본 소유권을 반환한다.
 2. `delete_len == 0 && insert_total_bytes == 0`이면 조기 반환(`Replace { offset, delete_len: 0, insert: Doc::default() }`).
-3. **단위 경계 이음새 사전 검사 (`D-01`):** 트리 변형 전 좌측 꼬리 `[offset.saturating_sub(6)..offset)`, 삽입 양단(최대 3B씩), 우측 머리 `[offset + delete_len..(offset + delete_len).saturating_add(6).min(total)]` 6바이트 윈도우를 읽어 `Unit::Raw`(최대 3B)의 UTF-8 재병합을 판별한다(모두 `>= 0x80`이므로 `line_breaks` 불변).
-   * *3단 결합(`좌 + insert + 우`):* `insert_total_bytes <= 2`이고 `좌측 꼬리(k_left: 1..=3) + insert + 우측 머리(k_right: 1..=3)`가 단일 유효 UTF-8(`<= 4B`, 순수 삭제 시 `k_left >= 1 && k_right >= 1`)을 형성하면 `insert` 전체를 흡수하고 `k_left`, `k_right`, 단일 문자를 확정한다.
-   * *양단 독립 결합:* 그 외에는 좌측 `좌측 꼬리(<=3B) + insert 선두(<=3B)`에서 최우측 `k_left` 기준 최장 UTF-8(`<=4B`), 잔여 `insert`가 있으면 우측 `insert 말미(<=3B) + 우측 머리(<=3B)`에서 최좌측 `k_right` 기준 최장 UTF-8(`<=4B`)을 결합한다(예: `[0xC3, 0xC3] + [0xA9]` → `[0xC3, 0xA9]`만 결합).
+3. **단위 경계 이음새 사전 검사 (`D-01`):** 트리 변형 전 삽입부와 우측 잔존부의 머리를 각각 최대 3B 읽는다. 어느 머리도 UTF-8 연속 바이트로 시작하지 않으면 병합을 건너뛴다. 그 외에는 좌측 꼬리·삽입 말미를 각각 최대 3B 읽고, 오른쪽 바이트가 연속 바이트인 이음새에서만 왼쪽 3B 이내의 가장 가까운 비연속 바이트를 찾아 디코딩한다. 유효 문자가 이음새를 가로지르면 그 문자에 포함된 바이트만 재병합한다(모두 `>= 0x80`이므로 `line_breaks` 불변).
+   * `insert_total_bytes <= 2`이면 `좌측 꼬리 + insert 전체 + 우측 머리`에서 두 이음새를 검사한다. 한 문자가 양쪽을 가로지르면 `insert` 전체를 흡수하고 한 번만 병합한다. 순수 삭제는 두 이음새가 같은 위치에 놓이는 경우다.
+   * 삽입이 3B 이상이면 한 문자가 두 이음새를 모두 가로지를 수 없으므로 `좌측 꼬리 + insert 선두`, `insert 말미 + 우측 머리`를 각각 검사한다.
    * `apply`에서 흡수된 `insert` 양단은 `split`으로 절단하고, 재병합 문자(경계당 최대 4B)는 5단계 조각으로 합류시킨다.
-4. **`split` 분할 및 구조적 원문 회수:** 단일 패스 스파인 누적 기반 최악 $O(\log P)$ `split(doc, pos) -> (Doc, Doc)`로 `[offset - k_left, offset + delete_len + k_right)`를 분리한다(`delete_len == 0 && k_left == 0 && k_right == 0`이면 1회 `split`). `delete_len > 0`이면 중간 트리에서 `[offset, offset + delete_len)` 구간을 **평탄화 복사 없이** `deleted_doc: Doc`으로 분리한다(`delete_len == 0`이면 `Doc::default()`).
+4. **`split` 분할 및 구조적 원문 회수:** 단일 패스 스파인 누적 기반 최악 $O(\log P)$ `split(doc, pos) -> (Doc, Doc)`로 `[offset - k_left, offset + delete_len + k_right)`를 떼어낸다. 이음새 병합이 없으면 두 번 분할한 결과를 그대로 역연산 삽입부에 사용한다. 병합이 있으면 원래 편집 양 끝에서도 분할하고 `join`으로 다시 합쳐, 작은 이음새 조각이 큰 백킹을 불필요하게 보유하지 않도록 한다. 어느 경우에도 전체 구간을 평탄화하지 않는다.
 5. **삽입 트리 구성:** `apply`는 이미 `D-01`·`D-02`를 만족하는 `edit.insert: Doc`을 그대로 사용하며(이음새 재병합 시에만 경계 4B 조각을 `join`), `replace`는 `insert: &[u8]`를 `MAX_SLICE_BYTES` 이하 유효 `Unit` 경계로 분할해 독립 백킹 할당을 가진 리프로 구성한다.
-6. **`join` 재결합 및 언더플로 전파 (`D-02`):** `join(left, join(mid, right))`로 균형·팬아웃을 일괄 복원한다. `join` 하강 경로의 최하단 인접 리프에서 동일 버퍼 연속 구간(`Arc::ptr_eq && a.range.end == b.range.start`, 합 `<= MAX_SLICE_BYTES`)은 $O(1)$ 병합하고, 합 `<= CHUNK_CAP`이면 CoW 병합한다. 병합으로 리프 원소 수가 `MIN_FANOUT - 1`이 되면 스파인을 따라 형제 차용(borrow)/병합(merge)을 루트까지 전파한다(루트 `Internal` 자식 1개 시 높이 -1, 루트 `Leaf` 0개 시 `None`).
+6. **`join` 재결합 및 팬아웃 복원 (`D-02`):** `join(left, join(mid, right))`로 재결합한다. 경계의 동일 버퍼 연속 구간(`Arc::ptr_eq && a.range.end == b.range.start`, 합 `<= MAX_SLICE_BYTES`)은 $O(1)$ 병합하고, 그 외 합 `<= CHUNK_CAP`이면 복사해 병합한다. 병합 시 양쪽 경계 리프를 결합하는 경로에서 슬라이스 두 개를 하나로 합치고, 올라오면서 각 레벨의 원소를 1개 노드에 담거나 `MAX_FANOUT`을 넘으면 2개로 재분배한다. 경계 경로 밖의 서브트리는 공유한다.
    * *필수 `proptest` 검증:* 임의 높이(1~4), 비대칭 높이 차이, `split` 직후 소규모 루트(`1..MIN_FANOUT` 리프, 2-자식 `Internal`), 비정규 UTF-8 3단 재병합(`k_left + insert + k_right`), `D-04` 역연산 왕복, 상이 청크 분할 간 `PartialEq` 동등성.
-7. **역연산 `Replace` 경계 보정 (`D-01`, `D-04`):** `k_left == 0 && k_right == 0`이면 `Replace { offset, delete_len: original_insert_bytes, insert: deleted_doc }`를 반환한다. `k_left > 0 || k_right > 0`이면 `offset: offset - k_left`, `delete_len: original_insert_bytes + k_left + k_right`, `insert: join(k_left_doc, join(deleted_doc, k_right_doc))`로 확장해 반환한다.
+7. **역연산 `Replace` 경계 보정 (`D-01`, `D-04`):** `offset: offset - k_left`, `delete_len: original_insert_bytes + k_left + k_right`, `insert: 4단계에서 떼어낸 원문 트리`를 반환한다. 병합이 없으면 `k_left == k_right == 0`이므로 논리 편집 범위와 같다.
 
 ### 4.2. 좌표 변환 (`line_to_offset`, `offset_to_line`)
 
@@ -144,7 +144,7 @@ pub enum DocError {
 
 ### 4.3. 양방향 제로카피 스트리밍 순회 (`try_for_each_slice`, `try_for_each_slice_rev`)
 
-`range.start > range.end || range.end > doc.total_bytes()`면 `OutOfBounds`, 양 끝이 `Unit` 경계가 아니면 `InvalidBoundary`. 빈 범위(`offset..offset`)는 `f` 0회 호출 후 `Ok(ControlFlow::Continue(()))`. `D-05` 준수를 위해 `Iterator` 대신 `ControlFlow<B>` 기반 내부 순회로 `&buf.slice[sub_range]`를 제로카피 전달하며 `ControlFlow::Break(b)` 시 즉시 중단한다. 파일 저장 직렬화, 뷰포트 렌더링·폭 계산, 정·역방향 검색(경계 걸침은 최소 오버랩 버퍼 유지) 모두 이 메커니즘을 사용한다.
+`range.start > range.end || range.end > doc.total_bytes()`면 `OutOfBounds`, 양 끝이 `Unit` 경계가 아니면 `InvalidBoundary`. 빈 범위(`offset..offset`)는 `f` 0회 호출 후 `Ok(ControlFlow::Continue(()))`. 제로카피와 조기 종료를 위해 `ControlFlow<B>` 기반 내부 순회로 `&buf.slice[sub_range]`를 제로카피 전달하며 `ControlFlow::Break(b)` 시 즉시 중단한다. 파일 저장 직렬화, 뷰포트 렌더링·폭 계산, 정·역방향 검색(경계 걸침은 최소 오버랩 버퍼 유지) 모두 이 메커니즘을 사용한다.
 
 ---
 
