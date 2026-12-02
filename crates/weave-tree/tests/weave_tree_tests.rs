@@ -158,6 +158,28 @@ proptest! {
 }
 
 #[test]
+fn edge_deletes_keep_line_counts_in_the_document_and_inverse() {
+    for (offset, kept, removed) in [
+        (0, &b"x\n"[..], &b"\n\n"[..]),
+        (2, &b"\n\n"[..], &b"x\n"[..]),
+    ] {
+        let original = b"\n\nx\n";
+        let (next, inverse) = WeaveTree::from_bytes(original)
+            .replace(offset, removed.len(), b"")
+            .unwrap();
+        next.assert_invariants();
+        inverse.insert.assert_invariants();
+        assert_eq!(next, WeaveTree::from_bytes(kept));
+        assert_eq!(inverse.insert, WeaveTree::from_bytes(removed));
+        assert_eq!(inverse.insert.backing_bytes(), removed.len());
+        assert_eq!(
+            next.apply(inverse).unwrap().0,
+            WeaveTree::from_bytes(original)
+        );
+    }
+}
+
+#[test]
 fn interleaved_front_delete_and_tail_insert_bounds_backing_and_u16_end() {
     let mut tree = WeaveTree::from_bytes(&[b'a'; 1024]);
     let chunk = [b'b'; 1000];
@@ -168,6 +190,15 @@ fn interleaved_front_delete_and_tail_insert_bounds_backing_and_u16_end() {
         assert!(tree.backing_bytes() <= weave_tree::MAX_SLICE_BYTES);
     }
     assert_eq!(tree.total_bytes(), 1024);
+}
+
+#[test]
+fn deleting_all_but_one_byte_can_retain_the_original_backing() {
+    let tree = WeaveTree::from_bytes(&vec![b'x'; MAX_SLICE_BYTES]);
+    let (tree, inverse) = tree.replace(0, MAX_SLICE_BYTES - 1, b"").unwrap();
+    drop(inverse);
+    assert_eq!(tree.total_bytes(), 1);
+    assert_eq!(tree.backing_bytes(), MAX_SLICE_BYTES);
 }
 
 #[test]

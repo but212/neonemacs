@@ -103,6 +103,22 @@ enum SliceNode {
     Leaf { slices: Vec<ByteSlice> },
 }
 
+fn try_copy_slice(bytes: &[u8]) -> Result<ByteSlice, AllocError> {
+    let mut buf = Vec::new();
+    let cap = if bytes.len() < CHUNK_CAP {
+        (bytes.len() + 128).min(MAX_SLICE_BYTES)
+    } else {
+        bytes.len()
+    };
+    buf.try_reserve_exact(cap).map_err(|_| AllocError)?;
+    buf.extend_from_slice(bytes);
+    Ok(ByteSlice::new(
+        Arc::try_new(buf)?,
+        0..bytes.len(),
+        count_line_breaks(bytes),
+    ))
+}
+
 pub fn try_append_slices(
     mut slices: Vec<ByteSlice>,
     bytes: &[u8],
@@ -119,17 +135,7 @@ pub fn try_append_slices(
         };
         let chunk = &bytes[start..end];
         slices.try_reserve(1).map_err(|_| AllocError)?;
-        let mut v = Vec::new();
-        let cap = if chunk.len() < CHUNK_CAP {
-            (chunk.len() + 128).min(MAX_SLICE_BYTES)
-        } else {
-            chunk.len()
-        };
-        v.try_reserve_exact(cap).map_err(|_| AllocError)?;
-        v.extend_from_slice(chunk);
-        let buf = Arc::try_new(v)?;
-        let line_breaks = count_line_breaks(chunk);
-        slices.push(ByteSlice::new(buf, 0..chunk.len(), line_breaks));
+        slices.push(try_copy_slice(chunk)?);
         start = end;
     }
     Ok(slices)
@@ -281,14 +287,20 @@ fn edge_slice(entry: &ChildEntry, from_right: bool) -> &ByteSlice {
 fn split_or_single<T>(
     mut items: Vec<T>,
     summarize: impl Fn(Vec<T>) -> ChildEntry,
-) -> Vec<ChildEntry> {
+) -> (ChildEntry, Option<ChildEntry>) {
     if items.len() <= MAX_FANOUT {
-        vec![summarize(items)]
+        (summarize(items), None)
     } else {
         let mid = items.len() / 2;
         let right = items.split_off(mid);
-        vec![summarize(items), summarize(right)]
+        (summarize(items), Some(summarize(right)))
     }
+}
+
+fn joined_entries(
+    (first, second): (ChildEntry, Option<ChildEntry>),
+) -> impl Iterator<Item = ChildEntry> {
+    core::iter::once(first).chain(second)
 }
 
 fn join_at_height<const MERGE_EDGE: bool>(
@@ -296,7 +308,7 @@ fn join_at_height<const MERGE_EDGE: bool>(
     r: ChildEntry,
     hl: usize,
     hr: usize,
-) -> Vec<ChildEntry> {
+) -> (ChildEntry, Option<ChildEntry>) {
     match hl.cmp(&hr) {
         Ordering::Equal => match (l.node.as_ref(), r.node.as_ref()) {
             (SliceNode::Leaf { slices: ls }, SliceNode::Leaf { slices: rs }) => {
@@ -319,12 +331,12 @@ fn join_at_height<const MERGE_EDGE: bool>(
                     let (last, left) = lc.split_last().expect("non-empty internal");
                     let (first, right) = rc.split_first().expect("non-empty internal");
                     all.extend_from_slice(left);
-                    all.extend(join_at_height::<true>(
+                    all.extend(joined_entries(join_at_height::<true>(
                         last.clone(),
                         first.clone(),
                         hl - 1,
                         hr - 1,
-                    ));
+                    )));
                     all.extend_from_slice(right);
                 } else {
                     all.extend_from_slice(lc);
@@ -340,7 +352,12 @@ fn join_at_height<const MERGE_EDGE: bool>(
             };
             let mut all = children.clone();
             let last = all.pop().expect("non-empty internal");
-            all.extend(join_at_height::<MERGE_EDGE>(last, r, hl - 1, hr));
+            all.extend(joined_entries(join_at_height::<MERGE_EDGE>(
+                last,
+                r,
+                hl - 1,
+                hr,
+            )));
             split_or_single(all, summarize_internal)
         }
         Ordering::Less => {
@@ -349,8 +366,8 @@ fn join_at_height<const MERGE_EDGE: bool>(
             };
             let (first, rest) = children.split_first().expect("non-empty internal");
             let mid = join_at_height::<MERGE_EDGE>(l, first.clone(), hl, hr - 1);
-            let mut all = Vec::with_capacity(mid.len() + rest.len());
-            all.extend(mid);
+            let mut all = Vec::with_capacity(rest.len() + 1 + usize::from(mid.1.is_some()));
+            all.extend(joined_entries(mid));
             all.extend_from_slice(rest);
             split_or_single(all, summarize_internal)
         }
@@ -366,14 +383,17 @@ pub fn join(left: Option<ChildEntry>, right: Option<ChildEntry>) -> Option<Child
     };
     let hl = entry_height(&l);
     let hr = entry_height(&r);
-    let entries = if can_merge_slices(edge_slice(&l, true), edge_slice(&r, false)) {
+    let (first, second) = if can_merge_slices(edge_slice(&l, true), edge_slice(&r, false)) {
         // The seam loses at most one item at each level. Once either side is a
         // non-root, its fanout plus the other side's >= 1 items covers that loss.
         join_at_height::<true>(l, r, hl, hr)
     } else {
         join_at_height::<false>(l, r, hl, hr)
     };
-    from_children_list(entries)
+    Some(match second {
+        None => first,
+        Some(second) => summarize_internal(vec![first, second]),
+    })
 }
 
 fn split_byte_slice(slice: &ByteSlice, local: usize) -> (ByteSlice, ByteSlice) {
@@ -412,19 +432,20 @@ fn assemble_split_side(
                     })
                 }
                 Some((c, ch)) => {
-                    let combined = if is_left {
+                    if is_left {
                         let last = level_children.pop().expect("non-empty level_children");
                         let joined = join_at_height::<false>(last, c, child_h, ch);
-                        level_children.extend(joined);
-                        level_children
+                        level_children.extend(joined_entries(joined));
                     } else {
-                        let first = level_children.remove(0);
-                        let mut joined = join_at_height::<false>(c, first, ch, child_h);
-                        joined.extend(level_children);
-                        joined
-                    };
-                    let len = combined.len();
-                    let e = from_children_list(combined).expect("non-empty combined");
+                        let (first, second) =
+                            join_at_height::<false>(c, level_children[0].clone(), ch, child_h);
+                        level_children[0] = first;
+                        if let Some(second) = second {
+                            level_children.insert(1, second);
+                        }
+                    }
+                    let len = level_children.len();
+                    let e = from_children_list(level_children).expect("non-empty combined");
                     let h = if len == 1 { child_h } else { child_h + 1 };
                     Some((e, h))
                 }
@@ -530,113 +551,55 @@ fn recompute_summary<T>(
     (bytes, backing_bytes, line_breaks)
 }
 
-fn mutate_vec_item<T, R>(
-    mut items: Vec<T>,
-    offset: usize,
+fn mutate_item<T, R>(
+    items: &mut [T],
+    mut offset: usize,
     inclusive_end: bool,
     item_len: impl Fn(&T) -> usize,
-    f: impl FnOnce(T, usize) -> Result<(T, R), T>,
-) -> Result<(Vec<T>, R), Vec<T>> {
-    let mut acc = 0usize;
-    let Some(target_idx) = items.iter().position(|item| {
+    edit: impl FnOnce(&mut T, usize) -> Option<R>,
+) -> Option<R> {
+    for item in items {
         let len = item_len(item);
-        let hit = if inclusive_end {
-            offset <= acc + len
-        } else {
-            offset < acc + len
-        };
-        if !hit {
-            acc += len;
+        if offset < len || (inclusive_end && offset == len) {
+            return edit(item, offset);
         }
-        hit
-    }) else {
-        return Err(items);
-    };
-    let item = items.remove(target_idx);
-    match f(item, offset - acc) {
-        Ok((updated, out)) => {
-            items.insert(target_idx, updated);
-            Ok((items, out))
-        }
-        Err(orig) => {
-            items.insert(target_idx, orig);
-            Err(items)
-        }
+        offset -= len;
     }
+    None
 }
 
-fn mutate_internal_child<R>(
-    mut entry: ChildEntry,
+// An edit returning None must leave its slice unchanged.
+fn mutate_slice<R>(
+    entry: &mut ChildEntry,
     offset: usize,
     inclusive_end: bool,
-    f: impl FnOnce(ChildEntry, usize) -> Result<(ChildEntry, R), ChildEntry>,
-) -> Result<(ChildEntry, R), ChildEntry> {
-    let Some(SliceNode::Internal { children }) = Arc::get_mut(&mut entry.node) else {
-        return Err(entry);
-    };
-    let taken = core::mem::take(children);
-    match mutate_vec_item(taken, offset, inclusive_end, |c| c.bytes, f) {
-        Ok((updated, out)) => {
-            *children = updated;
-            let (total_bytes, total_backing, total_breaks) =
+    edit: impl FnOnce(&mut ByteSlice, usize) -> Option<R>,
+) -> Option<R> {
+    let (out, summary) = match Arc::get_mut(&mut entry.node)? {
+        SliceNode::Internal { children } => {
+            let out = mutate_item(
+                children,
+                offset,
+                inclusive_end,
+                ChildEntry::bytes,
+                |child, local| mutate_slice(child, local, inclusive_end, edit),
+            )?;
+            let summary =
                 recompute_summary(children, |c| (c.bytes, c.backing_bytes, c.line_breaks));
-            entry.bytes = total_bytes;
-            entry.backing_bytes = total_backing;
-            entry.line_breaks = total_breaks;
-            Ok((entry, out))
+            (out, summary)
         }
-        Err(orig) => {
-            *children = orig;
-            Err(entry)
+        SliceNode::Leaf { slices } => {
+            let out = mutate_item(slices, offset, inclusive_end, ByteSlice::len, edit)?;
+            let summary = recompute_summary(slices, |s| (s.len(), s.buf.len(), s.line_breaks));
+            (out, summary)
         }
-    }
-}
-
-fn with_refreshed_leaf_entry(mut entry: ChildEntry) -> ChildEntry {
-    if let SliceNode::Leaf { slices } = entry.node.as_ref() {
-        let (total_bytes, total_backing, total_breaks) =
-            recompute_summary(slices, |s| (s.len(), s.buf.len(), s.line_breaks));
-        entry.bytes = total_bytes;
-        entry.backing_bytes = total_backing;
-        entry.line_breaks = total_breaks;
-    }
-    entry
-}
-
-fn mutate_leaf_slice<R>(
-    mut entry: ChildEntry,
-    offset: usize,
-    inclusive_end: bool,
-    f: impl FnOnce(ByteSlice, usize) -> Result<(ByteSlice, R), ByteSlice>,
-) -> Result<(ChildEntry, R), ChildEntry> {
-    let Some(SliceNode::Leaf { slices }) = Arc::get_mut(&mut entry.node) else {
-        return Err(entry);
     };
-    let taken = core::mem::take(slices);
-    match mutate_vec_item(taken, offset, inclusive_end, ByteSlice::len, f) {
-        Ok((updated, out)) => {
-            *slices = updated;
-            Ok((with_refreshed_leaf_entry(entry), out))
-        }
-        Err(orig) => {
-            *slices = orig;
-            Err(entry)
-        }
-    }
+    (entry.bytes, entry.backing_bytes, entry.line_breaks) = summary;
+    Some(out)
 }
 
-pub fn try_insert_in_place(
-    entry: ChildEntry,
-    offset: usize,
-    bytes: &[u8],
-) -> Result<ChildEntry, ChildEntry> {
-    if matches!(entry.node.as_ref(), SliceNode::Internal { .. }) {
-        return mutate_internal_child(entry, offset, true, |child, local_off| {
-            try_insert_in_place(child, local_off, bytes).map(|updated| (updated, ()))
-        })
-        .map(|(updated, ())| updated);
-    }
-    mutate_leaf_slice(entry, offset, true, |mut slice, local| {
+pub(super) fn try_insert_in_place(entry: &mut ChildEntry, offset: usize, bytes: &[u8]) -> bool {
+    mutate_slice(entry, offset, true, |slice, local| {
         if local == slice.len()
             && usize::from(slice.end) + bytes.len() <= MAX_SLICE_BYTES
             && let Some(buf) = Arc::get_mut(&mut slice.buf)
@@ -645,54 +608,45 @@ pub fn try_insert_in_place(
             buf.extend_from_slice(bytes);
             slice.end += u16::try_from(bytes.len()).expect("slice end fits in u16");
             slice.line_breaks += count_line_breaks(bytes);
-            Ok((slice, ()))
+            Some(())
         } else {
-            Err(slice)
+            None
         }
     })
-    .map(|(updated, ())| updated)
+    .is_some()
 }
 
-pub fn try_delete_in_place(
-    entry: ChildEntry,
+pub(super) fn try_delete_in_place(
+    entry: &mut ChildEntry,
     offset: usize,
     delete_len: usize,
-) -> Result<(ChildEntry, Vec<u8>), ChildEntry> {
-    if matches!(entry.node.as_ref(), SliceNode::Internal { .. }) {
-        return mutate_internal_child(entry, offset, false, |child, local_off| {
-            try_delete_in_place(child, local_off, delete_len)
-        });
-    }
-    mutate_leaf_slice(entry, offset, false, |mut slice, local_start| {
+) -> Option<ChildEntry> {
+    mutate_slice(entry, offset, false, |slice, local_start| {
         let len = slice.len();
         let local_end = local_start + delete_len;
-        if local_end <= len && delete_len < len && (local_end == len || local_start == 0) {
-            let start = usize::from(slice.start);
-            let end = usize::from(slice.end);
-            let abs_start = start + local_start;
-            let abs_end = start + local_end;
-            let deleted = slice.buf[abs_start..abs_end].to_vec();
-            let delta = u16::try_from(delete_len).expect("delete_len fits in u16");
-            if local_end == len {
-                let kept_range = start..abs_start;
-                let (kept_s, _) =
-                    split_line_breaks(slice.line_breaks, &slice.buf[kept_range], &deleted);
-                slice.end -= delta;
-                if let Some(buf) = Arc::get_mut(&mut slice.buf) {
-                    buf.truncate(usize::from(slice.end));
-                }
-                slice.line_breaks = kept_s;
-            } else {
-                let kept_range = abs_end..end;
-                let (_, kept_s) =
-                    split_line_breaks(slice.line_breaks, &deleted, &slice.buf[kept_range]);
-                slice.start += delta;
-                slice.line_breaks = kept_s;
-            }
-            Ok((slice, deleted))
-        } else {
-            Err(slice)
+        if delete_len == 0
+            || local_end > len
+            || delete_len >= len
+            || (local_end != len && local_start != 0)
+        {
+            return None;
         }
+        let start = usize::from(slice.start);
+        let deleted = try_copy_slice(&slice.buf[start + local_start..start + local_end])
+            .expect("cannot allocate deleted slice");
+        let removed_breaks = deleted.line_breaks;
+        let inverse = summarize_leaf(vec![deleted]);
+        let delta = u16::try_from(delete_len).expect("delete_len fits in u16");
+        if local_end == len {
+            slice.end -= delta;
+            if let Some(buf) = Arc::get_mut(&mut slice.buf) {
+                buf.truncate(usize::from(slice.end));
+            }
+        } else {
+            slice.start += delta;
+        }
+        slice.line_breaks -= removed_breaks;
+        Some(inverse)
     })
 }
 
@@ -1060,6 +1014,48 @@ mod tests {
     fn repeated_slice(count: usize, byte: u8) -> ChildEntry {
         let slice = ByteSlice::new(Arc::new(vec![byte]), 0..1, usize::from(byte == b'\n'));
         try_from_slices(vec![slice; count]).unwrap().unwrap()
+    }
+
+    #[test]
+    fn refused_in_place_edits_keep_the_original_tree() {
+        let slice = ByteSlice::new(Arc::new(b"x\n".to_vec()), 0..2, 1);
+        let make_root = || {
+            try_from_slices(vec![slice.clone(); MAX_FANOUT + 1])
+                .unwrap()
+                .unwrap()
+        };
+        let original = make_root();
+        let mut root = make_root();
+        assert!(!try_insert_in_place(&mut root, 1, b"z"));
+        assert!(try_delete_in_place(&mut root, 1, 2).is_none());
+        assert_eq!(check_entry(&root, true), 2);
+        assert!(entries_eq(&root, &original));
+    }
+
+    #[test]
+    fn in_place_edits_choose_the_correct_side_of_a_child_boundary() {
+        let slices = (0..=MAX_FANOUT)
+            .map(|_| ByteSlice::new(Arc::new(b"x\n".to_vec()), 0..2, 1))
+            .collect();
+        let mut root = try_from_slices(slices).unwrap().unwrap();
+        let SliceNode::Internal { children } = root.node.as_ref() else {
+            panic!("expected internal root");
+        };
+        let boundary = children[0].bytes;
+
+        assert!(try_insert_in_place(&mut root, boundary, b"z"));
+        assert_eq!(
+            locate_slice_bytes(&root, boundary),
+            (&b"x\nz"[..], boundary - 2)
+        );
+        let deleted = try_delete_in_place(&mut root, boundary + 1, 1).unwrap();
+        assert_eq!(locate_slice_bytes(&deleted, 0), (&b"x"[..], 0));
+        check_entry(&deleted, true);
+        assert_eq!(
+            locate_slice_bytes(&root, boundary + 1),
+            (&b"\n"[..], boundary + 1)
+        );
+        check_entry(&root, true);
     }
 
     #[test]

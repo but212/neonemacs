@@ -306,44 +306,34 @@ impl WeaveTree {
             && seam.is_empty()
             && let InsertSource::Bytes(bytes) = insert
             && bytes.len() <= 1024
-            && let Some(root) = tree.root.take()
+            && let Some(root) = tree.root.as_mut()
+            && try_insert_in_place(root, offset, bytes)
         {
-            match try_insert_in_place(root, offset, bytes) {
-                Ok(updated_root) => {
-                    return Ok((
-                        Self {
-                            root: Some(updated_root),
-                        },
-                        Replace {
-                            offset,
-                            delete_len: insert_len,
-                            insert: Self::default(),
-                        },
-                    ));
-                }
-                Err(orig_root) => tree.root = Some(orig_root),
-            }
+            return Ok((
+                tree,
+                Replace {
+                    offset,
+                    delete_len: insert_len,
+                    insert: Self::default(),
+                },
+            ));
         } else if delete_len > 0
             && delete_len <= 1024
             && insert_len == 0
             && seam.is_empty()
-            && let Some(root) = tree.root.take()
+            && let Some(root) = tree.root.as_mut()
+            && let Some(deleted) = try_delete_in_place(root, offset, delete_len)
         {
-            match try_delete_in_place(root, offset, delete_len) {
-                Ok((updated_root, deleted)) => {
-                    return Ok((
-                        Self {
-                            root: Some(updated_root),
-                        },
-                        Replace {
-                            offset,
-                            delete_len: 0,
-                            insert: Self::from_bytes(&deleted),
-                        },
-                    ));
-                }
-                Err(orig_root) => tree.root = Some(orig_root),
-            }
+            return Ok((
+                tree,
+                Replace {
+                    offset,
+                    delete_len: 0,
+                    insert: Self {
+                        root: Some(deleted),
+                    },
+                },
+            ));
         }
 
         Ok(tree.apply_cow(offset, delete_len, insert, seam))
@@ -356,20 +346,21 @@ impl WeaveTree {
         let right_head = &right_head[..right_len];
         let insert_head = &insert_head[..insert_head_len];
 
-        // A scalar can cross a seam only if its right-hand byte is a continuation.
-        if !insert_head.first().is_some_and(|&b| is_utf8_cont(b))
-            && !right_head.first().is_some_and(|&b| is_utf8_cont(b))
-        {
-            return SeamMerge::default();
+        // With no insert, there is only one seam: left tail against right head.
+        let right_can_merge = right_head.first().is_some_and(|&b| is_utf8_cont(b));
+        let left_can_merge = insert_head
+            .first()
+            .map_or(right_can_merge, |&b| is_utf8_cont(b));
+        if !left_can_merge && !right_can_merge {
+            return SeamMerge::NONE;
         }
 
-        let left_len = offset.min(3);
+        let left_len = if left_can_merge { offset.min(3) } else { 0 };
         let left_tail = self.read_range3(offset - left_len..offset);
-        let (insert_tail, insert_tail_len) = insert.edge_bytes3(true);
         compute_seam_merge(
             &left_tail[..left_len],
             insert_head,
-            &insert_tail[..insert_tail_len],
+            || insert.edge_bytes3(true),
             insert.len(),
             right_head,
         )
@@ -383,26 +374,28 @@ impl WeaveTree {
         seam: SeamMerge,
     ) -> (Self, Replace) {
         let insert_len = insert.len();
-        let k_left = usize::from(seam.k_left);
-        let k_right = usize::from(seam.k_right);
+        let (k_left, k_right) = seam.original_trim();
         let start = offset - k_left;
         let (left_root, rest) = split_at(self.root, start);
         let (inverse_insert, right_root) = if seam.is_empty() {
             split_at(rest, delete_len)
         } else {
-            // Coalesce small seam fragments so undo need not retain their full backings.
+            // Joining can copy small fragments from different backings. Contiguous
+            // ranges of the same backing still share it.
             let (left_seam, rest) = split_at(rest, k_left);
             let (deleted, rest) = split_at(rest, delete_len);
             let (right_seam, right_root) = split_at(rest, k_right);
             (join(left_seam, join(deleted, right_seam)), right_root)
         };
 
-        let left_seam_root = Self::from_bytes(seam.left_bytes()).root;
-        let right_seam_root = Self::from_bytes(seam.right_bytes()).root;
-        let trimmed_insert = insert.into_trimmed_root(
-            usize::from(seam.abs_insert_left),
-            usize::from(seam.abs_insert_right),
-        );
+        let scalar_root = |ch: Option<char>| {
+            ch.and_then(|ch| Self::from_bytes(ch.encode_utf8(&mut [0; 4]).as_bytes()).root)
+        };
+        let (left_char, right_char) = seam.chars();
+        let left_seam_root = scalar_root(left_char);
+        let right_seam_root = scalar_root(right_char);
+        let (trim_left, trim_right) = seam.insert_trim();
+        let trimmed_insert = insert.into_trimmed_root(trim_left, trim_right);
         let mid_root = join(left_seam_root, join(trimmed_insert, right_seam_root));
 
         (
@@ -433,7 +426,7 @@ impl WeaveTree {
                 offset: range.start,
             });
         }
-        if !self.is_boundary(range.end) {
+        if range.start != range.end && !self.is_boundary(range.end) {
             return Err(DocError::InvalidBoundary { offset: range.end });
         }
         Ok(())

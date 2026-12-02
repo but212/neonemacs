@@ -15,23 +15,23 @@ pub const fn is_utf8_cont(b: u8) -> bool {
 /// `<= U+10FFFF`) are decoded as `Unit::Char`; everything else yields `Unit::Raw`.
 #[must_use]
 pub fn decode_unit_raw(bytes: &[u8], pos: usize) -> Option<(Unit, usize)> {
-    let b0 = *bytes.get(pos)?;
+    let tail = bytes.get(pos..)?;
+    let b0 = *tail.first()?;
     if b0 < 0x80 {
         return Some((Unit::Char(b0 as char), 1));
     }
-    let window = &bytes[pos..bytes.len().min(pos + 4)];
-    let chunk = window.utf8_chunks().next()?;
-    chunk
-        .valid()
-        .chars()
+    let ch = tail[..tail.len().min(4)]
+        .utf8_chunks()
         .next()
-        .map_or(Some((Unit::Raw(b0), 1)), |ch| {
-            Some((Unit::Char(ch), ch.len_utf8()))
-        })
+        .and_then(|chunk| chunk.valid().chars().next());
+    Some(match ch {
+        Some(ch) => (Unit::Char(ch), ch.len_utf8()),
+        None => (Unit::Raw(b0), 1),
+    })
 }
 
-/// Returns the range of the valid UTF-8 scalar whose interior contains `pos`.
-fn crossing_scalar(bytes: &[u8], pos: usize) -> Option<Range<usize>> {
+/// Returns the valid UTF-8 scalar and its range if its interior contains `pos`.
+fn crossing_scalar(bytes: &[u8], pos: usize) -> Option<(Range<usize>, char)> {
     if !bytes.get(pos).is_some_and(|&b| is_utf8_cont(b)) {
         return None;
     }
@@ -39,11 +39,11 @@ fn crossing_scalar(bytes: &[u8], pos: usize) -> Option<Range<usize>> {
     let start = (pos.saturating_sub(3)..pos)
         .rev()
         .find(|&i| !is_utf8_cont(bytes[i]))?;
-    let (Unit::Char(_), len) = decode_unit_raw(bytes, start)? else {
+    let (Unit::Char(ch), len) = decode_unit_raw(bytes, start)? else {
         return None;
     };
     let end = start + len;
-    (pos < end).then_some(start..end)
+    (pos < end).then_some((start..end, ch))
 }
 
 /// Returns `true` if `pos` is a valid `Unit` boundary within `slice` (which itself
@@ -66,13 +66,13 @@ pub fn decode_in_slice(slice: &[u8], pos: usize) -> Option<(Unit, usize)> {
 #[must_use]
 pub fn floor_in_slice(slice: &[u8], pos: usize) -> usize {
     let p = pos.min(slice.len());
-    crossing_scalar(slice, p).map_or(p, |r| r.start)
+    crossing_scalar(slice, p).map_or(p, |(r, _)| r.start)
 }
 
 #[must_use]
 pub fn ceil_in_slice(slice: &[u8], pos: usize) -> usize {
     let p = pos.min(slice.len());
-    crossing_scalar(slice, p).map_or(p, |r| r.end)
+    crossing_scalar(slice, p).map_or(p, |(r, _)| r.end)
 }
 
 #[must_use]
@@ -110,30 +110,82 @@ pub fn trailing_utf8_prefix_len(bytes: &[u8]) -> usize {
     }
 }
 
+/// A scalar that crosses one seam. `outside` counts bytes from the original text.
+pub(crate) struct EdgeScalar {
+    ch: char,
+    outside: u8,
+}
+
+impl EdgeScalar {
+    fn outside(&self) -> usize {
+        usize::from(self.outside)
+    }
+
+    fn inside(&self) -> usize {
+        self.ch.len_utf8() - self.outside()
+    }
+}
+
 /// Result of pre-mutation UTF-8 seam analysis around an edit site (D-01).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SeamMerge {
-    left_merged: [u8; 4],
-    right_merged: [u8; 4],
-    pub(crate) k_left: u8,
-    pub(crate) k_right: u8,
-    pub(crate) abs_insert_left: u8,
-    pub(crate) abs_insert_right: u8,
-    left_merged_len: u8,
-    right_merged_len: u8,
+pub(crate) enum SeamMerge {
+    Separate {
+        left: Option<EdgeScalar>,
+        right: Option<EdgeScalar>,
+    },
+    Across {
+        ch: char,
+        left: u8,
+        right: u8,
+    },
 }
 
 impl SeamMerge {
+    pub(crate) const NONE: Self = Self::Separate {
+        left: None,
+        right: None,
+    };
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.k_left == 0 && self.k_right == 0
+        matches!(
+            self,
+            Self::Separate {
+                left: None,
+                right: None
+            }
+        )
     }
 
-    pub(crate) fn left_bytes(&self) -> &[u8] {
-        &self.left_merged[..usize::from(self.left_merged_len)]
+    pub(crate) fn original_trim(&self) -> (usize, usize) {
+        match self {
+            Self::Separate { left, right } => (
+                left.as_ref().map_or(0, EdgeScalar::outside),
+                right.as_ref().map_or(0, EdgeScalar::outside),
+            ),
+            Self::Across { left, right, .. } => (usize::from(*left), usize::from(*right)),
+        }
     }
 
-    pub(crate) fn right_bytes(&self) -> &[u8] {
-        &self.right_merged[..usize::from(self.right_merged_len)]
+    pub(crate) fn insert_trim(&self) -> (usize, usize) {
+        match self {
+            Self::Separate { left, right } => (
+                left.as_ref().map_or(0, EdgeScalar::inside),
+                right.as_ref().map_or(0, EdgeScalar::inside),
+            ),
+            // A single scalar consumes the entire insert; emit it on the left only.
+            Self::Across { ch, left, right } => {
+                (ch.len_utf8() - usize::from(*left) - usize::from(*right), 0)
+            }
+        }
+    }
+
+    pub(crate) fn chars(&self) -> (Option<char>, Option<char>) {
+        match self {
+            Self::Separate { left, right } => (
+                left.as_ref().map(|scalar| scalar.ch),
+                right.as_ref().map(|scalar| scalar.ch),
+            ),
+            Self::Across { ch, .. } => (Some(*ch), None),
+        }
     }
 }
 
@@ -145,11 +197,10 @@ impl SeamMerge {
 pub fn compute_seam_merge(
     left_tail: &[u8],
     insert_head: &[u8],
-    insert_tail: &[u8],
+    insert_tail: impl FnOnce() -> ([u8; 3], usize),
     insert_total: usize,
     right_head: &[u8],
 ) -> SeamMerge {
-    let mut seam = SeamMerge::default();
     let mut window = [0u8; 8];
     let left_boundary = left_tail.len();
     let mut right_boundary = left_boundary + insert_head.len();
@@ -163,35 +214,76 @@ pub fn compute_seam_merge(
         end += right_head.len();
         window[right_boundary..end].copy_from_slice(right_head);
     }
-    if let Some(r) = crossing_scalar(&window[..end], left_boundary) {
-        seam.k_left = (left_boundary - r.start) as u8;
-        seam.abs_insert_left = (r.end.min(right_boundary) - left_boundary) as u8;
-        seam.left_merged_len = r.len() as u8;
-        seam.left_merged[..r.len()].copy_from_slice(&window[r.clone()]);
+    let left = if let Some((r, ch)) = crossing_scalar(&window[..end], left_boundary) {
+        let outside = (left_boundary - r.start) as u8;
         if r.end > right_boundary {
-            seam.k_right = (r.end - right_boundary) as u8;
-            return seam;
+            return SeamMerge::Across {
+                ch,
+                left: outside,
+                right: (r.end - right_boundary) as u8,
+            };
         }
-    }
+        Some(EdgeScalar { ch, outside })
+    } else {
+        None
+    };
 
+    if !right_head.first().is_some_and(|&b| is_utf8_cont(b)) {
+        return SeamMerge::Separate { left, right: None };
+    }
     if !short_insert {
-        right_boundary = insert_tail.len();
+        let (tail, tail_len) = insert_tail();
+        right_boundary = tail_len;
         end = right_boundary + right_head.len();
-        window[..right_boundary].copy_from_slice(insert_tail);
+        window[..right_boundary].copy_from_slice(&tail[..tail_len]);
         window[right_boundary..end].copy_from_slice(right_head);
     }
-    if let Some(r) = crossing_scalar(&window[..end], right_boundary) {
-        seam.k_right = (r.end - right_boundary) as u8;
-        seam.abs_insert_right = (right_boundary - r.start) as u8;
-        seam.right_merged_len = r.len() as u8;
-        seam.right_merged[..r.len()].copy_from_slice(&window[r]);
-    }
-    seam
+    let right = crossing_scalar(&window[..end], right_boundary).map(|(r, ch)| EdgeScalar {
+        ch,
+        outside: (r.end - right_boundary) as u8,
+    });
+    SeamMerge::Separate { left, right }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::trailing_utf8_prefix_len;
+    use super::{Unit, compute_seam_merge, decode_unit_raw, trailing_utf8_prefix_len};
+
+    #[test]
+    fn decoding_one_unit_ignores_malformed_bytes_after_it() {
+        let bytes = b"\xC3\xA9\xFF";
+        assert_eq!(decode_unit_raw(bytes, 0), Some((Unit::Char('é'), 2)));
+        assert_eq!(decode_unit_raw(bytes, 2), Some((Unit::Raw(0xFF), 1)));
+        assert_eq!(decode_unit_raw(bytes, 3), None);
+    }
+
+    #[test]
+    fn short_insert_does_not_read_its_tail() {
+        let seam = compute_seam_merge(
+            b"\xF0",
+            b"\x9F\x98",
+            || panic!("head is the entire insert"),
+            2,
+            b"\x80",
+        );
+        assert_eq!(seam.original_trim(), (1, 1));
+        assert_eq!(seam.insert_trim(), (2, 0));
+        assert_eq!(seam.chars(), (Some('😀'), None));
+    }
+
+    #[test]
+    fn left_only_merge_does_not_read_a_long_insert_tail() {
+        let seam = compute_seam_merge(
+            b"\xC3",
+            b"\xA9ab",
+            || panic!("right seam cannot merge"),
+            3,
+            b"x",
+        );
+        assert_eq!(seam.original_trim(), (1, 0));
+        assert_eq!(seam.insert_trim(), (1, 0));
+        assert_eq!(seam.chars(), (Some('é'), None));
+    }
 
     #[test]
     fn trailing_prefix_must_admit_a_valid_completion() {
