@@ -111,10 +111,12 @@ impl<'ast> Visit<'ast> for MutSigVisitor {
     }
 
     fn visit_receiver(&mut self, i: &'ast syn::Receiver) {
-        if i.colon_token.is_some() {
-            self.visit_type(&i.ty);
-        } else if !self.allow_parameter_borrow && i.reference.is_some() && i.mutability.is_some() {
-            self.hits.push("&mut self".to_owned());
+        match &i.kind {
+            syn::ReceiverKind::Typed(_, ty) => self.visit_type(ty),
+            syn::ReceiverKind::Reference(_, _, Some(_)) if !self.allow_parameter_borrow => {
+                self.hits.push("&mut self".to_owned());
+            }
+            _ => {}
         }
     }
 
