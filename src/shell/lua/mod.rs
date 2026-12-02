@@ -2,7 +2,7 @@
 //! `command`, `message`, `run`, `get`, `set`, `syntax`, and `buffer`.
 //!
 //! API functions are created once in [`new_state`], republished before each invocation, and
-//! reach the active editor through [`LuaContext`] stored in Lua `app_data` during [`with_api`].
+//! reach the active editor through `LuaContext` stored in Lua `app_data` during `with_api`.
 //!
 //! Each submodule installs one group of functions into the Lua globals.
 

@@ -1,0 +1,34 @@
+name: Setup Rust
+description: Install Rust toolchain and optionally configure Cargo cache
+
+inputs:
+  toolchain:
+    description: Rust toolchain version or channel
+    required: false
+    default: stable
+  targets:
+    description: Comma-separated additional targets
+    required: false
+    default: ""
+  components:
+    description: Comma-separated additional components
+    required: false
+    default: ""
+  cache:
+    description: Whether to enable swatinem/rust-cache
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      with:
+        toolchain: ${{ inputs.toolchain }}
+        targets: ${{ inputs.targets }}
+        components: ${{ inputs.components }}
+
+    - name: Rust cache
+      if: inputs.cache == 'true'
+      uses: swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3

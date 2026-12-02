@@ -2,80 +2,162 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
   pull_request:
+    branches:
+      - main
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
-
-  markdown:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: DavidAnson/markdownlint-cli2-action@v25
-        with:
-          globs: |
-            **/*.md
-            !target/**
-
   test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        os: [ubuntu-latest, ubuntu-26.04-arm, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Tests (debug, excluding timing-sensitive)
-        run: "cargo test --locked -- --skip performance::"
-      - name: Performance tests (release)
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+      - name: Run tests
+        run: "cargo test --lib --bins --tests --locked -- --skip performance::"
+
+      - name: Run performance tests (release)
         run: "cargo test --locked --release --test core_suite performance::"
 
-  msrv:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - id: msrv
-        run: echo "v=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.msrv.outputs.v }}
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --locked --all-targets
+      - name: Run doc tests
+        run: cargo test --doc --locked
 
-  size:
+  musl:
+    name: Test (x86_64-unknown-linux-musl)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
         with:
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: sh scripts/build_static.sh
-      - name: Enforce 5 MiB binary limit (spec section 2)
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Run tests on musl
+        run: "cargo test --lib --bins --tests --locked --target x86_64-unknown-linux-musl -- --skip performance::"
+
+      - name: Build static release binary
+        run: sh scripts/build_static.sh
+
+      - name: Enforce 5 MiB binary limit
         run: |
           size=$(stat -c%s target/x86_64-unknown-linux-musl/release/neonemacs)
           echo "binary size: $size bytes"
           test "$size" -le 5242880 || { echo "::error::binary exceeds 5 MiB ($size bytes)"; exit 1; }
+
+  macos-x86_64:
+    name: Test (x86_64-apple-darwin)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Run tests on x86_64 (Rosetta)
+        run: "cargo test --lib --bins --tests --locked --target x86_64-apple-darwin -- --skip performance::"
+
+  lint:
+    name: Lint (fmt and docs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check import conventions
+        run: |
+          set -o pipefail
+          if grep -rn 'crate::shell' crates/neonemacs-core/src/ | grep -vE '^[^:]+:[0-9]+:\s*//'; then
+            echo "Error: crates/neonemacs-core/src/ must not reference crate::shell"
+            exit 1
+          fi
+
+      - name: Build docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --locked
+
+      - name: Lint markdown
+        uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
+        with:
+          globs: |
+            **/*.md
+            #target
+            #.git
+
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read MSRV from Cargo.toml
+        id: msrv
+        run: |
+          version="$(python3 -c "import tomllib; d = tomllib.load(open('Cargo.toml', 'rb')); print(d['workspace']['package']['rust-version'])")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - name: Run tests on MSRV
+        run: "cargo test --lib --bins --tests --locked -- --skip performance::"
+
+      - name: Run doc tests on MSRV
+        run: cargo test --doc --locked
