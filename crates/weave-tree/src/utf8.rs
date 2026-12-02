@@ -1,5 +1,7 @@
 //! RFC 3629 UTF-8 unit decoding, local boundary queries, and seam-merge logic (D-01).
 
+use core::ops::Range;
+
 use crate::Unit;
 
 /// Returns `true` if `b` is a UTF-8 continuation byte (`10xxxxxx`).
@@ -13,43 +15,42 @@ pub const fn is_utf8_cont(b: u8) -> bool {
 /// `<= U+10FFFF`) are decoded as `Unit::Char`; everything else yields `Unit::Raw`.
 #[must_use]
 pub fn decode_unit_raw(bytes: &[u8], pos: usize) -> Option<(Unit, usize)> {
-    let b0 = *bytes.get(pos)?;
+    let tail = bytes.get(pos..)?;
+    let b0 = *tail.first()?;
     if b0 < 0x80 {
         return Some((Unit::Char(b0 as char), 1));
     }
-    let window = &bytes[pos..bytes.len().min(pos + 4)];
-    let chunk = window.utf8_chunks().next()?;
-    chunk
-        .valid()
-        .chars()
+    let ch = tail[..tail.len().min(4)]
+        .utf8_chunks()
         .next()
-        .map_or(Some((Unit::Raw(b0), 1)), |ch| {
-            Some((Unit::Char(ch), ch.len_utf8()))
-        })
+        .and_then(|chunk| chunk.valid().chars().next());
+    Some(match ch {
+        Some(ch) => (Unit::Char(ch), ch.len_utf8()),
+        None => (Unit::Raw(b0), 1),
+    })
+}
+
+/// Returns the valid UTF-8 scalar and its range if its interior contains `pos`.
+fn crossing_scalar(bytes: &[u8], pos: usize) -> Option<(Range<usize>, char)> {
+    if !bytes.get(pos).is_some_and(|&b| is_utf8_cont(b)) {
+        return None;
+    }
+    // Only the nearest non-continuation byte can start a scalar spanning `pos`.
+    let start = (pos.saturating_sub(3)..pos)
+        .rev()
+        .find(|&i| !is_utf8_cont(bytes[i]))?;
+    let (Unit::Char(ch), len) = decode_unit_raw(bytes, start)? else {
+        return None;
+    };
+    let end = start + len;
+    (pos < end).then_some((start..end, ch))
 }
 
 /// Returns `true` if `pos` is a valid `Unit` boundary within `slice` (which itself
 /// starts and ends on valid `Unit` boundaries).
 #[must_use]
 pub fn is_boundary_in_slice(slice: &[u8], pos: usize) -> bool {
-    if pos == 0 || pos == slice.len() {
-        return true;
-    }
-    if pos > slice.len() {
-        return false;
-    }
-    if !is_utf8_cont(slice[pos]) {
-        return true;
-    }
-    let max_back = pos.min(3);
-    for d in 1..=max_back {
-        if let Some((Unit::Char(_), len)) = decode_unit_raw(slice, pos - d)
-            && len > d
-        {
-            return false;
-        }
-    }
-    true
+    pos <= slice.len() && crossing_scalar(slice, pos).is_none()
 }
 
 /// Decodes the `Unit` starting at `pos` within `slice`, returning `None` if `pos`
@@ -64,20 +65,14 @@ pub fn decode_in_slice(slice: &[u8], pos: usize) -> Option<(Unit, usize)> {
 
 #[must_use]
 pub fn floor_in_slice(slice: &[u8], pos: usize) -> usize {
-    let mut p = pos.min(slice.len());
-    while p > 0 && !is_boundary_in_slice(slice, p) {
-        p -= 1;
-    }
-    p
+    let p = pos.min(slice.len());
+    crossing_scalar(slice, p).map_or(p, |(r, _)| r.start)
 }
 
 #[must_use]
 pub fn ceil_in_slice(slice: &[u8], pos: usize) -> usize {
-    let mut p = pos.min(slice.len());
-    while p < slice.len() && !is_boundary_in_slice(slice, p) {
-        p += 1;
-    }
-    p
+    let p = pos.min(slice.len());
+    crossing_scalar(slice, p).map_or(p, |(r, _)| r.end)
 }
 
 #[must_use]
@@ -100,190 +95,209 @@ pub fn next_in_slice(slice: &[u8], pos: usize) -> usize {
 
 /// Returns the length (`0..=3`) of an incomplete UTF-8 sequence at the end of `bytes`.
 #[must_use]
-pub const fn trailing_utf8_prefix_len(bytes: &[u8]) -> usize {
-    let len = bytes.len();
-    let mut cont = 0usize;
-    while cont < 3 && cont < len && is_utf8_cont(bytes[len - 1 - cont]) {
-        cont += 1;
-    }
-    if cont == len || cont == 3 {
+pub fn trailing_utf8_prefix_len(bytes: &[u8]) -> usize {
+    let Some(start) = (bytes.len().saturating_sub(3)..bytes.len())
+        .rev()
+        .find(|&i| !is_utf8_cont(bytes[i]))
+    else {
         return 0;
-    }
-    let expected = match bytes[len - 1 - cont] {
-        0xC2..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF4 => 4,
-        _ => return 0,
     };
-    let prefix_len = cont + 1;
-    if prefix_len < expected { prefix_len } else { 0 }
+    let suffix = &bytes[start..];
+    if core::str::from_utf8(suffix).is_err_and(|err| err.error_len().is_none()) {
+        suffix.len()
+    } else {
+        0
+    }
 }
 
-/// Extracts up to 3 trailing `Unit::Raw` bytes at the end of `win` in forward order.
-#[must_use]
-pub fn extract_trailing_raw3(win: &[u8]) -> ([u8; 3], usize) {
-    let mut rev = [0u8; 3];
-    let mut len = 0usize;
-    let mut cur = win.len();
-    while len < 3 && cur > 0 {
-        let prev = prev_in_slice(win, cur);
-        if cur - prev != 1 {
-            break;
-        }
-        match decode_unit_raw(win, prev) {
-            Some((Unit::Raw(b), 1)) => {
-                rev[len] = b;
-                len += 1;
-                cur = prev;
-            }
-            _ => break,
-        }
-    }
-    rev[..len].reverse();
-    (rev, len)
+/// A scalar that crosses one seam. `outside` counts bytes from the original text.
+pub(crate) struct EdgeScalar {
+    ch: char,
+    outside: u8,
 }
 
-/// Extracts up to 3 leading `Unit::Raw` bytes at the start of `win`.
-#[must_use]
-pub fn extract_leading_raw3(win: &[u8]) -> ([u8; 3], usize) {
-    let mut bytes = [0u8; 3];
-    let mut len = 0usize;
-    while len < 3 && len < win.len() {
-        match decode_unit_raw(win, len) {
-            Some((Unit::Raw(b), 1)) => {
-                bytes[len] = b;
-                len += 1;
-            }
-            _ => break,
-        }
+impl EdgeScalar {
+    fn outside(&self) -> usize {
+        usize::from(self.outside)
     }
-    (bytes, len)
+
+    fn inside(&self) -> usize {
+        self.ch.len_utf8() - self.outside()
+    }
 }
 
 /// Result of pre-mutation UTF-8 seam analysis around an edit site (D-01).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SeamMerge {
-    left_merged: [u8; 4],
-    right_merged: [u8; 4],
-    pub(crate) k_left: u8,
-    pub(crate) k_right: u8,
-    pub(crate) abs_insert_left: u8,
-    pub(crate) abs_insert_right: u8,
-    left_merged_len: u8,
-    right_merged_len: u8,
+pub(crate) enum SeamMerge {
+    Separate {
+        left: Option<EdgeScalar>,
+        right: Option<EdgeScalar>,
+    },
+    Across {
+        ch: char,
+        left: u8,
+        right: u8,
+    },
 }
 
 impl SeamMerge {
-    pub(crate) fn left_bytes(&self) -> &[u8] {
-        &self.left_merged[..usize::from(self.left_merged_len)]
+    pub(crate) const NONE: Self = Self::Separate {
+        left: None,
+        right: None,
+    };
+
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(
+            self,
+            Self::Separate {
+                left: None,
+                right: None
+            }
+        )
     }
 
-    pub(crate) fn right_bytes(&self) -> &[u8] {
-        &self.right_merged[..usize::from(self.right_merged_len)]
+    pub(crate) fn original_trim(&self) -> (usize, usize) {
+        match self {
+            Self::Separate { left, right } => (
+                left.as_ref().map_or(0, EdgeScalar::outside),
+                right.as_ref().map_or(0, EdgeScalar::outside),
+            ),
+            Self::Across { left, right, .. } => (usize::from(*left), usize::from(*right)),
+        }
+    }
+
+    pub(crate) fn insert_trim(&self) -> (usize, usize) {
+        match self {
+            Self::Separate { left, right } => (
+                left.as_ref().map_or(0, EdgeScalar::inside),
+                right.as_ref().map_or(0, EdgeScalar::inside),
+            ),
+            // A single scalar consumes the entire insert; emit it on the left only.
+            Self::Across { ch, left, right } => {
+                (ch.len_utf8() - usize::from(*left) - usize::from(*right), 0)
+            }
+        }
+    }
+
+    pub(crate) fn chars(&self) -> (Option<char>, Option<char>) {
+        match self {
+            Self::Separate { left, right } => (
+                left.as_ref().map(|scalar| scalar.ch),
+                right.as_ref().map(|scalar| scalar.ch),
+            ),
+            Self::Across { ch, .. } => (Some(*ch), None),
+        }
     }
 }
 
-/// Computes `k_left`, `k_right`, and merged UTF-8 bytes for an edit seam.
-fn try_assemble_char(parts: &[&[u8]]) -> Option<([u8; 4], u8)> {
-    let total: usize = parts.iter().map(|p| p.len()).sum();
-    let total_u8 = u8::try_from(total).ok().filter(|&n| n <= 4)?;
-    let mut cand = [0u8; 4];
-    let mut offset = 0usize;
-    for part in parts {
-        cand[offset..offset + part.len()].copy_from_slice(part);
-        offset += part.len();
-    }
-    matches!(decode_unit_raw(&cand[..total], 0), Some((Unit::Char(_), len)) if len == total)
-        .then_some((cand, total_u8))
-}
-
-// All slice lengths and counts cast to `u8` below are <= 4, enforced by
-// `try_assemble_char` and `insert_total <= 2`.
+/// Finds the scalars crossing the edit boundaries from the last/first three
+/// bytes of each adjacent segment (or all its bytes if shorter).
+// All counts cast below come from a single UTF-8 scalar and are at most four.
 #[allow(clippy::cast_possible_truncation)]
 #[must_use]
 pub fn compute_seam_merge(
-    left_raw: &[u8],
+    left_tail: &[u8],
     insert_head: &[u8],
-    insert_tail: &[u8],
+    insert_tail: impl FnOnce() -> ([u8; 3], usize),
     insert_total: usize,
-    right_raw: &[u8],
+    right_head: &[u8],
 ) -> SeamMerge {
-    if insert_total <= 2 && !left_raw.is_empty() && !right_raw.is_empty() {
-        for kl in (1..=left_raw.len()).rev() {
-            for kr in (1..=right_raw.len()).rev() {
-                if let Some((cand, len)) = try_assemble_char(&[
-                    &left_raw[left_raw.len() - kl..],
-                    &insert_head[..insert_total],
-                    &right_raw[..kr],
-                ]) {
-                    return SeamMerge {
-                        k_left: kl as u8,
-                        k_right: kr as u8,
-                        abs_insert_left: insert_total as u8,
-                        abs_insert_right: 0,
-                        left_merged: cand,
-                        left_merged_len: len,
-                        right_merged: [0u8; 4],
-                        right_merged_len: 0,
-                    };
-                }
-            }
+    let mut window = [0u8; 8];
+    let left_boundary = left_tail.len();
+    let mut right_boundary = left_boundary + insert_head.len();
+    let mut end = right_boundary;
+    window[..left_boundary].copy_from_slice(left_tail);
+    window[left_boundary..right_boundary].copy_from_slice(insert_head);
+
+    // Only a short insert can be contained in a scalar that crosses both seams.
+    let short_insert = insert_total <= 2;
+    if short_insert {
+        end += right_head.len();
+        window[right_boundary..end].copy_from_slice(right_head);
+    }
+    let left = if let Some((r, ch)) = crossing_scalar(&window[..end], left_boundary) {
+        let outside = (left_boundary - r.start) as u8;
+        if r.end > right_boundary {
+            return SeamMerge::Across {
+                ch,
+                left: outside,
+                right: (r.end - right_boundary) as u8,
+            };
         }
+        Some(EdgeScalar { ch, outside })
+    } else {
+        None
+    };
+
+    if !right_head.first().is_some_and(|&b| is_utf8_cont(b)) {
+        return SeamMerge::Separate { left, right: None };
+    }
+    if !short_insert {
+        let (tail, tail_len) = insert_tail();
+        right_boundary = tail_len;
+        end = right_boundary + right_head.len();
+        window[..right_boundary].copy_from_slice(&tail[..tail_len]);
+        window[right_boundary..end].copy_from_slice(right_head);
+    }
+    let right = crossing_scalar(&window[..end], right_boundary).map(|(r, ch)| EdgeScalar {
+        ch,
+        outside: (r.end - right_boundary) as u8,
+    });
+    SeamMerge::Separate { left, right }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Unit, compute_seam_merge, decode_unit_raw, trailing_utf8_prefix_len};
+
+    #[test]
+    fn decoding_one_unit_ignores_malformed_bytes_after_it() {
+        let bytes = b"\xC3\xA9\xFF";
+        assert_eq!(decode_unit_raw(bytes, 0), Some((Unit::Char('é'), 2)));
+        assert_eq!(decode_unit_raw(bytes, 2), Some((Unit::Raw(0xFF), 1)));
+        assert_eq!(decode_unit_raw(bytes, 3), None);
     }
 
-    let mut k_left = 0u8;
-    let mut abs_insert_left = 0u8;
-    let mut left_merged = [0u8; 4];
-    let mut left_merged_len = 0u8;
-    if !left_raw.is_empty() && insert_total > 0 {
-        'left_search: for kl in 1..=left_raw.len() {
-            let max_ai = insert_head.len().min(4 - kl);
-            for ai in (1..=max_ai).rev() {
-                if let Some((cand, len)) =
-                    try_assemble_char(&[&left_raw[left_raw.len() - kl..], &insert_head[..ai]])
-                {
-                    k_left = kl as u8;
-                    abs_insert_left = ai as u8;
-                    left_merged = cand;
-                    left_merged_len = len;
-                    break 'left_search;
-                }
-            }
-        }
+    #[test]
+    fn short_insert_does_not_read_its_tail() {
+        let seam = compute_seam_merge(
+            b"\xF0",
+            b"\x9F\x98",
+            || panic!("head is the entire insert"),
+            2,
+            b"\x80",
+        );
+        assert_eq!(seam.original_trim(), (1, 1));
+        assert_eq!(seam.insert_trim(), (2, 0));
+        assert_eq!(seam.chars(), (Some('😀'), None));
     }
 
-    let rem_insert = insert_total - usize::from(abs_insert_left);
-    let mut k_right = 0u8;
-    let mut abs_insert_right = 0u8;
-    let mut right_merged = [0u8; 4];
-    let mut right_merged_len = 0u8;
-    if rem_insert > 0 && !right_raw.is_empty() {
-        let avail_tail = insert_tail.len().min(rem_insert);
-        let tail_slice = &insert_tail[insert_tail.len() - avail_tail..];
-        'right_search: for ar in 1..=avail_tail {
-            let max_kr = right_raw.len().min(4 - ar);
-            for kr in (1..=max_kr).rev() {
-                if let Some((cand, len)) =
-                    try_assemble_char(&[&tail_slice[avail_tail - ar..], &right_raw[..kr]])
-                {
-                    k_right = kr as u8;
-                    abs_insert_right = ar as u8;
-                    right_merged = cand;
-                    right_merged_len = len;
-                    break 'right_search;
-                }
-            }
-        }
+    #[test]
+    fn left_only_merge_does_not_read_a_long_insert_tail() {
+        let seam = compute_seam_merge(
+            b"\xC3",
+            b"\xA9ab",
+            || panic!("right seam cannot merge"),
+            3,
+            b"x",
+        );
+        assert_eq!(seam.original_trim(), (1, 0));
+        assert_eq!(seam.insert_trim(), (1, 0));
+        assert_eq!(seam.chars(), (Some('é'), None));
     }
 
-    SeamMerge {
-        left_merged,
-        right_merged,
-        k_left,
-        k_right,
-        abs_insert_left,
-        abs_insert_right,
-        left_merged_len,
-        right_merged_len,
+    #[test]
+    fn trailing_prefix_must_admit_a_valid_completion() {
+        for bytes in [
+            b"\xE0\x80", // Overlong three-byte sequence.
+            b"\xED\xA0", // Surrogate.
+            b"\xF0\x80", // Overlong four-byte sequence.
+            b"\xF4\x90", // Above U+10FFFF.
+            b"\xC3\xA9", // Already complete.
+        ] {
+            assert_eq!(trailing_utf8_prefix_len(bytes), 0);
+        }
+        assert_eq!(trailing_utf8_prefix_len(b"\x80\xC3"), 1);
+        assert_eq!(trailing_utf8_prefix_len(b"\xE0\xA0"), 2);
+        assert_eq!(trailing_utf8_prefix_len(b"\xF4\x8F\xBF"), 3);
     }
 }

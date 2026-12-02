@@ -11,8 +11,6 @@ use format::{
     MAX_RECOVERY_BODY_BYTES, REC_HEADER_PREFIX_LEN, check_body_size, encode_header,
     encoded_body_len, parse_header_prefix, parse_recovery_header,
 };
-#[cfg(test)]
-use format::{MAX_RECOVERY_HEADER_BYTES, REC_MAGIC};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -631,6 +629,7 @@ fn find_latest_recovery_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use format::{MAX_RECOVERY_HEADER_BYTES, REC_MAGIC};
 
     fn find_latest_recovery_with(
         dir: &Path,

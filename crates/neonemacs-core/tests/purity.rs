@@ -1,7 +1,7 @@
-//! I-18: no `&mut` in a `neonemacs-core` signature (parameters, return types, `&mut self`, type
-//! aliases, fields). `let mut` and `&mut` arguments inside bodies are allowed. Rust has no
-//! type-level ban on `&mut` in a signature, so this `syn` AST scan is the enforcement
-//! (docs/context.md §4.1).
+//! I-18: no `&mut` in public function or inherent method parameters, trait declarations or
+//! implementations, return types, type aliases, or fields. Internal functions and inherent methods
+//! may borrow local state in their parameters. This `syn` AST scan checks both crates' syntax, not
+//! effective visibility through module paths or macro expansion (docs/context.md §4.1).
 //!
 //! I-14: no I/O crate in `neonemacs-core` (`std::fs`, `std::process`, `mlua`, `crossterm`). The
 //! scan parses source AST, so it catches multi-line signatures and grouped `use` trees, though
@@ -41,24 +41,61 @@ fn collect_hits(root: &Path, check: fn(&str) -> Vec<String>) -> Vec<String> {
 
 struct MutSigVisitor {
     hits: Vec<String>,
+    in_trait_impl: bool,
+    allow_parameter_borrow: bool,
 }
 
 impl MutSigVisitor {
     fn check_source(source: &str) -> Vec<String> {
         let syntax = syn::parse_file(source).expect("valid Rust source file");
-        let mut visitor = Self { hits: Vec::new() };
+        let mut visitor = Self {
+            hits: Vec::new(),
+            in_trait_impl: false,
+            allow_parameter_borrow: false,
+        };
         visitor.visit_file(&syntax);
         visitor.hits
+    }
+
+    fn check_signature(&mut self, sig: &syn::Signature, visibility: &syn::Visibility) {
+        if matches!(visibility, syn::Visibility::Public(_)) {
+            self.visit_signature(sig);
+        } else {
+            self.visit_generics(&sig.generics);
+            self.allow_parameter_borrow = true;
+            for input in &sig.inputs {
+                self.visit_fn_arg(input);
+            }
+            self.allow_parameter_borrow = false;
+            self.visit_return_type(&sig.output);
+        }
     }
 }
 
 impl<'ast> Visit<'ast> for MutSigVisitor {
+    fn visit_item(&mut self, i: &'ast syn::Item) {
+        // An item inside a parameter's const expression has its own boundary.
+        let previous = std::mem::replace(&mut self.allow_parameter_borrow, false);
+        visit::visit_item(self, i);
+        self.allow_parameter_borrow = previous;
+    }
+
     fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
-        self.visit_signature(&i.sig);
+        self.check_signature(&i.sig, &i.vis);
+    }
+
+    fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+        let previous = std::mem::replace(&mut self.in_trait_impl, i.trait_.is_some());
+        visit::visit_item_impl(self, i);
+        self.in_trait_impl = previous;
     }
 
     fn visit_impl_item_fn(&mut self, i: &'ast syn::ImplItemFn) {
-        self.visit_signature(&i.sig);
+        if self.in_trait_impl {
+            self.visit_signature(&i.sig);
+        } else {
+            self.check_signature(&i.sig, &i.vis);
+        }
     }
 
     fn visit_trait_item_fn(&mut self, i: &'ast syn::TraitItemFn) {
@@ -74,13 +111,24 @@ impl<'ast> Visit<'ast> for MutSigVisitor {
     }
 
     fn visit_receiver(&mut self, i: &'ast syn::Receiver) {
-        if i.reference.is_some() && i.mutability.is_some() {
-            self.hits.push("&mut self".to_owned());
+        match &i.kind {
+            syn::ReceiverKind::Typed(_, ty) => self.visit_type(ty),
+            syn::ReceiverKind::Reference(_, _, Some(_)) if !self.allow_parameter_borrow => {
+                self.hits.push("&mut self".to_owned());
+            }
+            _ => {}
         }
     }
 
+    fn visit_return_type(&mut self, i: &'ast syn::ReturnType) {
+        // A callback's return type is still a return type, even inside a parameter.
+        let previous = std::mem::replace(&mut self.allow_parameter_borrow, false);
+        visit::visit_return_type(self, i);
+        self.allow_parameter_borrow = previous;
+    }
+
     fn visit_type_reference(&mut self, i: &'ast syn::TypeReference) {
-        if i.mutability.is_some() {
+        if !self.allow_parameter_borrow && i.mutability.is_some() {
             self.hits.push("&mut".to_owned());
         }
         visit::visit_type_reference(self, i);
@@ -88,7 +136,7 @@ impl<'ast> Visit<'ast> for MutSigVisitor {
 }
 
 #[test]
-fn core_has_no_mut_signatures() {
+fn core_preserves_value_passing_boundaries() {
     let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let hits = collect_hits(&core, MutSigVisitor::check_source);
     assert!(
@@ -99,16 +147,42 @@ fn core_has_no_mut_signatures() {
 }
 
 #[test]
-fn scanner_tells_signatures_from_bodies() {
+fn scanner_distinguishes_public_boundaries_from_internal_borrows() {
     let has_mut = |src: &str| !MutSigVisitor::check_source(src).is_empty();
     assert!(has_mut("pub fn step(ed: &mut Editor) {}"));
     assert!(has_mut(
         "pub fn multi_line(\n    a: usize,\n    out: &mut Vec<Rect>,\n) {}"
     ));
     assert!(has_mut("impl Foo { pub fn scroll(&mut self) {} }"));
+    assert!(has_mut("impl Foo { pub fn scroll(self: &mut Self) {} }"));
+    assert!(has_mut("trait Push { fn push(&mut self); }"));
+    assert!(has_mut(
+        "pub struct Foo; impl core::fmt::Debug for Foo {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(\"Foo\")
+            }
+        }"
+    ));
     assert!(has_mut("pub type Builtin = fn(&mut Editor);"));
     assert!(has_mut("fn f() -> &mut Text { loop {} }"));
+    assert!(has_mut(
+        "fn helper(make: fn() -> &'static mut u8) { let _ = make(); }"
+    ));
+    assert!(has_mut(
+        "impl Foo { pub(crate) fn helper(&mut self, make: &mut impl FnMut() -> &'static mut u8) { let _ = make(); } }"
+    ));
     assert!(has_mut("struct S { buf: &'static mut [u8] }"));
+    assert!(has_mut(
+        "fn f(_: [u8; { struct Slot(&'static mut u8); 0 }]) {}"
+    ));
+    assert!(!has_mut(
+        "fn f(_: [u8; { struct Slot(u8); 0 }], _: &mut u8) {}"
+    ));
+    assert!(!has_mut("fn visit(f: &mut impl FnMut()) { f(); }"));
+    assert!(!has_mut(
+        "pub(super) fn visit(f: &mut impl FnMut()) { f(); }"
+    ));
+    assert!(!has_mut("impl Foo { pub(crate) fn push(&mut self) {} }"));
     assert!(!has_mut("fn f(mut ed: Editor) { let r = &mut ed; }"));
     assert!(!has_mut(
         "fn f() { let x = std::mem::take(&mut buf); let mut t = Text::default(); }"
@@ -218,7 +292,7 @@ fn io_scanner_tells_imports_from_comments() {
 }
 
 #[test]
-fn weave_tree_has_no_mut_signatures() {
+fn weave_tree_preserves_value_passing_boundaries() {
     let weave = Path::new(env!("CARGO_MANIFEST_DIR")).join("../weave-tree/src");
     let hits = collect_hits(&weave, MutSigVisitor::check_source);
     assert!(

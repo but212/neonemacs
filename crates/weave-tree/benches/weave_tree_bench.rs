@@ -116,18 +116,21 @@ fn bench_weave_tree_core(c: &mut Criterion) {
         b.iter(|| black_box(Doc::from_bytes(black_box(&raw_1mb))));
     });
 
-    group.bench_function(
-        BenchmarkId::new("build_1mb", "streaming_64kb_chunks"),
-        |b| {
+    let utf8_1mb = "가".repeat(raw_1mb.len() / "가".len());
+    for (name, bytes) in [
+        ("streaming_64kb_chunks", raw_1mb.as_slice()),
+        ("streaming_64kb_chunks_split_utf8", utf8_1mb.as_bytes()),
+    ] {
+        group.bench_function(BenchmarkId::new("build_1mb", name), |b| {
             b.iter(|| {
                 let mut builder = WeaveTreeBuilder::new();
-                for chunk in black_box(&raw_1mb).chunks(64 * 1024) {
+                for chunk in black_box(bytes).chunks(64 * 1024) {
                     builder = builder.push_bytes(chunk);
                 }
                 black_box(builder.finish())
             });
-        },
-    );
+        });
+    }
 
     group.bench_function("scan_1mb", |b| {
         b.iter(|| {

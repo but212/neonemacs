@@ -1,0 +1,16 @@
+# AGENTS.md
+
+## Start with Domain Context
+
+Read the relevant sections of [Domain Context](docs/context.md) before surveying the code. Treat it as a living cache of repository knowledge: use it to find the terms, ownership boundaries, lifecycles, decisions, and enforcement points relevant to the task. Then inspect only the code and tests needed to confirm current behavior. If they disagree with the documented contract, identify the mismatch rather than silently treating either as a replacement for the other.
+
+[§5](docs/context.md#5-unified-system-invariants) governs domain contracts and takes precedence over explanatory prose. Follow [§6](docs/context.md#6-recording-design-choices--evolving-context) when an approved change invalidates cached context; update the relevant section in place and keep changed contracts and their enforcement in sync with §5. Use the [Weave Tree specification](docs/weave_tree_spec.md) for tree-specific details, and the [README](README.md) and [CI workflow](.github/workflows/ci.yml) for build and verification procedures.
+
+## Working Laws
+
+- **Scope and precedence.** These rules apply across the workspace. Follow explicit user intent within system safety boundaries; repository contracts take precedence over general conventions. Ask before editing only if ambiguity changes behavior or blocks progress. Otherwise use a reasonable default. Read-only work makes no changes.
+- **Minimal change.** Modify only what the request requires. Remove only symbols made unused by the change. Preserve both sides' behavior and contracts when resolving conflicts, and leave unrelated work intact. Never weaken safeguards, security boundaries, or existing regression tests.
+- **Structural soundness.** Parse and validate untrusted input once at its domain boundary. Model invariants before adding optimizations, caches, or compatibility hooks. Make invalid states unrepresentable with types and schemas; follow existing patterns without speculative abstractions.
+- **Approval gates.** Track multi-step work in a session plan artifact or `.plans/YYYY-MM-DD/<name>.md` across sessions. Wait for explicit user approval before executing a persistent plan or breaking an existing contract. Touch lockfiles, generated assets, schemas, or migrations only on explicit request. The same applies to staging, committing, pushing, resetting, discarding or cleaning changes, and running destructive commands.
+- **Empirical verification.** For logic changes, write a deterministic failing test, make the minimal change, and verify that it passes. Test observable contracts, transitions, and edge cases, not phrasing or formatting. Run the narrowest repository-native check first: select the affected Cargo package and test target or name, then use the relevant README and CI checks. For Unix-only recovery tests on Windows, follow the [README's Docker procedure](README.md#windows에서-docker로-linux-테스트-실행).
+- **Evidence and handoff.** Audit the final diff for leaked secrets, unintended untracked files, debug output, and incidental whitespace. Report defects only with a reproducible counterexample or definitive static evidence. Lead with the change and actual verification results; mark unrun checks and untested branches or failure paths as `Unverified` and state why.

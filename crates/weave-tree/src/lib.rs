@@ -18,9 +18,8 @@ use self::tree::{
     try_insert_in_place, visit_slices,
 };
 use self::utf8::{
-    ceil_in_slice, compute_seam_merge, decode_in_slice, decode_unit_raw, extract_leading_raw3,
-    extract_trailing_raw3, floor_in_slice, is_boundary_in_slice, next_in_slice, prev_in_slice,
-    trailing_utf8_prefix_len,
+    SeamMerge, ceil_in_slice, compute_seam_merge, decode_in_slice, decode_unit_raw, floor_in_slice,
+    is_boundary_in_slice, is_utf8_cont, next_in_slice, prev_in_slice, trailing_utf8_prefix_len,
 };
 
 pub const CHUNK_CAP: usize = 4096;
@@ -104,7 +103,7 @@ impl InsertSource<'_> {
                 } else {
                     (0, total.min(3))
                 };
-                (d.read_small_range::<3>(start..end), end - start)
+                (d.read_range3(start..end), end - start)
             }
         }
     }
@@ -177,8 +176,8 @@ impl WeaveTreeBuilder {
             let space = MAX_SLICE_BYTES - self.pending.len();
             let take = bytes.len().min(space);
             let flush = take == space;
-            // With four input bytes, any incomplete suffix starts in `bytes`. Leave it
-            // there so a flush can empty `pending` and resume direct slicing.
+            // An incomplete suffix is at most three bytes. Leave it in the input
+            // when possible so flushing empties pending and direct slicing resumes.
             let cut = if flush && take >= 4 {
                 take - trailing_utf8_prefix_len(&bytes[..take])
             } else {
@@ -300,68 +299,71 @@ impl WeaveTree {
             ));
         }
 
-        let (left_raw, left_raw_len) = self.trailing_raw_bytes3(offset);
-        let (right_raw, right_raw_len) = self.leading_raw_bytes3(end);
-        let (insert_head, insert_head_len) = insert.edge_bytes3(false);
-        let (insert_tail, insert_tail_len) = insert.edge_bytes3(true);
-        let seam = compute_seam_merge(
-            &left_raw[..left_raw_len],
-            &insert_head[..insert_head_len],
-            &insert_tail[..insert_tail_len],
-            insert_len,
-            &right_raw[..right_raw_len],
-        );
+        let seam = self.edit_seam(offset, end, &insert);
 
         let mut tree = self;
         if delete_len == 0
-            && seam.k_left == 0
-            && seam.k_right == 0
-            && seam.abs_insert_left == 0
-            && seam.abs_insert_right == 0
+            && seam.is_empty()
             && let InsertSource::Bytes(bytes) = insert
             && bytes.len() <= 1024
-            && let Some(root) = tree.root.take()
+            && let Some(root) = tree.root.as_mut()
+            && try_insert_in_place(root, offset, bytes)
         {
-            match try_insert_in_place(root, offset, bytes) {
-                Ok(updated_root) => {
-                    return Ok((
-                        Self {
-                            root: Some(updated_root),
-                        },
-                        Replace {
-                            offset,
-                            delete_len: insert_len,
-                            insert: Self::default(),
-                        },
-                    ));
-                }
-                Err(orig_root) => tree.root = Some(orig_root),
-            }
+            return Ok((
+                tree,
+                Replace {
+                    offset,
+                    delete_len: insert_len,
+                    insert: Self::default(),
+                },
+            ));
         } else if delete_len > 0
             && delete_len <= 1024
             && insert_len == 0
-            && seam.k_left == 0
-            && seam.k_right == 0
-            && let Some(root) = tree.root.take()
+            && seam.is_empty()
+            && let Some(root) = tree.root.as_mut()
+            && let Some(deleted) = try_delete_in_place(root, offset, delete_len)
         {
-            match try_delete_in_place(root, offset, delete_len) {
-                Ok((updated_root, deleted)) => {
-                    return Ok((
-                        Self {
-                            root: Some(updated_root),
-                        },
-                        Replace {
-                            offset,
-                            delete_len: 0,
-                            insert: Self::from_bytes(&deleted),
-                        },
-                    ));
-                }
-                Err(orig_root) => tree.root = Some(orig_root),
-            }
+            return Ok((
+                tree,
+                Replace {
+                    offset,
+                    delete_len: 0,
+                    insert: Self {
+                        root: Some(deleted),
+                    },
+                },
+            ));
         }
 
         Ok(tree.apply_cow(offset, delete_len, insert, seam))
+    }
+
+    fn edit_seam(&self, offset: usize, end: usize, insert: &InsertSource<'_>) -> SeamMerge {
+        let right_len = (self.total_bytes() - end).min(3);
+        let right_head = self.read_range3(end..end + right_len);
+        let (insert_head, insert_head_len) = insert.edge_bytes3(false);
+        let right_head = &right_head[..right_len];
+        let insert_head = &insert_head[..insert_head_len];
+
+        // With no insert, there is only one seam: left tail against right head.
+        let right_can_merge = right_head.first().is_some_and(|&b| is_utf8_cont(b));
+        let left_can_merge = insert_head
+            .first()
+            .map_or(right_can_merge, |&b| is_utf8_cont(b));
+        if !left_can_merge && !right_can_merge {
+            return SeamMerge::NONE;
+        }
+
+        let left_len = if left_can_merge { offset.min(3) } else { 0 };
+        let left_tail = self.read_range3(offset - left_len..offset);
+        compute_seam_merge(
+            &left_tail[..left_len],
+            insert_head,
+            || insert.edge_bytes3(true),
+            insert.len(),
+            right_head,
+        )
     }
 
     fn apply_cow(
@@ -369,57 +371,45 @@ impl WeaveTree {
         offset: usize,
         delete_len: usize,
         insert: InsertSource<'_>,
-        seam: self::utf8::SeamMerge,
+        seam: SeamMerge,
     ) -> (Self, Replace) {
         let insert_len = insert.len();
-        let k_left = usize::from(seam.k_left);
-        let k_right = usize::from(seam.k_right);
-
-        let (left_root, rest) = split_at(self.root, offset - k_left);
-        let (k_left_root, rest) = if k_left > 0 {
-            split_at(rest, k_left)
-        } else {
-            (None, rest)
-        };
-        let (deleted_root, rest) = if delete_len > 0 {
+        let (k_left, k_right) = seam.original_trim();
+        let start = offset - k_left;
+        let (left_root, rest) = split_at(self.root, start);
+        let (inverse_insert, right_root) = if seam.is_empty() {
             split_at(rest, delete_len)
         } else {
-            (None, rest)
-        };
-        let (k_right_root, right_root) = if k_right > 0 {
-            split_at(rest, k_right)
-        } else {
-            (None, rest)
+            // Joining can copy small fragments from different backings. Contiguous
+            // ranges of the same backing still share it.
+            let (left_seam, rest) = split_at(rest, k_left);
+            let (deleted, rest) = split_at(rest, delete_len);
+            let (right_seam, right_root) = split_at(rest, k_right);
+            (join(left_seam, join(deleted, right_seam)), right_root)
         };
 
-        let left_seam_root = Self::from_bytes(seam.left_bytes()).root;
-        let right_seam_root = Self::from_bytes(seam.right_bytes()).root;
-        let trimmed_insert = insert.into_trimmed_root(
-            usize::from(seam.abs_insert_left),
-            usize::from(seam.abs_insert_right),
-        );
+        let scalar_root = |ch: Option<char>| {
+            ch.and_then(|ch| Self::from_bytes(ch.encode_utf8(&mut [0; 4]).as_bytes()).root)
+        };
+        let (left_char, right_char) = seam.chars();
+        let left_seam_root = scalar_root(left_char);
+        let right_seam_root = scalar_root(right_char);
+        let (trim_left, trim_right) = seam.insert_trim();
+        let trimmed_insert = insert.into_trimmed_root(trim_left, trim_right);
         let mid_root = join(left_seam_root, join(trimmed_insert, right_seam_root));
 
-        let next_root = join(left_root, join(mid_root, right_root));
-        let next_doc = Self { root: next_root };
-
-        let inv = if k_left == 0 && k_right == 0 {
+        (
+            Self {
+                root: join(left_root, join(mid_root, right_root)),
+            },
             Replace {
-                offset,
-                delete_len: insert_len,
-                insert: Self { root: deleted_root },
-            }
-        } else {
-            Replace {
-                offset: offset - k_left,
+                offset: start,
                 delete_len: insert_len + k_left + k_right,
                 insert: Self {
-                    root: join(k_left_root, join(deleted_root, k_right_root)),
+                    root: inverse_insert,
                 },
-            }
-        };
-
-        (next_doc, inv)
+            },
+        )
     }
 
     pub(crate) fn validate_range(&self, range: &Range<usize>) -> Result<(), DocError> {
@@ -436,7 +426,7 @@ impl WeaveTree {
                 offset: range.start,
             });
         }
-        if !self.is_boundary(range.end) {
+        if range.start != range.end && !self.is_boundary(range.end) {
             return Err(DocError::InvalidBoundary { offset: range.end });
         }
         Ok(())
@@ -591,7 +581,7 @@ impl WeaveTree {
     fn for_each_slice_dir<const REV: bool, B>(
         &self,
         range: Range<usize>,
-        f: impl FnMut(&[u8]) -> ControlFlow<B>,
+        mut f: impl FnMut(&[u8]) -> ControlFlow<B>,
     ) -> Result<ControlFlow<B>, DocError> {
         self.validate_range(&range)?;
         if range.start == range.end {
@@ -600,8 +590,7 @@ impl WeaveTree {
         let Some(root) = &self.root else {
             return Ok(ControlFlow::Continue(()));
         };
-        let (flow, _) = visit_slices::<REV, B, _>(root, 0, &range, f);
-        Ok(flow)
+        Ok(visit_slices::<REV, B, _>(root, 0, &range, &mut f))
     }
 
     #[must_use]
@@ -696,35 +685,16 @@ impl WeaveTree {
         locate_slice_bytes(root, offset)
     }
 
-    fn trailing_raw_bytes3(&self, offset: usize) -> ([u8; 3], usize) {
-        let win_start = offset.saturating_sub(6);
-        let win_len = offset - win_start;
-        let buf = self.read_small_range::<6>(win_start..offset);
-        extract_trailing_raw3(&buf[..win_len])
-    }
-
-    fn leading_raw_bytes3(&self, offset: usize) -> ([u8; 3], usize) {
-        let win_end = offset.saturating_add(6).min(self.total_bytes());
-        let win_len = win_end.saturating_sub(offset);
-        let buf = self.read_small_range::<6>(offset..win_end);
-        extract_leading_raw3(&buf[..win_len])
-    }
-
-    fn read_small_range<const N: usize>(&self, range: Range<usize>) -> [u8; N] {
-        let mut out = [0u8; N];
+    fn read_range3(&self, range: Range<usize>) -> [u8; 3] {
+        let mut out = [0u8; 3];
         let mut written = 0usize;
-        if range.start < range.end
+        if !range.is_empty()
             && let Some(root) = &self.root
         {
-            let _ = visit_slices::<false, _, _>(root, 0, &range, |chunk: &[u8]| {
-                let take = chunk.len().min(N - written);
-                out[written..written + take].copy_from_slice(&chunk[..take]);
-                written += take;
-                if written >= N {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
+            let _ = visit_slices::<false, _, _>(root, 0, &range, &mut |chunk: &[u8]| {
+                out[written..written + chunk.len()].copy_from_slice(chunk);
+                written += chunk.len();
+                ControlFlow::<()>::Continue(())
             });
         }
         out
@@ -740,7 +710,7 @@ impl WeaveTree {
         assert!(depth >= 1);
         let mut prev_tail = [0u8; 3];
         let mut prev_tail_len = 0usize;
-        let _ = visit_slices::<false, _, _>(root, 0, &(0..root.bytes()), |chunk: &[u8]| {
+        let _ = visit_slices::<false, _, _>(root, 0, &(0..root.bytes()), &mut |chunk: &[u8]| {
             if prev_tail_len > 0 {
                 let mut seam = [0u8; 6];
                 let head_len = chunk.len().min(3);
@@ -801,7 +771,7 @@ mod tests {
         assert_eq!(builder.pending.len(), 1);
 
         let builder = builder.push_bytes(second);
-        assert_eq!(builder.pending, [] as [u8; 0]);
+        assert!(builder.pending.is_empty());
         let tree = builder.finish();
         tree.assert_invariants();
         assert_eq!(tree, WeaveTree::from_bytes(text.as_bytes()));

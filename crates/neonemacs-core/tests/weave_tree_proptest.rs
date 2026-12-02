@@ -204,9 +204,8 @@ fn seam_merge_3way_and_independent_2way_and_undo() {
 }
 
 #[test]
-fn multi_level_tree_height_3_and_split_join() {
-    // Force > 32 * 32 slices using > 1024 * MAX_SLICE_BYTES? No, build via small alternating
-    // inserts or > 33 * MAX_SLICE_BYTES (~540 KB) for height 2, and test split/join across it.
+fn multi_leaf_edit_and_undo() {
+    // Forty full slices require more than one leaf.
     let big = vec![b'a'; MAX_SLICE_BYTES * 40];
     let doc = Doc::from_bytes(&big);
     assert_eq!(doc.total_bytes(), big.len());
@@ -350,22 +349,22 @@ proptest! {
 
     #[test]
     fn prop_apply_with_tree_insert_and_asymmetric_splits(
-        left_chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..32), 1..40),
-        right_chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..32), 1..40),
+        left_chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..32), 33..40),
+        right_chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..32), 1..16),
         split_ratio in 0usize..100,
     ) {
-        // Build two multi-leaf trees incrementally via apply(Replace) so tree has varied structure.
+        // Each insertion exceeds CHUNK_CAP, preventing adjacent inserts from coalescing.
         let mut d1 = Doc::default();
         for c in &left_chunks {
             let pos = d1.total_bytes();
-            let ins = Doc::from_bytes(c);
+            let ins = Doc::from_bytes(&c.repeat(weave_tree::CHUNK_CAP / c.len() + 1));
             let (next, _) = d1.apply(Replace { offset: pos, delete_len: 0, insert: ins }).expect("append");
             d1 = next;
         }
         let mut d2 = Doc::default();
         for c in &right_chunks {
             let pos = d2.total_bytes();
-            let ins = Doc::from_bytes(c);
+            let ins = Doc::from_bytes(&c.repeat(weave_tree::CHUNK_CAP / c.len() + 1));
             let (next, _) = d2.apply(Replace { offset: pos, delete_len: 0, insert: ins }).expect("append");
             d2 = next;
         }

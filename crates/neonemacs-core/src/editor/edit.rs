@@ -530,6 +530,31 @@ mod tests {
     }
 
     #[test]
+    fn undo_limit_keeps_large_inverse_with_a_coalesced_seam() {
+        let slice_len = weave_tree::MAX_SLICE_BYTES;
+        let mut right = vec![b'x'; slice_len];
+        right[0] = 0xA9;
+        let original = crate::DocBuilder::new()
+            .push_bytes(&vec![b'x'; slice_len + 1])
+            .push_bytes(&right)
+            .finish();
+        let edit = Edit::replace(
+            slice_len - weave_tree::CHUNK_CAP,
+            weave_tree::CHUNK_CAP + 1,
+            Doc::from_bytes(&[0xC3]),
+        );
+        let ed = editor_with("")
+            .set_config(config_with_undo_limit(20 * 1024))
+            .with_current_buffer(|b| b.with_text(original.clone()))
+            .apply(edit)
+            .0
+            .boundary();
+        assert_eq!(ed.buffer().undo().groups().len(), 1);
+        let (ed, _) = ed.undo(Vec::new());
+        assert_eq!(ed.buffer().text(), &original);
+    }
+
+    #[test]
     fn undo_limit_evicts_replacements_that_retain_a_full_slice_each() {
         let ed = editor_with(&"a".repeat(1024)).set_config(config_with_undo_limit(2048));
         let ed = [b"b", b"c", b"d"].into_iter().fold(ed, |ed, byte| {
