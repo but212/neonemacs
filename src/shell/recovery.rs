@@ -55,13 +55,13 @@ fn open_recovery_directory(dir: &Path, migrate_legacy: bool) -> io::Result<Dir> 
     let entry: PathBuf = dir.components().collect();
     #[cfg(unix)]
     {
-        use nix::libc::{O_DIRECTORY, O_NOFOLLOW};
-        use nix::unistd::geteuid;
+        use rustix::fs::OFlags;
+        use rustix::process::geteuid;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
         let directory = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+            .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits() as i32)
             .open(entry)?;
         let meta = directory.metadata()?;
         let mode = meta.permissions().mode();
@@ -327,12 +327,15 @@ fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        let Ok(raw) = i32::try_from(pid) else {
+        let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        else {
             return false;
         };
         matches!(
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None),
-            Ok(()) | Err(nix::errno::Errno::EPERM)
+            rustix::process::test_kill_process(pid),
+            Ok(()) | Err(rustix::io::Errno::PERM)
         )
     }
     #[cfg(windows)]
@@ -551,7 +554,7 @@ fn open_snapshot(dir: &Dir, name: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NONBLOCK);
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
     dir.open_with(name, &options)
 }

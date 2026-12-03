@@ -2,6 +2,7 @@
 
 use crate::core::{Doc, Eol, encode_doc_eol};
 use cap_fs_ext::MetadataExt;
+#[cfg(not(target_os = "linux"))]
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use std::fs::{File, Permissions};
@@ -10,6 +11,25 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static UNIQUE_NAME_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Opens a parent directory handle, using `O_PATH | O_DIRECTORY | O_CLOEXEC` on Linux so
+/// `musl` targets do not hit `cap_std::fs::Dir::open_ambient_dir` failures.
+fn open_ambient_dir(path: &Path) -> io::Result<Dir> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let fd = open(
+            path,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(Dir::from_std_file(File::from(fd)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Dir::open_ambient_dir(path, ambient_authority())
+    }
+}
 
 pub(crate) fn non_empty_parent(path: &Path) -> Option<&Path> {
     path.parent().map(|p| {
@@ -60,7 +80,7 @@ pub(crate) fn persist_with(
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target directory is missing"))?;
-    let directory = Dir::open_ambient_dir(parent, ambient_authority())?;
+    let directory = open_ambient_dir(parent)?;
     persist(
         &directory,
         Path::new(name),
@@ -73,7 +93,7 @@ pub(crate) fn persist_with(
 }
 
 fn check_visited_parent(path: &Path, expected: [u64; 2]) -> io::Result<()> {
-    let dir = Dir::open_ambient_dir(path, ambient_authority())?;
+    let dir = open_ambient_dir(path)?;
     if dir_id(&dir)? != expected {
         return Err(io::Error::other("save directory changed"));
     }
@@ -236,7 +256,7 @@ mod tests {
         fs::create_dir(&original).unwrap();
         let path = original.join("note.txt");
         fs::write(&path, b"old").unwrap();
-        let parent = Dir::open_ambient_dir(&original, ambient_authority()).unwrap();
+        let parent = open_ambient_dir(&original).unwrap();
         fs::rename(&original, &moved).unwrap();
         fs::create_dir(&original).unwrap();
         fs::write(&path, b"other").unwrap();
@@ -276,7 +296,7 @@ mod tests {
     #[test]
     fn persist_with_header_writes_prefix_before_body() {
         let dir = tempfile::tempdir().unwrap();
-        let parent = Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap();
+        let parent = open_ambient_dir(dir.path()).unwrap();
         let name = Path::new("rec.bin");
         let doc = Doc::from_bytes(b"line1\nline2");
 
