@@ -147,12 +147,15 @@ pub fn step(ed: Editor, event: Event) -> (Editor, Effects) {
             path,
             state,
         } => commands::disk_checked(ed, target, path, state, fx),
-        Event::Written { id, path, result } => commands::written(ed, id, path, result, fx),
+        Event::Written { id, path, result } => (commands::written(ed, id, path, result), fx),
         Event::FileRead {
             target,
             path,
             result,
-        } => commands::file_read(ed, target, path, result, fx),
+        } => {
+            let (ed, effect) = commands::file_read(ed, target, path, result);
+            (ed, effect.into_iter().collect())
+        }
         Event::RecoveryProbed { id, result } => (commands::recovery_probed(ed, id, result), fx),
         Event::RecoveryCleanupFailed(error) => (ed.append_message(error), fx),
         Event::ShellDone(result) => (commands::shell_done(ed, result), fx),

@@ -118,11 +118,9 @@ impl EolStreamDecoder {
             return Ok(self);
         }
 
-        let chunk_lf = memchr_iter(b'\n', body).count();
-        self.lf += chunk_lf;
-        let chunk_crlf = memchr_iter(b'\r', body)
-            .filter(|&i| body.get(i + 1) == Some(&b'\n'))
-            .count();
+        self.lf += memchr_iter(b'\n', body).count();
+        let crlf = || memchr_iter(b'\r', body).filter(|&i| body.get(i + 1) == Some(&b'\n'));
+        let chunk_crlf = crlf().count();
         self.crlf += chunk_crlf;
 
         if chunk_crlf == 0 {
@@ -135,11 +133,9 @@ impl EolStreamDecoder {
             .try_reserve_exact(body.len() - chunk_crlf)
             .map_err(|_| AllocError)?;
         let mut last = 0;
-        for i in memchr_iter(b'\r', body) {
-            if body.get(i + 1) == Some(&b'\n') {
-                normalized.extend_from_slice(&body[last..i]);
-                last = i + 1;
-            }
+        for i in crlf() {
+            normalized.extend_from_slice(&body[last..i]);
+            last = i + 1;
         }
         normalized.extend_from_slice(&body[last..]);
         self.builder = self.builder.try_push_bytes(&normalized)?;
@@ -238,6 +234,30 @@ mod tests {
         let (doc, eol) = dec.try_finish().unwrap();
         assert_eq!(eol, Some(Eol::Crlf));
         assert_eq!(doc, Doc::from_bytes(b"a\nb\rc\r"));
+    }
+
+    #[test]
+    fn mixed_endings_decode_identically_across_all_chunk_splits() {
+        let raw = b"a\r\r\nb\nc\r\n\r";
+        let expected = Doc::from_bytes(b"a\r\nb\nc\n\r");
+        for cuts in 0..(1 << (raw.len() - 1)) {
+            let mut decoder = EolStreamDecoder::new();
+            let mut start = 0;
+            for end in 1..raw.len() {
+                if cuts & (1 << (end - 1)) != 0 {
+                    decoder = decoder.try_push_chunk(&raw[start..end]).unwrap();
+                    decoder = decoder.try_push_chunk(b"").unwrap();
+                    start = end;
+                }
+            }
+            let (doc, eol) = decoder
+                .try_push_chunk(&raw[start..])
+                .unwrap()
+                .try_finish()
+                .unwrap();
+            assert_eq!(eol, Some(Eol::Crlf), "cuts={cuts:b}");
+            assert_eq!(doc, expected, "cuts={cuts:b}");
+        }
     }
 
     #[test]

@@ -136,7 +136,11 @@ pub fn run_named(ed: Editor, name: &str, mut fx: Effects) -> (Editor, Effects) {
         ed
     };
     if let Some(run) = commands::find(name) {
-        command(ed, fx, run)
+        command(ed, fx, |ed, mut fx| {
+            let (ed, effect) = run(ed);
+            fx.extend(effect);
+            (ed, fx)
+        })
     } else {
         let ed = ed.begin_command();
         fx.push(Effect::RunLua {

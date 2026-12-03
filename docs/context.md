@@ -18,7 +18,7 @@ The system partitions strictly into a pure functional core and an imperative she
   - `#![no_std]` + `alloc` pure state transition machine: `step(Editor, Event) -> (Editor, Effects)`.
   - Zero `std` / I/O dependencies (I-14): never imports `std`, `mlua`, `crossterm`, `std::fs`, or `std::process`.
   - Public APIs pass state by value (`Editor -> Editor`, `Buffer -> Buffer`, `WindowManager -> WindowManager`). I-18 permits internal helper parameters to borrow local state mutably, without returning or storing mutable references.
-  - Built-in command dispatch: `BUILTINS` function-pointer table `fn(Editor, Effects) -> (Editor, Effects)`.
+  - Built-in command dispatch: `BUILTINS` function-pointer table `fn(Editor) -> (Editor, Option<Effect>)` (I-67).
   - Module privacy: `lib.rs` curates the re-export surface (`effect`, `render`, and `width` are `pub mod`); internal modules (`editor/`, `commands/`, `dispatch.rs`) remain private.
 - **Shell (`src/shell`)**:
   - Holds `Editor` in `RefCell<Option<Editor>>` during effect execution and Lua API calls. A transition takes the editor out and puts the returned editor back before running any effects (I-21).
@@ -91,7 +91,7 @@ The system partitions strictly into a pure functional core and an imperative she
 ### 2.4 Keys, Input, and Modal Interaction
 
 - **Two-Tier Input Architecture**: The keyboard dispatch partitions into an immutable *Survival Set* compiled directly into core dispatch (`Keymap::survival()`) to guarantee fundamental buffer operations, navigation, and file persistence in headless or unconfigured states, and an *Extended Dispatch Layer* loaded via bundled and user-configured Lua keymaps.
-- **Unified Command Model**: Built-in commands (`fn(Editor, Effects) -> (Editor, Effects)`) operate strictly through pure functional state transitions. Every command—whether managing window partitions (`split-window-below`, `split-window-right`, `delete-other-windows`, `other-window`), buffer lifecycles (`switch-to-buffer`, `kill-buffer`), cursor travel, region killing, or persistence—shares this uniform contract without hidden side-effects.
+- **Unified Command Model (I-67)**: A built-in invocation returns the next editor and at most one new effect, without receiving any pending effects. Dispatch appends the new effect, if any, after those already pending. Follow-up prompt keys and host events are separate transitions.
 - **Modal State Transitions & Invariant Totality**: Interactive workflows requiring user confirmation or arguments (disk conflict resolution, file overwrite checks, buffer termination, unsaved exit, and query-replace) construct explicit modal objects on `Editor::mode`. All modal prompts enforce total input resolution (I-46): every key event either deterministically mutates state or explains the rejection in the echo area, eliminating silent input drops or ambiguous prompt locks.
 - **Internationalized Input Translation (`KeyAliases`, I-48)**: Character-to-ASCII translation mapping designed for non-Latin input layouts (e.g. Korean 2-set). Aliases dynamically resolve non-ASCII graphemes into ASCII commands exclusively for modal prompt answers and prefix/modifier lookups when exact matching fails, while strictly bypassing self-insert, prompt input, and search queries to preserve text entry fidelity.
 - **Prefix Sequence State Machine**: Multi-key sequences (`C-x`, `Esc`) transition interaction state into pending prefix modes, reflecting the pending sequence dynamically in the echo area (I-47). The panic room contract intercepts cancellation keys (`C-g`, `Esc`) prior to keymap resolution (I-53), guaranteeing unconditional sequence abortion.
@@ -131,7 +131,7 @@ The system partitions strictly into a pure functional core and an imperative she
 ### 3.3 Interactive Search & Transactional Replacement
 
 - **Incremental Match Projection**: Incremental search dynamically maintains match coordinates across the text model, projecting highlighted matches on the selected window (I-47).
-- **Transactional Replacement**: Query replacement operates as an atomic multi-step interactive transaction. Modality enforces total key resolution (I-46) across confirmation, rejection, batch substitution, and cancellation. The entire session compiles into a single undo group, enabling single-stroke reversibility. Read-only buffers strictly reject interactive mutation (I-06).
+- **Grouped Replacement**: Query replacement applies each accepted match immediately. Stopping the session leaves completed replacements in place and closes their single undo group, which can be reverted in one step if retained within the undo budget (I-35). Modality enforces total key resolution (I-46), and read-only buffers reject replacement (I-06).
 
 ### 3.4 Asynchronous Background Execution
 
@@ -250,6 +250,7 @@ This table consolidates all operational and structural invariants governing `neo
 | **I-64** | Idle backup triggers only clone `Doc` ($O(1)$ CoW) and enqueue into a coalescing queue without blocking the main loop on disk I/O. A failed write of the still-current snapshot is retried while idle, no sooner than the configured idle delay (minimum one second); repeated failures of the same snapshot do not repeat the notice. | Runtime (`ShellSession`, `RecoveryWorker`) |
 | **I-65** | Clean buffers (`!modified`) and killed buffers (`kill-buffer`) have their `.rec` artifacts removed; normal exit cleans all `.rec` files for the current `pid`. | Runtime (`ShellSession::sync_clean_and_killed_buffers`, `drain_and_stop`) |
 | **I-66** | Every `.rec` file is written atomically (`tmp` + `sync_data` + `rename`). Recovery reads and writes share a 1 GiB encoded-body limit, independent of `max-file-size`. Backup workers and restore probes reject symlinked recovery directories, require a private, user-owned directory on Unix, and perform I/O relative to the opened directory handle. Workers check that the configured path still names the held directory before and after writing. Probes only accept regular, non-symlink snapshots. Cleanup after confirmation checks the directory and snapshot identities recorded by the probe, then moves each candidate into a private staging directory and verifies it again before unlinking. A mismatched staged entry is preserved and its location is reported. Backup write failures, unreadable bodies in the newest matching snapshot, and cleanup failures are reported. | Boundary (`src/shell/recovery.rs`, `registore::persist_with_header_in`) |
+| **I-67** | A built-in handler receives only the editor and returns the editor and at most one new effect. Dispatch appends that effect without changing pending effects or their order. | Type (`commands::BuiltinFn`) + Runtime (`dispatch::run_named`) + dispatch order test |
 
 ### 5.1 Weave Tree Data Structure Invariants (`D-01`..`D-05`)
 

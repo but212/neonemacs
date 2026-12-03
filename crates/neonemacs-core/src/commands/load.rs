@@ -39,51 +39,50 @@ pub fn find_file(ed: Editor, input: &str, fx: Effects) -> (Editor, Effects) {
     request_open(ed, path, None, true, fx)
 }
 
-pub fn revert_buffer(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn revert_buffer(ed: Editor) -> (Editor, Option<Effect>) {
     let id = ed.window().buffer;
     if ed.buffer().file_path().is_none() {
-        return (ed.set_message("Buffer has no file to revert to"), fx);
+        return (ed.set_message("Buffer has no file to revert to"), None);
     }
     if ed.buffer().modified() {
         let ed = ed.confirm(
             Confirm::RevertModified(id),
             "Discard changes and revert? (y or n)",
         );
-        (ed, fx)
+        (ed, None)
     } else {
-        revert_now(ed, id, fx)
+        revert_now(ed, id)
     }
 }
 
 /// Asks the shell to read the file again. The result comes back as `FileRead` (C-12).
-pub fn revert_now(ed: Editor, id: BufferId, mut fx: Effects) -> (Editor, Effects) {
+pub fn revert_now(ed: Editor, id: BufferId) -> (Editor, Option<Effect>) {
     let Some(path) = ed.buffer_by_id(id).backing().resolved_path().cloned() else {
-        return (ed.set_message("Buffer has no file to revert to"), fx);
+        return (ed.set_message("Buffer has no file to revert to"), None);
     };
-    fx.push(Effect::ReadFile {
+    let effect = Effect::ReadFile {
         target: ReadTarget::Revert(id),
         path,
         max_size: ed.config().max_file_size(),
-    });
-    (ed, fx)
+    };
+    (ed, Some(effect))
 }
 
 /// Applies the result of a file read: a new buffer for `Open`, a reload for `Revert` (C-11, C-12).
 /// A file over `max-file-size` is refused: `Open` makes no buffer, `Revert` keeps the buffer
-/// unchanged (I-04).
+/// unchanged (I-04). Only a new buffer triggers a recovery probe.
 pub fn file_read(
     ed: Editor,
     target: ReadTarget,
     path: FilePath,
     result: Result<ReadOutcome, String>,
-    mut fx: Effects,
-) -> (Editor, Effects) {
+) -> (Editor, Option<Effect>) {
     let default_eol = ed.config().default_eol();
     if let ReadTarget::Open { show, .. } = target
         && let Some(id) = ed.buffers().find_by_path(path.as_str()).map(Buffer::id)
     {
         // A read response can arrive after another open of the same path (I-37).
-        return (if show { switch_to(ed, id) } else { ed }, fx);
+        return (if show { switch_to(ed, id) } else { ed }, None);
     }
     let (doc, disk, eol) = match result {
         Ok(ReadOutcome::Loaded { doc, disk, eol }) => (doc, disk, eol.unwrap_or(default_eol)),
@@ -92,20 +91,20 @@ pub fn file_read(
         }
         Ok(ReadOutcome::Missing) => {
             let ed = ed.set_message(format!("Revert failed: {} does not exist", path.as_str()));
-            return (ed, fx);
+            return (ed, None);
         }
         Ok(ReadOutcome::TooLarge { len, max_size }) => {
             let ed = ed.set_message(format!(
                 "File too large: {len} bytes (max-file-size {max_size})"
             ));
-            return (ed, fx);
+            return (ed, None);
         }
         Err(e) => {
             let message = match target {
                 ReadTarget::Open { .. } => format!("Cannot open {}: {e}", path.as_str()),
                 ReadTarget::Revert(_) => format!("Revert failed: {e}"),
             };
-            return (ed.set_message(message), fx);
+            return (ed.set_message(message), None);
         }
     };
     match target {
@@ -120,8 +119,7 @@ pub fn file_read(
             if show {
                 ed = switch_to(ed, id);
             }
-            fx.push(Effect::ProbeRecovery { id, path });
-            (ed, fx)
+            (ed, Some(Effect::ProbeRecovery { id, path }))
         }
         ReadTarget::Revert(id) => {
             let ed = ed
@@ -130,7 +128,7 @@ pub fn file_read(
                 })
                 .snap_windows_for_buffer(id)
                 .set_message("Reverted");
-            (ed, fx)
+            (ed, None)
         }
     }
 }
@@ -165,10 +163,26 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
-    use crate::Mode;
     use crate::config::{Config, Setting, Value};
     use crate::eol::Eol;
     use crate::test_support::{file_buffer, saved_bytes, typ};
+    use crate::{Event, Mode, step};
+
+    fn apply_read(
+        ed: Editor,
+        target: ReadTarget,
+        path: FilePath,
+        result: Result<ReadOutcome, String>,
+    ) -> (Editor, Effects) {
+        step(
+            ed,
+            Event::FileRead {
+                target,
+                path,
+                result,
+            },
+        )
+    }
 
     /// An editor whose `max-file-size` is 4 bytes.
     fn small_limit() -> Editor {
@@ -187,7 +201,7 @@ mod tests {
                 .unwrap(),
         );
         let path = FilePath::resolve("", "new.txt");
-        let (ed, fx) = file_read(
+        let (ed, fx) = apply_read(
             ed,
             ReadTarget::Open {
                 line: None,
@@ -195,7 +209,6 @@ mod tests {
             },
             path.clone(),
             Ok(ReadOutcome::Missing),
-            Vec::new(),
         );
         assert_eq!(ed.buffer().eol(), Eol::Crlf);
         assert_eq!(ed.buffer().text().total_bytes(), 0);
@@ -231,12 +244,11 @@ mod tests {
                 line: None,
                 show: false,
             };
-            let (ed, _) = file_read(
+            let (ed, _) = apply_read(
                 Editor::default(),
                 target,
                 FilePath::resolve("", "f.txt"),
                 Ok(read),
-                Vec::new(),
             );
             let id = ed.buffers().iter().last().unwrap().id();
             assert_eq!(ed.buffer_by_id(id).eol(), expected_eol);
@@ -251,12 +263,11 @@ mod tests {
         let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf);
         let id = ed.window().buffer;
         let read = ReadOutcome::from_bytes(DiskState::Unknown, b"a\r\nb\r\n");
-        let (ed, _) = file_read(
+        let (ed, _) = apply_read(
             ed,
             ReadTarget::Revert(id),
             FilePath::resolve("", "f.txt"),
             Ok(read),
-            Vec::new(),
         );
         assert_eq!(ed.buffer().eol(), Eol::Crlf);
         assert_eq!(saved_bytes(&ed, id), b"a\r\nb\r\n");
@@ -274,13 +285,7 @@ mod tests {
             line: None,
             show: true,
         };
-        let (ed, fx) = file_read(
-            ed,
-            target,
-            FilePath::resolve("", "big.txt"),
-            Ok(read),
-            Vec::new(),
-        );
+        let (ed, fx) = apply_read(ed, target, FilePath::resolve("", "big.txt"), Ok(read));
         assert_eq!(ed.buffers().iter().count(), count);
         assert_eq!(ed.message(), "File too large: 10 bytes (max-file-size 4)");
         assert_eq!(fx, [] as [Effect; 0]);
@@ -295,12 +300,11 @@ mod tests {
             len: 10,
             max_size: 4,
         };
-        let (ed, fx) = file_read(
+        let (ed, fx) = apply_read(
             ed,
             ReadTarget::Revert(id),
             FilePath::resolve("", "f.txt"),
             Ok(read),
-            Vec::new(),
         );
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"ab"));
         assert!(ed.buffer().modified());
@@ -313,12 +317,11 @@ mod tests {
         let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf);
         let id = ed.window().buffer;
         let read = ReadOutcome::from_bytes(DiskState::Unknown, b"x\n");
-        let (ed, fx) = file_read(
+        let (ed, fx) = apply_read(
             ed,
             ReadTarget::Revert(id),
             FilePath::resolve("", "f.txt"),
             Ok(read),
-            Vec::new(),
         );
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"x\n"));
         assert_eq!(fx, [] as [Effect; 0]);
@@ -346,19 +349,24 @@ mod tests {
         assert_eq!(ed.buffers().len(), count);
         assert_eq!(fx, [] as [Effect; 0]);
 
-        let (ed, fx) = file_read(
-            ed,
-            ReadTarget::Open {
-                line: None,
-                show: true,
-            },
-            path,
+        for result in [
             Err("read failed".to_owned()),
-            Vec::new(),
-        );
-        assert_eq!(ed.buffers().len(), count);
-        assert_eq!(ed.message(), "");
-        assert_eq!(fx, [] as [Effect; 0]);
+            Ok(ReadOutcome::from_bytes(DiskState::Unknown, b"late")),
+        ] {
+            let (ed, fx) = apply_read(
+                ed.clone(),
+                ReadTarget::Open {
+                    line: None,
+                    show: true,
+                },
+                path.clone(),
+                result,
+            );
+            assert_eq!(ed.buffers().len(), count);
+            assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"abc"));
+            assert_eq!(ed.message(), "");
+            assert_eq!(fx, [] as [Effect; 0]);
+        }
     }
 
     #[test]
@@ -387,13 +395,7 @@ mod tests {
             panic!("expected a file read");
         };
         assert_eq!(path.as_str(), "project/note.txt");
-        let (ed, fx) = file_read(
-            ed,
-            *target,
-            path.clone(),
-            Ok(ReadOutcome::Missing),
-            Vec::new(),
-        );
+        let (ed, fx) = apply_read(ed, *target, path.clone(), Ok(ReadOutcome::Missing));
         assert_eq!(ed.buffer().file_path(), Some(path.as_str()));
         assert_eq!(
             fx,
@@ -409,12 +411,11 @@ mod tests {
         let ed = file_buffer(Editor::default(), b"abc", Eol::Lf)
             .with_current_buffer(Buffer::mark_modified);
         let id = ed.window().buffer;
-        let (ed, fx) = file_read(
+        let (ed, fx) = apply_read(
             ed,
             ReadTarget::Revert(id),
             FilePath::resolve("", "f.txt"),
             Ok(ReadOutcome::Missing),
-            Vec::new(),
         );
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"abc"));
         assert!(ed.buffer().modified());
@@ -424,9 +425,8 @@ mod tests {
 
     #[test]
     fn open_emits_probe_recovery_and_confirm_handles_yes_no_cancel() {
-        use crate::effect::{Event, RecoveredFile, RecoveryCleanup, RecoverySnapshotRef};
+        use crate::effect::{RecoveredFile, RecoveryCleanup, RecoverySnapshotRef};
         use crate::keymap::{Code, Key};
-        use crate::step;
         use core::time::Duration;
 
         let disk = DiskState::Known {
@@ -434,7 +434,7 @@ mod tests {
             size: 4,
         };
         let read = ReadOutcome::from_bytes(disk, b"disk");
-        let (ed, fx) = file_read(
+        let (ed, fx) = apply_read(
             Editor::default(),
             ReadTarget::Open {
                 line: None,
@@ -442,7 +442,6 @@ mod tests {
             },
             FilePath::resolve("", "/w/note.txt"),
             Ok(read),
-            Vec::new(),
         );
         let id = ed.buffer().id();
         assert_eq!(
@@ -508,9 +507,9 @@ mod tests {
         let ed = typ(Editor::default(), "unsaved scratch text");
         assert!(ed.buffer().modified());
         assert!(ed.buffer().file_path().is_none());
-        let (ed, fx) = revert_buffer(ed, Vec::new());
+        let (ed, effect) = revert_buffer(ed);
         assert_eq!(ed.mode(), &Mode::normal());
         assert_eq!(ed.message(), "Buffer has no file to revert to");
-        assert_eq!(fx, [] as [Effect; 0]);
+        assert_eq!(effect, None);
     }
 }

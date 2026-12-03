@@ -155,8 +155,7 @@ pub fn start_query_replace(
     replacement: &str,
     kind: MatchKind,
 ) -> (Editor, Result<(), String>) {
-    // Checked once here: `view_only` cannot change during a session, and every replacement
-    // is a Delete then an Insert, so `replace_match` never sees a refused half-edit (I-06).
+    // Reject read-only buffers before starting the session (I-06).
     if ed.buffer().view_only() {
         return (ed, Err("Buffer is read-only".to_owned()));
     }
@@ -246,16 +245,12 @@ fn replace_match(
     let replacement = match q.kind {
         MatchKind::Regex => {
             let matched = doc_range_bytes(ed.buffer().text(), start..end);
-            search::expand_replacement(&q.replacement, &matched)
+            Doc::from_bytes(&search::expand_replacement(&q.replacement, &matched))
         }
-        MatchKind::Literal => q.replacement.as_bytes().to_vec(),
+        MatchKind::Literal => Doc::from_bytes(q.replacement.as_bytes()),
     };
-    let after = start + replacement.len();
-    let (ed, applied) = ed.apply(Edit::replace(
-        start,
-        end - start,
-        Doc::from_bytes(&replacement),
-    ));
+    let after = start + replacement.total_bytes();
+    let (ed, applied) = ed.apply(Edit::replace(start, end - start, replacement));
     if applied.is_none() {
         return (ed, None);
     }
@@ -302,7 +297,6 @@ mod tests {
     use crate::test_support::{keys, press, run_command, text, typ};
     use crate::{Config, Setting, Value, line_at};
     use alloc::vec;
-    use alloc::vec::Vec;
 
     fn start_query(ed: Editor, pattern: &str, replacement: &str, kind: MatchKind) -> Editor {
         let (ed, result) = start_query_replace(ed, pattern, replacement, kind);
@@ -439,7 +433,7 @@ mod tests {
     fn isearch_regexp_extends_pattern() {
         let ed = typ(Editor::default(), "x1 x22");
         let ed = keys(ed, "C-a");
-        let (ed, _) = find("isearch-forward-regexp").unwrap()(ed, Vec::new());
+        let (ed, _) = find("isearch-forward-regexp").unwrap()(ed);
         let ed = typ(ed, "x[0-9]*");
         assert_eq!(ed.window().point, 2);
     }
@@ -541,6 +535,18 @@ mod tests {
     }
 
     #[test]
+    fn literal_query_replace_resumes_after_inserted_bytes_or_deletion() {
+        for (replacement, expected) in [("나&x", "나&x가나&x"), ("", "가")] {
+            let ed = keys(typ(Editor::default(), "x가x"), "C-a");
+            let ed = keys(start_query(ed, "x", replacement, MatchKind::Literal), "!");
+            assert_eq!(text(&ed), expected);
+            assert_eq!(ed.window().point, expected.len());
+            assert_eq!(ed.mode(), &Mode::normal());
+            assert_eq!(text(&keys(ed, "C-/")), "x가x");
+        }
+    }
+
+    #[test]
     fn query_replace_refuses_view_only() {
         let ed = typ(Editor::default(), "foo");
         let ed = ed.with_current_buffer(|b| b.set_view_only(true));
@@ -610,7 +616,7 @@ mod tests {
     fn isearch_ctrl_s_advances_past_zero_width_matches_and_wraps() {
         let ed = typ(Editor::default(), "abc\ndef");
         let ed = keys(ed, "C-p C-a");
-        let (ed, _) = find("isearch-forward-regexp").unwrap()(ed, Vec::new());
+        let (ed, _) = find("isearch-forward-regexp").unwrap()(ed);
         let ed = typ(ed, "^");
         assert_eq!(ed.window().point, 0);
         assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found() == Some((0, 0))));

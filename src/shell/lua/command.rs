@@ -233,6 +233,19 @@ mod tests {
     }
 
     #[test]
+    fn lua_cannot_redefine_a_builtin_command() {
+        let lua = new_state().unwrap();
+        let ed = bootstrap(
+            Editor::new(Config::default()),
+            &lua,
+            &RecoveryPolicy::Disabled,
+        );
+        let (ed, result) = script(&lua, ed, r#"command("forward-char", function() end)"#);
+        assert!(result.is_err());
+        assert!(!ed.commands().contains("forward-char"));
+    }
+
+    #[test]
     fn test_kill_line_and_exchange_point_and_mark_override_allowed() {
         let lua = new_state().unwrap();
         let ed = bootstrap(

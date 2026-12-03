@@ -13,21 +13,21 @@ use core::fmt::Write;
 
 /// Saves the current buffer. A file-backed buffer asks the shell for its disk state first
 /// (`StatDisk`); `disk_checked` then applies the external-change check (I-04).
-pub fn save_buffer(ed: Editor, mut fx: Effects) -> (Editor, Effects) {
+pub fn save_buffer(ed: Editor) -> (Editor, Option<Effect>) {
     let id = ed.window().buffer;
     match ed.buffer_by_id(id).backing().resolved_path().cloned() {
-        None => (ed.set_message("No file is visiting this buffer"), fx),
-        Some(path) => {
-            fx.push(Effect::StatDisk {
+        None => (ed.set_message("No file is visiting this buffer"), None),
+        Some(path) => (
+            ed,
+            Some(Effect::StatDisk {
                 target: StatTarget::Save(id),
                 path,
-            });
-            (ed, fx)
-        }
+            }),
+        ),
     }
 }
 
-pub fn save_buffers_kill_emacs(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn save_buffers_kill_emacs(ed: Editor) -> Editor {
     let names: Vec<&str> = ed
         .buffers()
         .iter()
@@ -35,10 +35,10 @@ pub fn save_buffers_kill_emacs(ed: Editor, fx: Effects) -> (Editor, Effects) {
         .map(Buffer::name)
         .collect();
     if names.is_empty() {
-        (ed.set_quit(true), fx)
+        ed.set_quit(true)
     } else {
         let question = quit_question(&names);
-        (ed.confirm(Confirm::QuitUnsaved, question), fx)
+        ed.confirm(Confirm::QuitUnsaved, question)
     }
 }
 
@@ -106,7 +106,12 @@ pub fn confirmed(ed: Editor, question: Confirm, fx: Effects) -> (Editor, Effects
         }
         Confirm::QuitUnsaved => (ed.set_quit(true), fx),
         Confirm::KillModified(id) => (ed.kill_buffer_id(id), fx),
-        Confirm::RevertModified(id) => revert_now(ed, id, fx),
+        Confirm::RevertModified(id) => {
+            let (ed, effect) = revert_now(ed, id);
+            let mut fx = fx;
+            fx.extend(effect);
+            (ed, fx)
+        }
         Confirm::RecoverFile {
             id,
             recovered: RecoveredFile { doc, eol, cleanup },
@@ -150,8 +155,7 @@ pub fn written(
     id: BufferId,
     path: FilePath,
     result: Result<DiskState, String>,
-    fx: Effects,
-) -> (Editor, Effects) {
+) -> Editor {
     let message = match result {
         Ok(new_disk) => {
             let message = format!("Wrote {}", path.as_str());
@@ -167,7 +171,7 @@ pub fn written(
         }
         Err(e) => format!("Save failed: {e}"),
     };
-    (ed.set_message(message), fx)
+    ed.set_message(message)
 }
 
 /// Writes the current buffer to a new file name. `written` makes that its file on success (docs/context.md §3.1).
@@ -195,14 +199,14 @@ pub fn write_file(ed: Editor, input: &str, mut fx: Effects) -> (Editor, Effects)
 
 /// Switches the buffer between LF and CRLF as an undoable edit (I-31). `apply` refuses a
 /// read-only buffer and sets its message.
-pub fn toggle_eol(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn toggle_eol(ed: Editor) -> Editor {
     let from = ed.buffer().eol();
     let to = from.toggled();
     let (ed, applied) = ed.apply(Edit::SetEol { from, to });
     if applied.is_none() {
-        return (ed, fx);
+        return ed;
     }
-    (ed.set_message(format!("Line endings: {}", to.label())), fx)
+    ed.set_message(format!("Line endings: {}", to.label()))
 }
 
 #[cfg(test)]
@@ -213,7 +217,7 @@ mod tests {
     use super::*;
     use crate::eol::Eol;
     use crate::test_support::{file_buffer, saved_bytes};
-    use crate::{Doc, Mode};
+    use crate::{Doc, Event, Mode, step};
 
     fn known(size: u64) -> DiskState {
         DiskState::Known {
@@ -229,7 +233,7 @@ mod tests {
             ed = next.with_buffer(id, Buffer::mark_modified);
         }
         // The initial `*scratch*` stays clean, so only the named buffers are listed.
-        let (ed, _) = save_buffers_kill_emacs(ed, Vec::new());
+        let ed = save_buffers_kill_emacs(ed);
         ed.message().to_owned()
     }
 
@@ -251,7 +255,7 @@ mod tests {
 
     #[test]
     fn quit_with_nothing_modified_asks_nothing() {
-        let (ed, _) = save_buffers_kill_emacs(Editor::default(), Vec::new());
+        let ed = save_buffers_kill_emacs(Editor::default());
         assert!(ed.quit());
     }
 
@@ -263,7 +267,7 @@ mod tests {
         ] {
             let ed = file_buffer(Editor::default(), b"a\nb\n", initial);
             let id = ed.window().buffer;
-            let (ed, _) = toggle_eol(ed, Vec::new());
+            let ed = toggle_eol(ed);
             assert_eq!(ed.buffer().eol(), expected_eol);
             assert!(ed.buffer().modified());
             assert_eq!(saved_bytes(&ed, id), expected_bytes);
@@ -274,15 +278,14 @@ mod tests {
     fn toggle_twice_saves_original_bytes() {
         let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf);
         let id = ed.window().buffer;
-        let (ed, _) = toggle_eol(ed, Vec::new());
-        let (ed, _) = toggle_eol(ed, Vec::new());
+        let ed = toggle_eol(toggle_eol(ed));
         assert_eq!(saved_bytes(&ed, id), b"a\nb\n");
     }
 
     #[test]
     fn toggle_eol_is_undoable() {
         let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf);
-        let (ed, _) = toggle_eol(ed, Vec::new());
+        let ed = toggle_eol(ed);
         assert_eq!(ed.buffer().eol(), Eol::Crlf);
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"a\nb\n"));
         let (ed, _) = ed.undo(Vec::new());
@@ -294,7 +297,7 @@ mod tests {
     fn read_only_buffer_refuses_toggle() {
         let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf)
             .with_current_buffer(|b| b.set_view_only(true));
-        let (ed, _) = toggle_eol(ed, Vec::new());
+        let ed = toggle_eol(ed);
         assert_eq!(ed.buffer().eol(), Eol::Lf);
         assert!(!ed.buffer().modified());
         assert_eq!(ed.message(), "Buffer is read-only");
@@ -330,12 +333,13 @@ mod tests {
         let (ed, fx) = disk_checked(ed, *target, path.clone(), DiskState::Unknown, Vec::new());
         assert!(matches!(fx.as_slice(), [Effect::WriteFile { .. }]));
 
-        let (ed, fx) = written(
+        let (ed, fx) = step(
             ed,
-            id,
-            FilePath::resolve("", "missing/b.txt"),
-            Err("denied".to_owned()),
-            Vec::new(),
+            Event::Written {
+                id,
+                path: FilePath::resolve("", "missing/b.txt"),
+                result: Err("denied".to_owned()),
+            },
         );
         assert_eq!(fx, [] as [Effect; 0]);
         assert_eq!(ed.message(), "Save failed: denied");
@@ -366,7 +370,14 @@ mod tests {
             mtime: core::time::Duration::ZERO,
             size: 3,
         };
-        let (ed, fx) = written(ed, id, path.clone(), Ok(disk), Vec::new());
+        let (ed, fx) = step(
+            ed,
+            Event::Written {
+                id,
+                path: path.clone(),
+                result: Ok(disk),
+            },
+        );
         assert_eq!(fx, [] as [Effect; 0]);
         assert_eq!(
             *ed.buffer().backing(),

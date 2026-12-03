@@ -1,7 +1,6 @@
 //! Basic editing, cursor motion, buffer switching, and window layout commands (§3, §4, §5, §6).
 
 use crate::editor::{Buffer, BufferId, Confirm, Dir, Editor, LastCommand, Window};
-use crate::effect::Effects;
 use crate::width::{column, pos_and_column};
 use crate::window::WindowManager;
 use crate::{Doc, Edit, line_at, line_end, line_start};
@@ -13,38 +12,38 @@ pub fn region(ed: &Editor) -> Option<(usize, usize)> {
         .map(|m| (ed.window().point.min(m), ed.window().point.max(m)))
 }
 
-pub fn forward_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn forward_char(ed: Editor) -> Editor {
     let p = ed.window().point;
     let next = ed.buffer().text().next_boundary(p);
-    (ed.move_point(next), fx)
+    ed.move_point(next)
 }
 
-pub fn backward_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn backward_char(ed: Editor) -> Editor {
     let p = ed.window().point;
     let prev = if p > 0 {
         ed.buffer().text().prev_boundary(p)
     } else {
         0
     };
-    (ed.move_point(prev), fx)
+    ed.move_point(prev)
 }
 
-pub fn move_beginning_of_line(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn move_beginning_of_line(ed: Editor) -> Editor {
     let start = line_start(ed.buffer().text(), ed.window().point);
-    (ed.move_point(start), fx)
+    ed.move_point(start)
 }
 
-pub fn move_end_of_line(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn move_end_of_line(ed: Editor) -> Editor {
     let end = line_end(ed.buffer().text(), ed.window().point);
-    (ed.move_point(end), fx)
+    ed.move_point(end)
 }
 
-pub fn next_line(ed: Editor, fx: Effects) -> (Editor, Effects) {
-    (vertical(ed, true), fx)
+pub fn next_line(ed: Editor) -> Editor {
+    vertical(ed, true)
 }
 
-pub fn previous_line(ed: Editor, fx: Effects) -> (Editor, Effects) {
-    (vertical(ed, false), fx)
+pub fn previous_line(ed: Editor) -> Editor {
+    vertical(ed, false)
 }
 
 /// Moves to the goal column on the next or previous line.
@@ -83,111 +82,98 @@ fn vertical(ed: Editor, down: bool) -> Editor {
 }
 
 /// `recenter` (C-l): puts the line holding point on the middle row. Text and point are unchanged.
-pub fn recenter(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn recenter(ed: Editor) -> Editor {
     let half = (ed.window().height as usize) / 2;
     let text = ed.buffer().text();
     let line = line_at(text, ed.window().point);
     let top = text
         .line_to_offset(line.saturating_sub(half))
         .expect("line < total_lines");
-    (ed.with_window(|w| Window { top, ..w }), fx)
+    ed.with_window(|w| Window { top, ..w })
 }
 
-pub fn set_mark_command(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn set_mark_command(ed: Editor) -> Editor {
     let p = ed.window().point;
-    let ed = ed
-        .with_current_buffer(|b| b.set_mark(Some(p)))
-        .set_message("Mark set");
-    (ed, fx)
+    ed.with_current_buffer(|b| b.set_mark(Some(p)))
+        .set_message("Mark set")
 }
 
-pub fn delete_backward_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn delete_backward_char(ed: Editor) -> Editor {
     let p = ed.window().point;
     if p == 0 {
-        return (ed, fx);
+        return ed;
     }
     let start = ed.buffer().text().prev_boundary(p);
-    (ed.delete_only(start, p), fx)
+    ed.delete_only(start, p)
 }
 
-pub fn delete_char(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn delete_char(ed: Editor) -> Editor {
     let p = ed.window().point;
     let text = ed.buffer().text();
     if p >= text.total_bytes() {
-        return (ed, fx);
+        return ed;
     }
     let end = text.next_boundary(p);
-    (ed.delete_only(p, end), fx)
+    ed.delete_only(p, end)
 }
 
-fn with_region(
-    ed: Editor,
-    fx: Effects,
-    f: impl FnOnce(Editor, Effects, usize, usize) -> (Editor, Effects),
-) -> (Editor, Effects) {
+fn with_region(ed: Editor, f: impl FnOnce(Editor, usize, usize) -> Editor) -> Editor {
     let Some((start, end)) = region(&ed) else {
-        return (ed.set_message("The mark is not set now"), fx);
+        return ed.set_message("The mark is not set now");
     };
-    f(ed, fx, start, end)
+    f(ed, start, end)
 }
 
-pub fn kill_region(ed: Editor, fx: Effects) -> (Editor, Effects) {
-    with_region(ed, fx, |ed, fx, start, end| {
+pub fn kill_region(ed: Editor) -> Editor {
+    with_region(ed, |ed, start, end| {
         if start >= end {
-            return (ed, fx);
+            return ed;
         }
         if ed.buffer().view_only() {
-            return (ed.set_message("Buffer is read-only"), fx);
+            return ed.set_message("Buffer is read-only");
         }
-        let ed = ed.kill_range(start, end);
-        let ed = ed.with_current_buffer(|b| b.set_mark(None));
-        (ed, fx)
+        ed.kill_range(start, end)
+            .with_current_buffer(|b| b.set_mark(None))
     })
 }
 
-pub fn kill_ring_save(ed: Editor, fx: Effects) -> (Editor, Effects) {
-    with_region(ed, fx, |ed, fx, start, end| {
+pub fn kill_ring_save(ed: Editor) -> Editor {
+    with_region(ed, |ed, start, end| {
         let text = ed.buffer().text();
         let start = text.floor_boundary(start);
         let end = text.floor_boundary(end);
         let doc = text.slice(start..end).unwrap_or_default();
         let max = ed.config().kill_ring_max();
-        let ed = ed
-            .with_kill_ring(|kr| kr.push(doc, max))
-            .with_current_buffer(Buffer::deactivate_mark);
-        (ed, fx)
+        ed.with_kill_ring(|kr| kr.push(doc, max))
+            .with_current_buffer(Buffer::deactivate_mark)
     })
 }
 
-pub fn yank(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn yank(ed: Editor) -> Editor {
     let Some(doc) = ed.kill_ring().last().cloned() else {
-        return (ed.set_message("Kill ring is empty"), fx);
+        return ed.set_message("Kill ring is empty");
     };
     let p = ed.buffer().text().floor_boundary(ed.window().point);
     let len = doc.total_bytes();
     let (ed, applied) = ed.apply(Edit::replace(p, 0, doc));
-    let ed = if applied.is_some() {
+    if applied.is_some() {
         ed.move_point(p + len).set_last(LastCommand::Yank {
             start: p,
             end: p + len,
         })
     } else {
         ed
-    };
-    (ed, fx)
+    }
 }
 
 /// Replaces the last yank with the previous kill-ring entry. Valid only right after `yank`.
-pub fn yank_pop(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn yank_pop(ed: Editor) -> Editor {
     let LastCommand::Yank { start, end } = ed.prev() else {
-        return (ed.set_message("Previous command was not a yank"), fx);
+        return ed.set_message("Previous command was not a yank");
     };
     let text = ed.buffer().text();
     if start > end || !text.is_boundary(start) || !text.is_boundary(end) {
-        return (
-            ed.set_message("Yank merged with neighboring UTF-8 bytes"),
-            fx,
-        );
+        return ed.set_message("Yank merged with neighboring UTF-8 bytes");
     }
     let entries = ed.kill_ring().entries();
     let next_doc = match entries.len() {
@@ -197,7 +183,7 @@ pub fn yank_pop(ed: Editor, fx: Effects) -> (Editor, Effects) {
     };
     let len = next_doc.total_bytes();
     let (ed, applied) = ed.apply(Edit::replace(start, end - start, next_doc));
-    let ed = if applied.is_some() {
+    if applied.is_some() {
         ed.with_kill_ring(|kr| kr.rotate_right(1))
             .move_point(start + len)
             .set_last(LastCommand::Yank {
@@ -206,15 +192,13 @@ pub fn yank_pop(ed: Editor, fx: Effects) -> (Editor, Effects) {
             })
     } else {
         ed
-    };
-    (ed, fx)
+    }
 }
 
-pub fn view_mode(ed: Editor, fx: Effects) -> (Editor, Effects) {
+pub fn view_mode(ed: Editor) -> Editor {
     let on = !ed.buffer().view_only();
-    let ed = ed.with_current_buffer(|b| b.set_view_only(on));
-    let ed = ed.set_message(if on { "View mode on" } else { "View mode off" });
-    (ed, fx)
+    ed.with_current_buffer(|b| b.set_view_only(on))
+        .set_message(if on { "View mode on" } else { "View mode off" })
 }
 
 /// Replaces the selected leaf with a split of two windows that show the same buffer.
@@ -222,12 +206,12 @@ pub fn split(ed: Editor, dir: Dir) -> Editor {
     ed.with_windows(|wm| wm.split(dir))
 }
 
-pub fn other_window(ed: Editor, fx: Effects) -> (Editor, Effects) {
-    (ed.with_windows(WindowManager::next_window), fx)
+pub fn other_window(ed: Editor) -> Editor {
+    ed.with_windows(WindowManager::next_window)
 }
 
-pub fn delete_other_windows(ed: Editor, fx: Effects) -> (Editor, Effects) {
-    (ed.with_windows(WindowManager::delete_other_windows), fx)
+pub fn delete_other_windows(ed: Editor) -> Editor {
+    ed.with_windows(WindowManager::delete_other_windows)
 }
 
 /// Shows buffer `id` in the selected window. The old buffer keeps its point.
@@ -239,17 +223,14 @@ pub fn switch_to(ed: Editor, id: BufferId) -> Editor {
 
 /// Kills buffer `id`. A modified buffer asks first.
 #[must_use]
-pub fn kill_buffer(ed: Editor, id: BufferId, fx: Effects) -> (Editor, Effects) {
+pub fn kill_buffer(ed: Editor, id: BufferId) -> Editor {
     if ed.buffer_by_id(id).modified() {
-        (
-            ed.confirm(
-                Confirm::KillModified(id),
-                "Buffer is modified; kill anyway? (y or n)",
-            ),
-            fx,
+        ed.confirm(
+            Confirm::KillModified(id),
+            "Buffer is modified; kill anyway? (y or n)",
         )
     } else {
-        (ed.kill_buffer_id(id), fx)
+        ed.kill_buffer_id(id)
     }
 }
 
@@ -257,12 +238,18 @@ pub fn kill_buffer(ed: Editor, id: BufferId, fx: Effects) -> (Editor, Effects) {
 mod tests {
     use alloc::string::String;
     use alloc::vec;
-    use alloc::vec::Vec;
 
     use super::*;
+    use crate::dispatch::run_named;
     use crate::editor::{KillRing, Mode};
     use crate::file::Backing;
-    use crate::test_support::{keys, run_command, set_mark, text, typ};
+    use crate::test_support::{keys, set_mark, text, typ};
+
+    fn builtin(ed: Editor, name: &str) -> Editor {
+        let (ed, fx) = run_named(ed, name, vec![]);
+        assert!(fx.is_empty());
+        ed
+    }
 
     #[test]
     fn the_mark_is_active_until_an_edit_cancel_or_copy() {
@@ -345,7 +332,7 @@ mod tests {
     fn recenter_is_safe_before_first_render() {
         let ed = typ(Editor::default(), &numbered(5));
         assert_eq!(ed.window().height, 0);
-        let ed = run_command(ed, recenter);
+        let ed = builtin(ed, "recenter");
         // With no known height the point's own line becomes the top.
         let t = ed.buffer().text();
         let line = t
@@ -363,13 +350,13 @@ mod tests {
             ..w
         });
         let before = ed.buffer().text().total_bytes();
-        let ed = run_command(ed, recenter);
+        let ed = builtin(ed, "recenter");
         assert_eq!(top(&ed), ls(15));
         assert_eq!(ed.window().point, ls(20));
         assert_eq!(ed.buffer().text().total_bytes(), before);
 
         let ed = base.with_window(|w| Window { point: 3 * 2, ..w });
-        let ed = run_command(ed, recenter);
+        let ed = builtin(ed, "recenter");
         assert_eq!(top(&ed), 0);
     }
 
@@ -405,10 +392,23 @@ mod tests {
         });
         let ed = keys(ed, "C-y");
         assert_eq!(text(&ed), "B");
-        let ed = run_command(ed, yank_pop);
+        let ed = builtin(ed, "yank-pop");
         assert_eq!(text(&ed), "A");
-        let ed = run_command(ed, yank_pop);
+        let ed = builtin(ed, "yank-pop");
         assert_eq!(text(&ed), "B");
+    }
+
+    #[test]
+    fn yank_pop_after_copying_an_empty_region_uses_the_previous_entry() {
+        let ed = typ(Editor::default(), "abc")
+            .move_point(1)
+            .with_kill_ring(|kr| kr.push(Doc::from_bytes(b"A"), 10));
+        let ed = builtin(set_mark(ed), "kill-ring-save");
+        assert_eq!(ed.kill_ring().last().unwrap().total_bytes(), 0);
+        let ed = builtin(ed, "yank");
+        assert_eq!(text(&ed), "abc");
+        let ed = builtin(ed, "yank-pop");
+        assert_eq!(text(&ed), "aAbc");
     }
 
     #[test]
@@ -424,10 +424,10 @@ mod tests {
                         .cloned()
                         .fold(KillRing::new(), |kr, d| kr.push(d, 10))
                 });
-            let ed = run_command(ed, yank);
+            let ed = builtin(ed, "yank");
             assert_eq!(text(&ed), "é");
             let yank_point = ed.window().point;
-            let ed = run_command(ed, yank_pop);
+            let ed = builtin(ed, "yank-pop");
             assert_eq!(text(&ed), "é");
             assert_eq!(ed.window().point, yank_point);
             assert_eq!(ed.kill_ring().entries(), &entries);
@@ -447,14 +447,14 @@ mod tests {
                     .fold(KillRing::new(), |kr, d| kr.push(d, 10))
             });
 
-        let ed = run_command(ed, yank);
+        let ed = builtin(ed, "yank");
         assert_eq!(text(&ed), "abc");
         assert_eq!(ed.window().point, 0);
         assert_eq!(ed.message(), "Buffer is read-only");
         assert_eq!(ed.last(), LastCommand::Other);
         assert_eq!(ed.kill_ring().entries(), &initial_ring);
 
-        let ed = run_command(ed, yank_pop);
+        let ed = builtin(ed, "yank-pop");
         assert_eq!(text(&ed), "abc");
         assert_eq!(ed.message(), "Previous command was not a yank");
         assert_eq!(ed.last(), LastCommand::Other);
@@ -469,9 +469,9 @@ mod tests {
                     .cloned()
                     .fold(KillRing::new(), |kr, d| kr.push(d, 10))
             });
-        let ed = run_command(ed, yank).with_current_buffer(|b| b.set_view_only(true));
+        let ed = builtin(ed, "yank").with_current_buffer(|b| b.set_view_only(true));
         assert_eq!(text(&ed), "Babc");
-        let ed = run_command(ed, yank_pop);
+        let ed = builtin(ed, "yank-pop");
         assert_eq!(text(&ed), "Babc");
         assert_eq!(ed.message(), "Buffer is read-only");
         assert_eq!(ed.last(), LastCommand::Other);
@@ -481,12 +481,12 @@ mod tests {
     #[test]
     fn windows_keep_independent_points() {
         let ed = typ(Editor::default(), "abcd");
-        let ed = run_command(ed, |e, fx| (split(e, Dir::Below), fx));
+        let ed = builtin(ed, "split-window-below");
         assert_eq!(ed.windows().leaf_count(), 2);
         let ed = ed.with_window(|w| Window { point: 3, ..w });
-        let ed = run_command(ed, other_window);
+        let ed = builtin(ed, "other-window");
         assert_eq!(ed.window().point, 4);
-        let ed = run_command(ed, delete_other_windows);
+        let ed = builtin(ed, "delete-other-windows");
         assert_eq!(ed.windows().leaf_count(), 1);
         assert_eq!(ed.window().point, 4);
     }
@@ -504,7 +504,7 @@ mod tests {
         let ed = switch_to(ed, other);
         assert_eq!(ed.window().point, 3);
 
-        let (ed, _) = kill_buffer(ed, other, Vec::new());
+        let ed = kill_buffer(ed, other);
         assert_eq!(ed.buffers().len(), 1);
         assert_eq!(ed.buffer().name(), "*scratch*");
     }
@@ -513,7 +513,7 @@ mod tests {
     fn killing_last_buffer_makes_scratch() {
         let ed = Editor::default();
         let only = ed.window().buffer;
-        let (ed, _) = kill_buffer(ed, only, Vec::new());
+        let ed = kill_buffer(ed, only);
         assert_eq!(ed.buffers().len(), 1);
         assert_eq!(ed.buffer().name(), "*scratch*");
         assert_ne!(ed.buffer().id(), only);
@@ -526,7 +526,7 @@ mod tests {
         let ed = typ(ed, "x");
         let ed = switch_to(ed, BufferId(0));
 
-        let (ed, _) = kill_buffer(ed, other, Vec::new());
+        let ed = kill_buffer(ed, other);
         assert!(matches!(
             ed.mode(),
             Mode::Confirm {
@@ -536,7 +536,7 @@ mod tests {
         ));
         let ed = keys(ed, "n");
         assert_eq!(ed.buffers().len(), 2);
-        let (ed, _) = kill_buffer(ed, other, Vec::new());
+        let ed = kill_buffer(ed, other);
         let ed = keys(ed, "y");
         assert_eq!(ed.buffers().len(), 1);
     }

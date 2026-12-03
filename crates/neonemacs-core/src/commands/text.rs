@@ -5,7 +5,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
 
-use crate::effect::Effects;
 use crate::width::{column, unit_width};
 use crate::{
     Doc, DocBuilder, Edit, Editor, SyntaxDef, Unit, doc_range_bytes, line_end, line_start,
@@ -345,35 +344,67 @@ fn transform_word_case(ed: Editor, mode: CaseMode) -> Editor {
     }
 }
 
-pub fn upcase_word(ed: Editor, fx: Effects) -> (Editor, Effects) {
-    (transform_word_case(ed, CaseMode::Up), fx)
+pub fn upcase_word(ed: Editor) -> Editor {
+    transform_word_case(ed, CaseMode::Up)
 }
 
-pub fn downcase_word(ed: Editor, fx: Effects) -> (Editor, Effects) {
-    (transform_word_case(ed, CaseMode::Down), fx)
+pub fn downcase_word(ed: Editor) -> Editor {
+    transform_word_case(ed, CaseMode::Down)
 }
 
-pub fn capitalize_word(ed: Editor, fx: Effects) -> (Editor, Effects) {
-    (transform_word_case(ed, CaseMode::Cap), fx)
+pub fn capitalize_word(ed: Editor) -> Editor {
+    transform_word_case(ed, CaseMode::Cap)
 }
 
-pub fn fill_paragraph_cmd(ed: Editor, fx: Effects) -> (Editor, Effects) {
-    (fill_with_growth_limit(ed, MAX_TEXT_EDIT_GROWTH_BYTES), fx)
+pub fn fill_paragraph_cmd(ed: Editor) -> Editor {
+    fill_with_growth_limit(ed, MAX_TEXT_EDIT_GROWTH_BYTES)
 }
 
-pub fn comment_dwim_cmd(ed: Editor, fx: Effects) -> (Editor, Effects) {
-    (
-        comment_with_growth_limit(ed, MAX_TEXT_EDIT_GROWTH_BYTES),
-        fx,
-    )
+pub fn comment_dwim_cmd(ed: Editor) -> Editor {
+    comment_with_growth_limit(ed, MAX_TEXT_EDIT_GROWTH_BYTES)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dispatch::run_named;
+    use crate::effect::Effect;
     use crate::{Config, MAX_SLICE_BYTES, Setting, Value};
     use alloc::borrow::ToOwned;
     use alloc::vec;
+
+    #[test]
+    fn text_builtins_edit_text_and_preserve_pending_effects() {
+        let syntax = SyntaxDef::new(
+            "demo",
+            vec!["demo".to_owned()],
+            vec![],
+            Some("//".to_owned()),
+            vec![],
+            vec![],
+            false,
+        );
+        let base = Editor::default()
+            .with_syntax_registry(|reg| reg.register(syntax))
+            .with_current_buffer(|b| b.set_name("sample.demo"));
+        let pending = [Effect::ReloadInit, Effect::Suspend];
+        for (name, input, expected) in [
+            ("upcase-word", "ß", "SS"),
+            ("downcase-word", "ΟΣ", "ος"),
+            ("capitalize-word", "hELLO", "Hello"),
+            ("fill-paragraph", "a  b\nc", "a b c"),
+            ("comment-dwim", "a", "// a"),
+        ] {
+            let ed = base.clone().insert_at(0, input.as_bytes()).move_point(0);
+            let (ed, effects) = run_named(ed, name, pending.to_vec());
+            assert_eq!(
+                ed.buffer().text(),
+                &Doc::from_bytes(expected.as_bytes()),
+                "{name}"
+            );
+            assert_eq!(effects, pending, "{name}");
+        }
+    }
 
     #[test]
     fn fill_batches_short_words_into_document_sized_slices() {

@@ -222,6 +222,11 @@ impl Editor {
     /// command starts the next undo from the newest group, which undoes the last undo.
     #[must_use]
     pub fn undo(self, fx: Effects) -> (Self, Effects) {
+        (self.undo_command(), fx)
+    }
+
+    #[must_use]
+    pub(crate) fn undo_command(self) -> Self {
         let mut ed = self.boundary();
         let id = ed.window().buffer;
         let groups = ed.buffer_by_id(id).undo().groups().len();
@@ -233,11 +238,11 @@ impl Editor {
         };
         let Some(idx) = idx else {
             "No further undo information".clone_into(&mut ed.message);
-            return (ed.preserve_undo_chain(), fx);
+            return ed.preserve_undo_chain();
         };
         let (ed, dropped) = ed.apply_undo_group(id, idx);
         let Some(dropped) = dropped else {
-            return (ed.preserve_undo_chain(), fx);
+            return ed.preserve_undo_chain();
         };
         let mut ed = ed;
         let len = ed.buffer_by_id(id).undo().groups().len();
@@ -245,12 +250,17 @@ impl Editor {
             next: idx.saturating_sub(dropped),
             redo_count: (prev_redo + 1).min(len),
         };
-        (ed, fx)
+        ed
     }
 
     /// Redoes undone groups from an active undo/redo chain without breaking it.
     #[must_use]
     pub fn redo(self, fx: Effects) -> (Self, Effects) {
+        (self.redo_command(), fx)
+    }
+
+    #[must_use]
+    pub(crate) fn redo_command(self) -> Self {
         let mut ed = self.boundary();
         let id = ed.window().buffer;
         let groups = ed.buffer_by_id(id).undo().groups().len();
@@ -265,18 +275,18 @@ impl Editor {
         };
         let Some((target, prev_rem)) = target else {
             "No further redo information".clone_into(&mut ed.message);
-            return (ed.preserve_undo_chain(), fx);
+            return ed.preserve_undo_chain();
         };
         let (ed, dropped) = ed.apply_undo_group(id, target);
         let Some(dropped) = dropped else {
-            return (ed.preserve_undo_chain(), fx);
+            return ed.preserve_undo_chain();
         };
         let mut ed = ed;
         let (next, remaining) = target
             .checked_sub(1 + dropped)
             .map_or((0, 0), |next| (next, (prev_rem - 1).min(next + 1)));
         ed.last = LastCommand::Redo { next, remaining };
-        (ed, fx)
+        ed
     }
 }
 
