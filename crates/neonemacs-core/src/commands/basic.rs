@@ -1,6 +1,6 @@
 //! Basic editing, cursor motion, buffer switching, and window layout commands (§3, §4, §5, §6).
 
-use crate::editor::{Buffer, BufferId, Confirm, Dir, Editor, LastCommand, Window};
+use crate::editor::{BufferId, Confirm, Dir, Editor, LastCommand, Window};
 use crate::width::{column, pos_and_column};
 use crate::window::WindowManager;
 use crate::{Doc, Edit, line_at, line_end, line_start};
@@ -94,8 +94,7 @@ pub fn recenter(ed: Editor) -> Editor {
 
 pub fn set_mark_command(ed: Editor) -> Editor {
     let p = ed.window().point;
-    ed.with_current_buffer(|b| b.set_mark(Some(p)))
-        .set_message("Mark set")
+    ed.set_mark(Some(p)).set_message("Mark set")
 }
 
 pub fn delete_backward_char(ed: Editor) -> Editor {
@@ -132,8 +131,7 @@ pub fn kill_region(ed: Editor) -> Editor {
         if ed.buffer().view_only() {
             return ed.set_message("Buffer is read-only");
         }
-        ed.kill_range(start, end)
-            .with_current_buffer(|b| b.set_mark(None))
+        ed.kill_range(start, end).set_mark(None)
     })
 }
 
@@ -144,8 +142,7 @@ pub fn kill_ring_save(ed: Editor) -> Editor {
         let end = text.floor_boundary(end);
         let doc = text.slice(start..end).unwrap_or_default();
         let max = ed.config().kill_ring_max();
-        ed.with_kill_ring(|kr| kr.push(doc, max))
-            .with_current_buffer(Buffer::deactivate_mark)
+        ed.with_kill_ring(|kr| kr.push(doc, max)).deactivate_mark()
     })
 }
 

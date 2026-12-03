@@ -135,11 +135,15 @@ impl Layout {
     pub fn map_windows(self, f: &impl Fn(Window) -> Window) -> Self {
         match self {
             Self::Leaf(w) => Self::Leaf(f(w)),
-            Self::Split { dir, first, second } => Self::Split {
+            Self::Split {
                 dir,
-                first: Box::new((*first).map_windows(f)),
-                second: Box::new((*second).map_windows(f)),
-            },
+                mut first,
+                mut second,
+            } => {
+                *first = (*first).map_windows(f);
+                *second = (*second).map_windows(f);
+                Self::Split { dir, first, second }
+            }
         }
     }
 }

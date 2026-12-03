@@ -91,7 +91,7 @@ pub fn scroll_with_areas(ed: Editor, cols: usize, rows: usize) -> (Editor, Vec<(
             {
                 let first_line = line_at(buf.text(), w.top);
                 let through = first_line.saturating_add(area.h.saturating_sub(1));
-                ed = ed.with_buffer(w.buffer, |b| b.ensure_syntax_cache(&def, through));
+                ed = ed.ensure_syntax_cache(w.buffer, &def, through);
             }
         }
     }
@@ -154,6 +154,20 @@ mod tests {
             assert_eq!(area, expected_area);
             assert_eq!(window.height as usize, area.h - 1);
         }
+    }
+
+    #[test]
+    fn shortening_buffer_keeps_viewport_top_at_a_line_start() {
+        let ed = Editor::default()
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc\ndef")))
+            .with_window(|w| Window {
+                point: 7,
+                top: 4,
+                ..w
+            });
+        let ed = ed.with_current_buffer(|b| b.with_text(Doc::from_bytes(b"xyz")));
+        let (ed, _) = scroll_with_areas(ed, 20, 6);
+        assert_eq!((ed.window().point, ed.window().top), (3, 0));
     }
 
     #[test]

@@ -82,6 +82,7 @@ impl Prompt {
     }
 
     /// True when `s` equals `self.echo()` without allocating.
+    /// This compares text only; use [`super::Editor::echoed_prompt`] for echo-area ownership.
     #[must_use]
     pub fn matches_echo(&self, s: &str) -> bool {
         let Some(rest) = s.strip_prefix(&self.label) else {

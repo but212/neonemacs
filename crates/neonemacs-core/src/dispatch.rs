@@ -1,7 +1,7 @@
 //! Key interpretation and command dispatching (§3, §4).
 //! Decouples routing and command execution lifecycle from Editor state management.
 
-use crate::editor::{Buffer, CANCEL_MESSAGE, Confirm, Editor, Mode, Prefix};
+use crate::editor::{CANCEL_MESSAGE, Confirm, Editor, Mode, Prefix};
 use crate::effect::{Effect, Effects};
 use crate::keymap::{Code, Key, KeyAliases, KeySeq};
 use crate::{LastCommand, commands};
@@ -85,9 +85,7 @@ pub fn handle_normal_key(
 ) -> (Editor, Effects) {
     ed = ed.set_mode(Mode::normal());
     if key == Key::ctrl('g') {
-        ed = ed
-            .with_current_buffer(Buffer::deactivate_mark)
-            .set_message(CANCEL_MESSAGE);
+        ed = ed.deactivate_mark().set_message(CANCEL_MESSAGE);
         return (ed, fx);
     }
     if prefix == Prefix::None {

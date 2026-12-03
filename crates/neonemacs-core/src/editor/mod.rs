@@ -4,9 +4,9 @@
 //! flag (I-06), records undo (§7), and moves every anchor to a boundary (I-01).
 //! Every transition takes the editor by value and returns the new one.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
-use alloc::vec::Vec;
+use alloc::sync::Arc;
 mod edit;
 mod interaction;
 mod kill_ring;
@@ -17,13 +17,35 @@ use crate::config::Config;
 use crate::effect::RecoveredFile;
 use crate::file::{Backing, FilePath};
 use crate::keymap::{KeyAliases, Keymap};
-use crate::syntax::SyntaxRegistry;
+use crate::syntax::{SyntaxDef, SyntaxRegistry};
 use crate::window::WindowManager;
 pub use interaction::{
     Confirm, Direction, Isearch, LastCommand, MatchKind, Mode, Prefix, Prompt, Purpose,
     QueryReplace, SearchProgress,
 };
 pub use kill_ring::KillRing;
+
+#[derive(Debug, Clone)]
+enum Echo {
+    Notice(String),
+    /// Text written by `set_message`, eligible for legacy prompt setup at the next `set_mode`.
+    Message(String),
+    Prompt(String),
+}
+
+impl Echo {
+    fn text(&self) -> &str {
+        match self {
+            Self::Notice(text) | Self::Message(text) | Self::Prompt(text) => text,
+        }
+    }
+
+    fn into_text(self) -> String {
+        match self {
+            Self::Notice(text) | Self::Message(text) | Self::Prompt(text) => text,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct Settings {
@@ -57,6 +79,13 @@ pub use crate::window::{Dir, Layout, Window};
 pub const CANCEL_MESSAGE: &str = "Quit";
 
 #[derive(Debug, Clone)]
+struct PendingRecovery {
+    id: BufferId,
+    recovered: RecoveredFile,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct Editor {
     buffers: BufferPool,
     windows: WindowManager,
@@ -66,10 +95,10 @@ pub struct Editor {
     last: LastCommand,
     /// Kind of the command before the running one. Chaining commands read it.
     prev: LastCommand,
-    message: String,
+    echo: Echo,
     quit: bool,
     settings: Settings,
-    pending_recoveries: Vec<(BufferId, RecoveredFile, String)>,
+    pending_recoveries: VecDeque<PendingRecovery>,
 }
 
 impl Default for Editor {
@@ -95,21 +124,21 @@ impl Editor {
             mode: Mode::normal(),
             last: LastCommand::Other,
             prev: LastCommand::Other,
-            message: String::new(),
+            echo: Echo::Notice(String::new()),
             quit: false,
             settings: Settings::new(config),
-            pending_recoveries: Vec::new(),
+            pending_recoveries: VecDeque::new(),
         }
     }
 
     #[must_use]
     pub fn message(&self) -> &str {
-        &self.message
+        self.echo.text()
     }
 
     #[must_use]
     pub fn set_message(mut self, message: impl Into<String>) -> Self {
-        self.message = message.into();
+        self.echo = Echo::Message(message.into());
         self
     }
 
@@ -118,18 +147,20 @@ impl Editor {
     #[must_use]
     pub fn append_message(mut self, note: impl Into<String>) -> Self {
         let note = note.into();
-        if self.message.is_empty() {
-            self.message = note;
+        let mut text = self.echo.into_text();
+        if text.is_empty() {
+            text = note;
         } else {
-            self.message.push_str("; ");
-            self.message.push_str(&note);
+            text.push_str("; ");
+            text.push_str(&note);
         }
+        self.echo = Echo::Notice(text);
         self
     }
 
     #[must_use]
     pub fn clear_message(mut self) -> Self {
-        self.message.clear();
+        self.echo = Echo::Notice(String::new());
         self
     }
 
@@ -138,9 +169,42 @@ impl Editor {
         &self.mode
     }
 
+    /// Reapplying the same prompt preserves existing echo ownership.
+    /// For compatibility, `set_message` followed by `set_mode` with a different prompt grants
+    /// ownership if the message matches its echo. Prefer [`Self::with_prompt`] for prompt setup.
     #[must_use]
     pub fn set_mode(mut self, mode: Mode) -> Self {
+        self.echo = match (self.echo, &mode) {
+            (echo @ Echo::Prompt(_), _) if self.mode == mode => echo,
+            (Echo::Message(text), Mode::Prompt(prompt))
+                if self.mode != mode && prompt.matches_echo(&text) =>
+            {
+                Echo::Prompt(text)
+            }
+            (echo, _) => Echo::Notice(echo.into_text()),
+        };
         self.mode = mode;
+        self
+    }
+
+    /// The active prompt, only while its input is shown in the echo area (I-47).
+    #[must_use]
+    pub const fn echoed_prompt(&self) -> Option<&Prompt> {
+        match (&self.mode, &self.echo) {
+            (Mode::Prompt(prompt), Echo::Prompt(_)) => Some(prompt),
+            _ => None,
+        }
+    }
+
+    /// Installs a prompt and shows its input and cursor in the echo area.
+    /// A `notice` temporarily replaces the prompt display without changing its input.
+    #[must_use]
+    pub fn with_prompt(mut self, prompt: Prompt, notice: Option<String>) -> Self {
+        self.echo = match notice {
+            Some(text) => Echo::Notice(text),
+            None => Echo::Prompt(prompt.echo()),
+        };
+        self.mode = Mode::Prompt(prompt);
         self
     }
 
@@ -162,26 +226,34 @@ impl Editor {
         rec: RecoveredFile,
         message: impl Into<String>,
     ) -> Self {
-        let text = message.into();
+        let pending = PendingRecovery {
+            id,
+            recovered: rec,
+            text: message.into(),
+        };
         if matches!(self.mode, Mode::Confirm { .. }) {
-            self.pending_recoveries.push((id, rec, text));
+            self.pending_recoveries.push_back(pending);
             self
         } else {
-            self.confirm_recovery(id, rec, text)
+            self.confirm_recovery(pending)
         }
     }
 
-    fn confirm_recovery(self, id: BufferId, rec: RecoveredFile, text: String) -> Self {
-        self.confirm(Confirm::RecoverFile { id, recovered: rec }, text)
+    fn confirm_recovery(self, pending: PendingRecovery) -> Self {
+        let PendingRecovery {
+            id,
+            recovered,
+            text,
+        } = pending;
+        self.confirm(Confirm::RecoverFile { id, recovered }, text)
     }
 
     /// Advances to the next queued recovery prompt whose buffer still exists, if any.
     #[must_use]
     pub fn next_pending_recovery(mut self) -> Self {
-        while !self.pending_recoveries.is_empty() {
-            let (id, rec, text) = self.pending_recoveries.remove(0);
-            if self.buffers.iter().any(|b| b.id() == id) {
-                return self.confirm_recovery(id, rec, text);
+        while let Some(pending) = self.pending_recoveries.pop_front() {
+            if self.buffers.iter().any(|b| b.id() == pending.id) {
+                return self.confirm_recovery(pending);
             }
         }
         self
@@ -392,10 +464,65 @@ impl Editor {
         self.buffers.get_by_id(self.window().buffer)
     }
 
-    /// Replaces the buffer with `id` by `f` applied to it. Panics when `id` is unknown (I-20).
+    /// Updates buffer `id`, snapping visiting windows' anchors if the document root changes (I-01).
+    /// Changing the selected document's revision clears its command chain even on root reuse (I-38).
+    /// Panics when `id` is unknown (I-20).
     #[must_use]
     pub fn with_buffer(mut self, id: BufferId, f: impl FnOnce(Buffer) -> Buffer) -> Self {
+        let mut root_changed = false;
+        let mut revision_changed = false;
+        let mut old_groups = 0;
+        self.buffers = self.buffers.with_buffer(id, |buffer| {
+            let old_text = buffer.text().clone();
+            let old_revision = Arc::clone(buffer.revision());
+            old_groups = buffer.undo().groups().len();
+            let buffer = f(buffer);
+            root_changed = !old_text.has_same_root(buffer.text());
+            revision_changed = !Arc::ptr_eq(&old_revision, buffer.revision());
+            buffer
+        });
+        if self.window().buffer == id {
+            let groups = self.buffer().undo().groups().len();
+            if revision_changed {
+                self.selected_document_replaced();
+            } else if groups < old_groups {
+                self.rebase_undo_chain(old_groups - groups, groups);
+            } else if groups > old_groups {
+                // Installing an untrimmed snapshot must not resurrect an older chain.
+                self.clear_undo_chain();
+            }
+        }
+        if root_changed {
+            self.snap_window_anchors(id, false)
+        } else {
+            self
+        }
+    }
+
+    /// Replaces the whole text, snaps point, and resets vertical scroll in affected windows.
+    /// Invalidates the selected buffer's command chain and active search or query replacement.
+    pub(crate) fn replace_buffer_text(
+        mut self,
+        id: BufferId,
+        f: impl FnOnce(Buffer) -> Buffer,
+    ) -> Self {
         self.buffers = self.buffers.with_buffer(id, f);
+        if self.window().buffer == id {
+            self.selected_document_replaced();
+        }
+        self.snap_window_anchors(id, true)
+    }
+
+    /// Warms the syntax cache without changing text or revisiting window anchors.
+    pub(crate) fn ensure_syntax_cache(
+        mut self,
+        id: BufferId,
+        def: &SyntaxDef,
+        through: usize,
+    ) -> Self {
+        self.buffers = self
+            .buffers
+            .with_buffer(id, |b| b.ensure_syntax_cache(def, through));
         self
     }
 
@@ -406,18 +533,56 @@ impl Editor {
         self.with_buffer(id, f)
     }
 
+    /// Sets or clears the selected buffer's mark without moving any window (I-01).
+    #[must_use]
+    pub fn set_mark(mut self, mark: Option<usize>) -> Self {
+        let id = self.window().buffer;
+        self.buffers = self.buffers.with_buffer(id, |b| b.set_mark(mark));
+        self
+    }
+
+    pub(crate) fn deactivate_mark(mut self) -> Self {
+        let id = self.window().buffer;
+        self.buffers = self.buffers.with_buffer(id, Buffer::deactivate_mark);
+        self
+    }
+
     /// Snaps `point` and resets `top` for every window displaying buffer `id` (I-01).
     #[must_use]
     pub fn snap_windows_for_buffer(mut self, id: BufferId) -> Self {
         if self.window().buffer == id {
-            self.last = LastCommand::Other;
+            self.clear_command_chain();
         }
+        self.snap_window_anchors(id, true)
+    }
+
+    fn selected_document_replaced(&mut self) {
+        self.clear_command_chain();
+        let notice = match self.mode {
+            Mode::Isearch(_) => "Search canceled: buffer contents changed",
+            Mode::QueryReplace(_) => "Query replace canceled: buffer contents changed",
+            _ => return,
+        };
+        self.mode = Mode::normal();
+        self.echo = Echo::Notice(notice.into());
+    }
+
+    fn clear_command_chain(&mut self) {
+        self.last = LastCommand::Other;
+        self.prev = LastCommand::Other;
+    }
+
+    fn snap_window_anchors(mut self, id: BufferId, reset_top: bool) -> Self {
         let text = self.buffers.get_by_id(id).text();
         self.windows = self.windows.map_windows(&|w| {
             if w.buffer == id {
                 Window {
                     point: text.floor_boundary(w.point),
-                    top: 0,
+                    top: if reset_top {
+                        0
+                    } else {
+                        crate::line_start(text, w.top)
+                    },
                     ..w
                 }
             } else {
@@ -478,7 +643,7 @@ mod tests {
                 prefix: Prefix::None
             }
         );
-        assert_eq!(ed.message, "Quit");
+        assert_eq!(ed.message(), "Quit");
     }
 
     #[test]
@@ -488,6 +653,22 @@ mod tests {
         let ed = ed.with_buffer(b2, Buffer::mark_modified);
         assert!(!ed.buffer_by_id(BufferId(0)).modified());
         assert!(ed.buffer_by_id(b2).modified());
+    }
+
+    #[test]
+    fn metadata_only_buffer_update_preserves_windows() {
+        let ed = editor_with("abcd")
+            .with_window(|w| Window {
+                point: 3,
+                top: 2,
+                ..w
+            })
+            .with_windows(|wm| wm.split(Dir::Below));
+        let windows = ed.windows().clone();
+
+        let ed = ed.with_current_buffer(|b| b.set_view_only(true));
+        assert!(ed.buffer().view_only());
+        assert_eq!(ed.windows(), &windows);
     }
 
     #[test]
@@ -585,6 +766,30 @@ mod tests {
         assert_eq!(ed.keymap().lookup(&key), Some("forward-char"));
         assert_eq!(text(&ed), "kept");
         assert_eq!(ed.message(), "kept message");
+    }
+
+    #[test]
+    fn replacing_text_snaps_only_windows_visiting_that_buffer() {
+        let ed = editor_with("abcdef").with_window(|w| Window {
+            point: 5,
+            top: 2,
+            ..w
+        });
+        let id = ed.window().buffer;
+        let (ed, other) = ed.add_buffer("other", Doc::from_bytes(b"unrelated"), Backing::None);
+        let ed = ed
+            .with_windows(|wm| wm.split(Dir::Below))
+            .with_window(|w| Window { point: 4, ..w })
+            .with_windows(|wm| wm.next_window().split(Dir::Right).next_window());
+        let ed = ed.show_buffer_in_window(2, other).move_point(6);
+        let unrelated = *ed.window();
+
+        let ed = ed.with_buffer(id, |b| b.with_text(Doc::from_bytes("가".as_bytes())));
+        for index in [0, 1] {
+            let w = ed.windows().layout().leaf(index);
+            assert_eq!((w.buffer, w.point, w.top), (id, 3, 0));
+        }
+        assert_eq!(*ed.window(), unrelated);
     }
 
     #[test]

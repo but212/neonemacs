@@ -6,7 +6,6 @@ use crate::effect::Effects;
 use crate::undo::{Edit, RecordedEdit};
 use crate::width::{column, unit_width};
 use crate::{BufferId, Doc, Unit};
-use alloc::borrow::ToOwned;
 use alloc::vec::Vec;
 
 impl Editor {
@@ -120,8 +119,46 @@ impl Editor {
     /// Ends the current undo group.
     #[must_use]
     pub fn boundary(self) -> Self {
+        self.close_undo_group().0
+    }
+
+    fn close_undo_group(mut self) -> (Self, usize) {
+        let id = self.window().buffer;
         let limit = self.settings.config.undo_limit();
-        self.with_current_buffer(|b| b.close_undo(limit))
+        let old_groups = self.buffer().undo().groups().len();
+        self.buffers = self.buffers.with_buffer(id, |b| b.close_undo(limit));
+        let groups = self.buffer().undo().groups().len();
+        let dropped = old_groups - groups;
+        if dropped > 0 {
+            self.rebase_undo_chain(dropped, groups);
+        }
+        (self, dropped)
+    }
+
+    pub(super) fn rebase_undo_chain(&mut self, dropped: usize, groups: usize) {
+        let rebase = |command| match command {
+            LastCommand::Undo { next, redo_count } => LastCommand::Undo {
+                next: next.saturating_sub(dropped),
+                redo_count: redo_count.min(groups),
+            },
+            LastCommand::Redo { next, remaining } => {
+                let (next, remaining) = next
+                    .checked_sub(dropped)
+                    .map_or((0, 0), |i| (i, remaining.min(i + 1)));
+                LastCommand::Redo { next, remaining }
+            }
+            other => other,
+        };
+        self.last = rebase(self.last);
+        self.prev = rebase(self.prev);
+    }
+
+    pub(super) fn clear_undo_chain(&mut self) {
+        for command in [&mut self.last, &mut self.prev] {
+            if matches!(command, LastCommand::Undo { .. } | LastCommand::Redo { .. }) {
+                *command = LastCommand::Other;
+            }
+        }
     }
 
     #[must_use]
@@ -199,12 +236,15 @@ impl Editor {
                 break;
             }
         }
-        let mut ed = self.boundary();
+        if dropped > 0 {
+            self.rebase_undo_chain(dropped, self.buffer().undo().groups().len());
+        }
+        let (mut ed, closed_dropped) = self.close_undo_group();
         // The group opened on text equal to the saved one, so undoing all of it restores that text (I-41).
         if complete && clean_epoch == Some(ed.buffer_by_id(id).epoch()) {
             ed = ed.with_buffer(id, Buffer::restore_clean);
         }
-        (ed, complete.then_some(dropped))
+        (ed, complete.then_some(dropped + closed_dropped))
     }
 
     /// Keeps an active undo/redo chain alive when `undo` or `redo` cannot advance.
@@ -218,16 +258,18 @@ impl Editor {
         self
     }
 
-    /// Emacs-style undo. Consecutive undos walk back through the log; any other
-    /// command starts the next undo from the newest group, which undoes the last undo.
+    /// Compatibility adapter: undo without changing the caller's pending effects.
+    /// Use [`crate::step`] to run `undo` with the full command lifecycle.
     #[must_use]
     pub fn undo(self, fx: Effects) -> (Self, Effects) {
         (self.undo_command(), fx)
     }
 
+    /// Emacs-style undo. Consecutive undos walk back through the log; any other
+    /// command starts the next undo from the newest group, which undoes the last undo.
     #[must_use]
     pub(crate) fn undo_command(self) -> Self {
-        let mut ed = self.boundary();
+        let ed = self.boundary();
         let id = ed.window().buffer;
         let groups = ed.buffer_by_id(id).undo().groups().len();
         let (idx, prev_redo) = match ed.prev {
@@ -237,8 +279,9 @@ impl Editor {
             _ => (groups.checked_sub(1), 0),
         };
         let Some(idx) = idx else {
-            "No further undo information".clone_into(&mut ed.message);
-            return ed.preserve_undo_chain();
+            return ed
+                .set_message("No further undo information")
+                .preserve_undo_chain();
         };
         let (ed, dropped) = ed.apply_undo_group(id, idx);
         let Some(dropped) = dropped else {
@@ -253,15 +296,17 @@ impl Editor {
         ed
     }
 
-    /// Redoes undone groups from an active undo/redo chain without breaking it.
+    /// Compatibility adapter: redo without changing the caller's pending effects.
+    /// Use [`crate::step`] to run `redo` with the full command lifecycle.
     #[must_use]
     pub fn redo(self, fx: Effects) -> (Self, Effects) {
         (self.redo_command(), fx)
     }
 
+    /// Redoes undone groups from an active undo/redo chain without breaking it.
     #[must_use]
     pub(crate) fn redo_command(self) -> Self {
-        let mut ed = self.boundary();
+        let ed = self.boundary();
         let id = ed.window().buffer;
         let groups = ed.buffer_by_id(id).undo().groups().len();
         let target = match ed.prev {
@@ -274,8 +319,9 @@ impl Editor {
             _ => None,
         };
         let Some((target, prev_rem)) = target else {
-            "No further redo information".clone_into(&mut ed.message);
-            return ed.preserve_undo_chain();
+            return ed
+                .set_message("No further redo information")
+                .preserve_undo_chain();
         };
         let (ed, dropped) = ed.apply_undo_group(id, target);
         let Some(dropped) = dropped else {
@@ -292,6 +338,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::ToOwned;
     use alloc::format;
     use alloc::vec;
 
@@ -614,7 +661,7 @@ mod tests {
         let ed = editor_with("hello").with_current_buffer(|b| b.set_view_only(true));
         let (ed, applied) = ed.apply(Edit::insert(0, b"x".as_slice()));
         assert!(applied.is_none());
-        assert_eq!(ed.message, "Buffer is read-only");
+        assert_eq!(ed.message(), "Buffer is read-only");
     }
 
     #[test]
@@ -622,7 +669,7 @@ mod tests {
         let ed = editor_with("hello").with_current_buffer(|b| b.set_view_only(true));
         let ed = ed.delete_only(2, 2);
         assert_eq!(text(&ed), "hello");
-        assert_eq!(ed.message, "");
+        assert_eq!(ed.message(), "");
     }
 
     #[test]

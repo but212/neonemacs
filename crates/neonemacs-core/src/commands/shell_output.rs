@@ -54,10 +54,9 @@ pub fn shell_done(ed: Editor, result: Result<String, String>) -> Editor {
 
 /// Makes `text` the whole content of buffer `id` and leaves the buffer clean.
 fn fill_buffer(ed: Editor, id: BufferId, text: &str) -> Editor {
-    ed.with_buffer(id, |b| {
+    ed.replace_buffer_text(id, |b| {
         b.with_text(Doc::from_bytes(text.as_bytes())).mark_clean()
     })
-    .snap_windows_for_buffer(id)
 }
 
 /// Makes `text` the whole content of the buffer named `name`, which is created if it is missing.

@@ -19,8 +19,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub fn prompt(ed: Editor, label: &str, purpose: Purpose) -> Editor {
-    ed.set_message(label)
-        .set_mode(Mode::Prompt(Prompt::new(label, purpose)))
+    ed.with_prompt(Prompt::new(label, purpose), None)
 }
 
 /// Matching built-in and registered Lua command names, sorted and deduplicated for `M-x`.
@@ -144,9 +143,7 @@ pub fn prompt_key(ed: Editor, key: Key, fx: Effects) -> (Editor, Effects) {
     } else if let Some(c) = key.text() {
         p.before.push(c);
     }
-    let msg = note.unwrap_or_else(|| p.echo());
-    let ed = ed.set_message(msg).set_mode(Mode::Prompt(p));
-    (ed, fx)
+    (ed.with_prompt(p, note), fx)
 }
 
 fn submit(ed: Editor, p: Prompt, fx: Effects) -> (Editor, Effects) {

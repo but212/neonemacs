@@ -31,7 +31,9 @@ mod window;
 pub use buffer::{Buffer, BufferId};
 pub use commands::{is_builtin, record_init_error, request_open, switch_to, word_range};
 pub use config::{Config, Setting, ShellSpec, Toggles, Value};
-pub use editor::{CANCEL_MESSAGE, Confirm, Editor, LastCommand, Mode, Prefix, Window};
+pub use editor::{
+    CANCEL_MESSAGE, Confirm, Editor, LastCommand, MatchKind, Mode, Prefix, Prompt, Purpose, Window,
+};
 pub use eol::{Eol, EolStreamDecoder, encode_doc_eol};
 pub use file::{Backing, DiskState, FilePath, ReadOutcome};
 pub use keymap::{AliasTarget, Code, Key, KeySeq, parse_key, parse_key_seq, parse_single_char};

@@ -119,8 +119,7 @@ pub fn confirmed(ed: Editor, question: Confirm, fx: Effects) -> (Editor, Effects
             let mut fx = fx;
             fx.push(Effect::DeleteRecovery(cleanup));
             let ed = ed
-                .with_buffer(id, |b| b.with_text(doc).set_eol(eol).mark_modified())
-                .snap_windows_for_buffer(id)
+                .replace_buffer_text(id, |b| b.with_text(doc).set_eol(eol).mark_modified())
                 .set_message("Recovered from crash backup");
             (ed, fx)
         }

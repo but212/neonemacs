@@ -130,7 +130,7 @@ pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
         "set_mark",
         lua.create_function(|lua, pos: Option<usize>| {
             let ctx = active_context(lua)?;
-            mutate_editor(&ctx.cell, |ed| ed.with_current_buffer(|b| b.set_mark(pos)));
+            mutate_editor(&ctx.cell, |ed| ed.set_mark(pos));
             Ok(())
         })?,
     )?;
@@ -201,13 +201,20 @@ mod tests {
     }
 
     #[test]
-    fn set_mark_snaps_to_unit_boundary() {
+    fn set_mark_snaps_to_unit_boundary_without_moving_window() {
         let lua = new_state().unwrap();
         let ed = Editor::new(Config::default())
-            .with_current_buffer(|b| b.with_text(Doc::from_bytes("가".as_bytes())));
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes("가".as_bytes())))
+            .with_window(|w| Window {
+                point: 3,
+                top: 3,
+                ..w
+            });
+        let window = *ed.window();
         let (ed, res) = script(&lua, ed, "buffer.set_mark(1)");
         res.unwrap();
         assert_eq!(ed.buffer().mark(), Some(0));
+        assert_eq!(*ed.window(), window);
 
         let (ed, res) = script(&lua, ed, "buffer.set_mark(999)");
         res.unwrap();

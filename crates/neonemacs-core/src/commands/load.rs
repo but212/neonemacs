@@ -123,10 +123,9 @@ pub fn file_read(
         }
         ReadTarget::Revert(id) => {
             let ed = ed
-                .with_buffer(id, |b| {
+                .replace_buffer_text(id, |b| {
                     b.replace_from_disk(doc, Backing::file(path, disk), eol)
                 })
-                .snap_windows_for_buffer(id)
                 .set_message("Reverted");
             (ed, None)
         }
@@ -500,6 +499,65 @@ mod tests {
         assert!(ed_yes.buffer().modified());
         assert_eq!(ed_yes.buffer().backing().disk(), disk);
         assert_eq!(fx_yes, [Effect::DeleteRecovery(cleanup)]);
+    }
+
+    #[test]
+    fn pending_recoveries_keep_order_and_skip_killed_buffers() {
+        use crate::effect::{RecoveredFile, RecoveryCleanup, RecoverySnapshotRef};
+        use crate::keymap::{Code, Key};
+
+        let (ed, first) = Editor::default().add_buffer("first", Doc::default(), Backing::None);
+        let (ed, killed) = ed.add_buffer("killed", Doc::default(), Backing::None);
+        let (ed, next) = ed.add_buffer("next", Doc::default(), Backing::None);
+        let (mut ed, last) = ed.add_buffer("last", Doc::default(), Backing::None);
+        let recovery = |id: BufferId| RecoveredFile {
+            doc: Doc::from_bytes(b"recovered"),
+            eol: Eol::Lf,
+            cleanup: RecoveryCleanup {
+                directory: b"/state".to_vec(),
+                directory_id: [1, 2],
+                snapshots: alloc::vec![RecoverySnapshotRef {
+                    name: b"1-1-abc.rec".to_vec(),
+                    file_id: [1, id.0.into()],
+                }],
+            },
+        };
+        let active_recovery = |ed: &Editor| match ed.mode() {
+            Mode::Confirm {
+                kind: Confirm::RecoverFile { id, .. },
+                ..
+            } => Some(*id),
+            _ => None,
+        };
+        for id in [first, killed, next, last] {
+            let (updated, fx) = step(
+                ed,
+                Event::RecoveryProbed {
+                    id,
+                    result: Ok(Some(recovery(id))),
+                },
+            );
+            ed = updated;
+            assert!(fx.is_empty());
+            assert_eq!(active_recovery(&ed), Some(first));
+        }
+        let ed = ed.kill_buffer_id(killed);
+
+        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('?'))));
+        assert!(fx.is_empty());
+        assert_eq!(active_recovery(&ed), Some(first));
+
+        let (ed, fx) = step(ed, Event::Key(Key::ctrl('g')));
+        assert!(fx.is_empty());
+        assert_eq!(active_recovery(&ed), Some(next));
+
+        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('n'))));
+        assert_eq!(fx, [Effect::DeleteRecovery(recovery(next).cleanup)]);
+        assert_eq!(active_recovery(&ed), Some(last));
+
+        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Esc)));
+        assert!(fx.is_empty());
+        assert_eq!(ed.mode(), &Mode::normal());
     }
 
     #[test]

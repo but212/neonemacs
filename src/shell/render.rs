@@ -306,21 +306,23 @@ pub fn render_windows_into(
     }
 
     if rows > 0 && cols > 0 {
-        let message = match ed.mode() {
-            Mode::Prompt(p) if p.matches_echo(ed.message()) => {
-                let want = (p.cursor_width(m) + 1).saturating_sub(cols);
-                let (rest, skipped) = skip_cells(ed.message(), want, m);
-                let x = p.cursor_width(m).saturating_sub(skipped);
-                cursor = (x.min(cols.saturating_sub(1)), rows - 1);
-                rest
+        let message = if let Some(p) = ed.echoed_prompt() {
+            let width = p.cursor_width(m);
+            let want = (width + 1).saturating_sub(cols);
+            let (rest, skipped) = skip_cells(ed.message(), want, m);
+            let x = width.saturating_sub(skipped);
+            cursor = (x.min(cols.saturating_sub(1)), rows - 1);
+            rest
+        } else {
+            match ed.mode() {
+                Mode::Normal {
+                    prefix: Prefix::CtlX,
+                } if ed.config().echo_prefix() => "C-x-",
+                Mode::Normal {
+                    prefix: Prefix::Meta,
+                } if ed.config().echo_prefix() => "ESC-",
+                _ => ed.message(),
             }
-            Mode::Normal {
-                prefix: Prefix::CtlX,
-            } if ed.config().echo_prefix() => "C-x-",
-            Mode::Normal {
-                prefix: Prefix::Meta,
-            } if ed.config().echo_prefix() => "ESC-",
-            _ => ed.message(),
         };
         let start = (rows - 1) * cols;
         fit_into(grid, start, cols, message, ' ', m);
@@ -1014,6 +1016,27 @@ mod tests {
     }
 
     #[test]
+    fn custom_prompt_owns_the_echo_cursor_until_a_notice() {
+        use crate::core::{Prompt, Purpose};
+
+        let mut prompt = Prompt::new("Custom: ", Purpose::FindFile);
+        prompt.before.push('a');
+        prompt.after.push('b');
+        let ed = Editor::default().with_prompt(prompt, None);
+        let rendered = frame(&ed, 40, 4);
+        assert!(rendered.row_strings()[3].starts_with("Custom: ab"));
+        assert_eq!(rendered.cursor, (9, 3));
+
+        let ed = ed.set_message("Custom: ab");
+        assert_eq!(frame(&ed, 40, 4).cursor, (0, 0));
+        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('x'))));
+        assert!(fx.is_empty());
+        let rendered = frame(&ed, 40, 4);
+        assert!(rendered.row_strings()[3].starts_with("Custom: axb"));
+        assert_eq!(rendered.cursor, (10, 3));
+    }
+
+    #[test]
     fn prompt_cursor_scroll_and_note_message_behavior() {
         let open_find_file = || {
             let mut ed = Editor::new(Config::default());
@@ -1043,6 +1066,14 @@ mod tests {
 
         let ed = open_find_file().set_message("No match");
         assert_eq!(frame(&ed, 40, 4).cursor, (0, 0));
+
+        let ed = open_find_file();
+        let same_text = ed.message().to_owned();
+        let ed = ed.set_message(same_text);
+        assert_eq!(frame(&ed, 40, 4).cursor, (0, 0));
+        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('a'))));
+        assert!(fx.is_empty());
+        assert_eq!(frame(&ed, 40, 4).cursor, (12, 3));
     }
 
     #[test]

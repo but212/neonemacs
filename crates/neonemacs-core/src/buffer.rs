@@ -3,6 +3,7 @@
 
 use alloc::borrow::ToOwned;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use weave_tree::DocError;
 
@@ -62,6 +63,9 @@ pub struct Buffer {
     modified: bool,
     /// Counts changes of the text that `modified` is measured against (I-41).
     epoch: u32,
+    /// Edit and replacement identity (I-38). Pointer identity is used for change detection,
+    /// while `Buffer` equality compares the unit payload, not the allocation.
+    revision: Arc<()>,
     view_only: bool,
     mark: Mark,
     /// Point when this buffer was last left by its window (anchor, I-01).
@@ -82,6 +86,7 @@ impl Buffer {
             undo: UndoLog::new(),
             modified: false,
             epoch: 0,
+            revision: Arc::new(()),
             view_only: false,
             mark: Mark::Unset,
             saved_point: 0,
@@ -103,6 +108,16 @@ impl Buffer {
     #[must_use]
     pub const fn text(&self) -> &Doc {
         &self.text
+    }
+
+    pub(crate) const fn revision(&self) -> &Arc<()> {
+        &self.revision
+    }
+
+    fn advance_revision(&mut self) {
+        // Only a shared revision can be compared against another snapshot. Fork it on mutation
+        // without allocating on the unshared editing path.
+        let _ = Arc::make_mut(&mut self.revision);
     }
 
     #[must_use]
@@ -281,6 +296,7 @@ impl Buffer {
         self.text = text;
         self.undo = UndoLog::new();
         self.epoch = self.epoch.wrapping_add(1);
+        self.advance_revision();
         self.saved_point = self.text.floor_boundary(self.saved_point);
         self.mark = self.mark.map(|m| self.text.floor_boundary(m));
         self.syntax_cache.clear();
@@ -355,6 +371,7 @@ impl Buffer {
                 (Edit::SetEol { from: to, to: from }, None)
             }
         };
+        self.advance_revision();
         if let Some(off) = edit_offset {
             let line = line_at(&self.text, off.min(self.text.total_bytes()));
             self.syntax_cache.truncate(line);

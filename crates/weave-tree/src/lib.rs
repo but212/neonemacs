@@ -680,6 +680,17 @@ impl WeaveTree {
         is_boundary_in_slice(slice, offset - slice_start)
     }
 
+    /// Tests in constant time whether the trees share a root or are both empty.
+    /// Trees with different roots can still contain equal text.
+    #[must_use]
+    pub fn has_same_root(&self, other: &Self) -> bool {
+        match (&self.root, &other.root) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+
     fn locate_slice(&self, offset: usize) -> (&[u8], usize) {
         let root = self.root.as_ref().expect("offset < total_bytes");
         locate_slice_bytes(root, offset)
@@ -761,6 +772,19 @@ impl Eq for WeaveTree {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_identity_distinguishes_sharing_from_equal_contents() {
+        let empty = WeaveTree::default();
+        let tree = WeaveTree::from_bytes(b"text");
+        let equal = WeaveTree::from_bytes(b"text");
+
+        assert!(empty.has_same_root(&WeaveTree::default()));
+        assert!(!empty.has_same_root(&tree));
+        assert!(tree.has_same_root(&tree.clone()));
+        assert_eq!(tree, equal);
+        assert!(!tree.has_same_root(&equal));
+    }
 
     #[test]
     fn builder_resumes_direct_slicing_after_a_split_utf8_unit() {
