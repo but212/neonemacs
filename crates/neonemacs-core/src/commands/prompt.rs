@@ -24,7 +24,7 @@ pub fn prompt(ed: Editor, label: &str, purpose: Purpose) -> Editor {
 
 /// Matching built-in and registered Lua command names, sorted and deduplicated for `M-x`.
 fn command_names<'a>(ed: &'a Editor, prefix: &str) -> Vec<&'a str> {
-    let mut names: Vec<_> = BUILTINS
+    let mut names: Vec<&str> = BUILTINS
         .iter()
         .map(|(n, _)| *n)
         .chain(ed.commands().iter().map(String::as_str))
@@ -78,7 +78,7 @@ fn complete(ed: &Editor, mut p: Prompt) -> (Prompt, Option<String>) {
                     }
                     name.to_owned()
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<String>>()
                 .join("  ");
             (p, Some(list))
         }

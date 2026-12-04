@@ -59,7 +59,7 @@ fn parse_optional_string_array(
     }
     (1..=len)
         .map(|i| parse_strict_string(&table.raw_get(i)?, err_msg))
-        .collect::<mlua::Result<Vec<_>>>()
+        .collect::<mlua::Result<Vec<String>>>()
         .map(Some)
 }
 

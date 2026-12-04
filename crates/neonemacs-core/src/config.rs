@@ -572,6 +572,6 @@ mod tests {
             }
         }
         let indexes: Vec<usize> = Setting::ALL.iter().map(|&s| index(s)).collect();
-        assert_eq!(indexes, (0..15).collect::<Vec<_>>());
+        assert_eq!(indexes, (0..15).collect::<Vec<usize>>());
     }
 }

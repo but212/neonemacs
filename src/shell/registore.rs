@@ -183,7 +183,7 @@ pub(crate) fn persist(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::fs::{self, DirEntry};
 
     #[test]
     fn persist_with_roundtrip() {
@@ -193,7 +193,7 @@ mod tests {
         let doc = Doc::from_bytes(payload.as_bytes());
 
         persist_with(&path, &doc, Eol::Lf, None).unwrap();
-        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+        let leftover_tmps: Vec<DirEntry> = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
@@ -238,7 +238,7 @@ mod tests {
         let doc = Doc::from_bytes(b"should not survive");
         let err = persist_with(&target_dir, &doc, Eol::Lf, None).unwrap_err();
         assert_ne!(err.kind(), io::ErrorKind::NotFound);
-        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+        let leftover_tmps: Vec<DirEntry> = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
@@ -321,7 +321,7 @@ mod tests {
         let err = persist_with(&target, &doc, Eol::Lf, Some(perms)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+        let leftover_tmps: Vec<DirEntry> = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))

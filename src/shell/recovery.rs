@@ -438,7 +438,7 @@ fn decode_name(bytes: Vec<u8>) -> io::Result<OsString> {
         if !remainder.is_empty() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let wide: Vec<_> = chunks.iter().copied().map(u16::from_le_bytes).collect();
+        let wide: Vec<u16> = chunks.iter().copied().map(u16::from_le_bytes).collect();
         if wide.contains(&0) {
             return Err(io::ErrorKind::InvalidInput.into());
         }

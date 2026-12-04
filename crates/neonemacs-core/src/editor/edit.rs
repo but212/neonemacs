@@ -221,7 +221,7 @@ impl Editor {
     fn apply_undo_group(mut self, id: BufferId, idx: usize) -> (Self, Option<usize>) {
         let (clean_epoch, inverses) = {
             let group = &self.buffer_by_id(id).undo().groups()[idx];
-            let inverses: Vec<_> = group.edits().iter().rev().cloned().collect();
+            let inverses: Vec<RecordedEdit> = group.edits().iter().rev().cloned().collect();
             (group.clean_epoch(), inverses)
         };
         let mut dropped = 0;

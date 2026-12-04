@@ -1641,11 +1641,11 @@ mod tests {
             &[Some((0, 2))],
         );
         assert_eq!(
-            full.iter().map(|c| c.glyph.as_str()).collect::<Vec<_>>(),
+            full.iter().map(|c| c.glyph.as_str()).collect::<Vec<&str>>(),
             [" ", " ", " ", " ", " ", " ", " ", " ", "x", " "]
         );
         assert_eq!(
-            full.iter().map(|c| c.reverse).collect::<Vec<_>>(),
+            full.iter().map(|c| c.reverse).collect::<Vec<bool>>(),
             [true, true, true, true, true, true, true, true, true, false]
         );
 
@@ -1661,11 +1661,14 @@ mod tests {
             &[Some((0, 2))],
         );
         assert_eq!(
-            clipped.iter().map(|c| c.glyph.as_str()).collect::<Vec<_>>(),
+            clipped
+                .iter()
+                .map(|c| c.glyph.as_str())
+                .collect::<Vec<&str>>(),
             [" ", " ", " ", " ", "x", " "]
         );
         assert_eq!(
-            clipped.iter().map(|c| c.reverse).collect::<Vec<_>>(),
+            clipped.iter().map(|c| c.reverse).collect::<Vec<bool>>(),
             [true, true, true, true, true, false]
         );
 
@@ -1684,11 +1687,14 @@ mod tests {
             clipped_both
                 .iter()
                 .map(|c| c.glyph.as_str())
-                .collect::<Vec<_>>(),
+                .collect::<Vec<&str>>(),
             [" ", " ", "$"]
         );
         assert_eq!(
-            clipped_both.iter().map(|c| c.reverse).collect::<Vec<_>>(),
+            clipped_both
+                .iter()
+                .map(|c| c.reverse)
+                .collect::<Vec<bool>>(),
             [true, true, false]
         );
     }

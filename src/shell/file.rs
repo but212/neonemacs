@@ -95,6 +95,8 @@ pub fn save_doc(path: &Path, eol: Eol, doc: &Doc) -> io::Result<DiskState> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
     use super::*;
 
     #[test]
@@ -145,7 +147,7 @@ mod tests {
         let path = dir.path().join("f.txt");
         let state = save_doc(&path, Eol::Lf, &Doc::from_bytes(b"hi")).unwrap();
         assert!(matches!(state, DiskState::Known { size: 2, .. }));
-        let names: Vec<_> = fs::read_dir(dir.path())
+        let names: Vec<OsString> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
@@ -213,10 +215,14 @@ mod tests {
             data: b"hello",
             pos: 0,
         };
-        let out = read_doc_chunks(reader, Vec::new(), |mut acc, chunk| -> Result<_, ()> {
-            acc.extend_from_slice(chunk);
-            Ok(acc)
-        })
+        let out = read_doc_chunks(
+            reader,
+            Vec::new(),
+            |mut acc, chunk| -> Result<Vec<u8>, ()> {
+                acc.extend_from_slice(chunk);
+                Ok(acc)
+            },
+        )
         .unwrap();
         assert_eq!(out, b"hello");
     }
