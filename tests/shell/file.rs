@@ -346,6 +346,41 @@ fn confirmed_external_writes_without_recheck() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn save_as_through_a_windows_alias_keeps_the_existing_name_and_marks_clean() {
+    for alias in ["note.txt", "Note.txt."] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Note.txt");
+        let requested = dir.path().join(alias);
+        fs::write(&target, b"old").unwrap();
+
+        let ed = keys(typ(Editor::default(), "new"), "M-x");
+        let ed = keys(typ(ed, "write-file"), "RET");
+        let ed = keys(typ(ed, requested.to_str().unwrap()), "RET");
+        assert!(matches!(
+            ed.mode(),
+            Mode::Confirm {
+                kind: Confirm::OverwriteFile { .. },
+                ..
+            }
+        ));
+        let ed = keys(ed, "y");
+
+        assert!(!ed.buffer().modified(), "{alias}: {}", ed.message());
+        assert_eq!(
+            ed.buffer().file_path(),
+            Some(core_path(&requested).as_str())
+        );
+        assert_eq!(fs::read(target).unwrap(), b"new");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsStr::new("Note.txt")]);
+    }
+}
+
 #[test]
 fn save_symlink_target_and_stat_disk_consistency() {
     let dir = tempfile::tempdir().unwrap();

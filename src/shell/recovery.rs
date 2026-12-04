@@ -3,8 +3,8 @@
 mod format;
 
 use crate::core::effect::{RecoveredFile, RecoveryCleanup, RecoverySnapshotRef};
-use crate::core::{BufferId, Doc, DocBuilder, Eol, EolStreamDecoder, FilePath};
-use crate::shell::{file, registore, xdg_env_path};
+use crate::core::{BufferId, Doc, DocBuilder, Eol, EolStreamDecoder, FilePath, encode_doc_eol};
+use crate::shell::{file, xdg_env_path};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, DirBuilder, File, OpenOptions};
 use format::{
@@ -292,16 +292,21 @@ fn write_recovery_snapshot(dir: &Dir, pid: u32, snap: &RecoverySnapshot) -> io::
     };
     #[cfg(not(unix))]
     let perms = None;
-    registore::persist(
-        dir,
-        Path::new(&name),
-        &header,
-        &snap.doc,
-        snap.eol,
-        perms,
-        None,
-    )?;
+    persist_snapshot(dir, name.as_ref(), &header, snap, perms)?;
     Ok(name)
+}
+
+fn persist_snapshot(
+    dir: &Dir,
+    name: &OsStr,
+    header: &[u8],
+    snap: &RecoverySnapshot,
+    permissions: Option<fs::Permissions>,
+) -> io::Result<()> {
+    registore::persist(dir, name, permissions, None, |w| {
+        w.write_all(header)?;
+        encode_doc_eol(&snap.doc, snap.eol, |chunk| w.write_all(chunk))
+    })
 }
 
 /// Removes `.rec` files belonging to `pid` from a validated recovery directory (`I-65`).
@@ -823,13 +828,11 @@ mod tests {
         let older_file = dir
             .path()
             .join(recovery_file_name(101, BufferId(2), Some(target_path)));
-        registore::persist(
+        persist_snapshot(
             &directory,
-            Path::new(older_file.file_name().unwrap()),
+            older_file.file_name().unwrap(),
             &encode_header(101, &older_snap, 10).unwrap(),
-            &older_snap.doc,
-            older_snap.eol,
-            None,
+            &older_snap,
             None,
         )
         .unwrap();
@@ -845,13 +848,11 @@ mod tests {
         let newer_file = dir
             .path()
             .join(recovery_file_name(102, BufferId(3), Some(target_path)));
-        registore::persist(
+        persist_snapshot(
             &directory,
-            Path::new(newer_file.file_name().unwrap()),
+            newer_file.file_name().unwrap(),
             &encode_header(102, &newer_snap, 20).unwrap(),
-            &newer_snap.doc,
-            newer_snap.eol,
-            None,
+            &newer_snap,
             None,
         )
         .unwrap();
@@ -1066,13 +1067,11 @@ mod tests {
         let big_file = dir
             .path()
             .join(recovery_file_name(102, BufferId(2), Some(target_path)));
-        registore::persist(
+        persist_snapshot(
             &directory,
-            Path::new(big_file.file_name().unwrap()),
+            big_file.file_name().unwrap(),
             &encode_header(102, &big_snap, 50).unwrap(),
-            &big_snap.doc,
-            big_snap.eol,
-            None,
+            &big_snap,
             None,
         )
         .unwrap();
@@ -1088,13 +1087,11 @@ mod tests {
         let small_file = dir
             .path()
             .join(recovery_file_name(103, BufferId(3), Some(target_path)));
-        registore::persist(
+        persist_snapshot(
             &directory,
-            Path::new(small_file.file_name().unwrap()),
+            small_file.file_name().unwrap(),
             &encode_header(103, &small_snap, 10).unwrap(),
-            &small_snap.doc,
-            small_snap.eol,
-            None,
+            &small_snap,
             None,
         )
         .unwrap();

@@ -1,19 +1,22 @@
 //! File I/O for the shell: reads, atomic saves, and disk state (§8, A2, A12).
 
-use crate::core::{DiskState, Doc, Eol, EolStreamDecoder, ReadOutcome};
-use crate::shell::registore::persist_with;
+use crate::core::{DiskState, Doc, Eol, EolStreamDecoder, ReadOutcome, encode_doc_eol};
+use registore::{SaveDestination, persist_checked};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 fn state_of(meta: &fs::Metadata) -> DiskState {
-    meta.modified()
-        .map_or(DiskState::Unknown, |mtime| DiskState::Known {
-            mtime: mtime
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default(),
-            size: meta.len(),
-        })
+    disk_checkpoint(meta.modified(), meta.len())
+}
+
+fn disk_checkpoint(mtime: io::Result<std::time::SystemTime>, size: u64) -> DiskState {
+    mtime.map_or(DiskState::Unknown, |mtime| DiskState::Known {
+        mtime: mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default(),
+        size,
+    })
 }
 
 #[must_use]
@@ -83,14 +86,22 @@ fn read_streamed(file: &mut File, n: u64) -> io::Result<(Doc, Option<Eol>)> {
 /// # Errors
 /// Returns `io::Error` if canonicalization or atomic file writing fails.
 pub fn save_doc(path: &Path, eol: Eol, doc: &Doc) -> io::Result<DiskState> {
-    let target = if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
-        fs::canonicalize(path)?
-    } else {
-        path.to_path_buf()
-    };
-    let permissions = fs::metadata(&target).ok().map(|m| m.permissions());
-    persist_with(&target, doc, eol, permissions)?;
-    Ok(disk_state(&target))
+    save_doc_checked(path, eol, doc, |_| Ok(()))
+}
+
+/// Streams encoded document bytes and converts the resulting metadata to a disk checkpoint.
+pub(crate) fn save_doc_checked(
+    path: &Path,
+    eol: Eol,
+    doc: &Doc,
+    validate: impl Fn(SaveDestination<'_>) -> io::Result<()>,
+) -> io::Result<DiskState> {
+    let meta = persist_checked(path, validate, |w| {
+        encode_doc_eol(doc, eol, |chunk| w.write_all(chunk))
+    })?;
+    Ok(meta.map_or(DiskState::Unknown, |meta| {
+        disk_checkpoint(meta.modified().map(|mtime| mtime.into_std()), meta.len())
+    }))
 }
 
 #[cfg(test)]
