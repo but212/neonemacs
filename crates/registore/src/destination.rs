@@ -1,48 +1,55 @@
 //! Filesystem destination resolution and read-only comparison.
 
-use crate::{check_visited_parent, dir_id, meta_id, non_empty_parent, path_dir_id, persist_with};
+use crate::{FileId, non_empty_parent, open_ambient_dir};
 use cap_std::fs::{Dir, Metadata};
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-/// Follows a final symlink once, leaving parent traversal to the atomic writer.
-fn resolve_save_target(path: &Path) -> io::Result<PathBuf> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
-        fs::canonicalize(path)
-    } else {
-        Ok(path.to_path_buf())
-    }
+struct ResolvedSaveTarget {
+    key: PathBuf,
+    exists: bool,
 }
 
-enum ResolvedSaveTarget {
-    Existing(PathBuf),
-    Missing(PathBuf),
-}
-
-impl ResolvedSaveTarget {
-    fn key(&self) -> &Path {
-        match self {
-            Self::Existing(key) | Self::Missing(key) => key,
-        }
-    }
-}
-
+/// Preserve Win32's final-component spelling when there is no existing entry to resolve.
 fn missing_save_target(target: &Path) -> io::Result<ResolvedSaveTarget> {
     let (Some(parent), Some(name)) = (non_empty_parent(target), target.file_name()) else {
         return Err(io::Error::other("save target has no basename or parent"));
     };
     #[cfg(windows)]
-    let name = crate::windows::missing_basename(target, name)?;
-    Ok(ResolvedSaveTarget::Missing(
-        fs::canonicalize(parent)?.join(name),
-    ))
+    let normalized = {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+        use std::path::{Component, Prefix};
+
+        if !name.as_encoded_bytes().ends_with(b".") && !name.as_encoded_bytes().ends_with(b" ")
+            || matches!(target.components().next(), Some(Component::Prefix(prefix))
+                if prefix.kind().is_verbatim() || matches!(prefix.kind(), Prefix::DeviceNS(_)))
+        {
+            None
+        } else {
+            let mut wide: Vec<u16> = name.encode_wide().collect();
+            while matches!(wide.last(), Some(0x20 | 0x2e)) {
+                wide.pop();
+            }
+            let normalized = OsString::from_wide(&wide);
+            crate::stage::validate_basename(&normalized)?;
+            Some(normalized)
+        }
+    };
+    #[cfg(windows)]
+    let name = normalized.as_deref().unwrap_or(name);
+    Ok(ResolvedSaveTarget {
+        key: fs::canonicalize(parent)?.join(name),
+        exists: false,
+    })
 }
 
 /// Compares resolved destinations without changing the path passed to the atomic writer.
 fn save_target_key(target: &Path) -> io::Result<ResolvedSaveTarget> {
     match fs::canonicalize(target) {
-        Ok(key) => Ok(ResolvedSaveTarget::Existing(key)),
+        Ok(key) => Ok(ResolvedSaveTarget { key, exists: true }),
         Err(err) if err.kind() == io::ErrorKind::NotFound => missing_save_target(target),
         Err(err) => Err(err),
     }
@@ -56,7 +63,7 @@ fn visited_save_target_key(path: &Path) -> io::Result<Option<ResolvedSaveTarget>
     const MAX_LINKS: usize = 40;
     for _ in 0..MAX_LINKS {
         match fs::canonicalize(&target) {
-            Ok(key) => return Ok(Some(ResolvedSaveTarget::Existing(key))),
+            Ok(key) => return Ok(Some(ResolvedSaveTarget { key, exists: true })),
             Err(error) => {
                 let next = match fs::read_link(&target) {
                     Ok(link) => link,
@@ -88,83 +95,93 @@ fn visited_save_target_key(path: &Path) -> io::Result<Option<ResolvedSaveTarget>
     Err(io::Error::other("too many links in visited file path"))
 }
 
-/// Read-only evidence about whether two paths lead to the same directory entry.
-pub enum DestinationMatch {
-    Same,
-    Distinct,
-    Unknown(io::Error),
+/// Reason why two paths could not be proven same or distinct.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum DestinationUncertainty {
+    PossibleAlias,
+    SharedFileId,
 }
 
-/// The resolved destination, compared without creating filesystem entries.
-pub struct SaveDestination<'a>(&'a ResolvedSaveTarget, [u64; 2], &'a Dir);
-
-impl SaveDestination<'_> {
-    pub fn compare_path(&self, path: &Path) -> DestinationMatch {
-        let visited = match visited_save_target_key(path) {
-            Ok(Some(visited)) => visited,
-            Ok(None) => return DestinationMatch::Distinct,
-            Err(error) => return DestinationMatch::Unknown(error),
-        };
-        let target = self.0.key();
-        let visited_key = visited.key();
-        if visited_key == target {
-            return DestinationMatch::Same;
-        }
-        let same_parent_path = target.parent() == visited_key.parent();
-        if !same_parent_path {
-            let Some(parent) = non_empty_parent(visited_key) else {
-                return DestinationMatch::Unknown(io::Error::other("visited target has no parent"));
-            };
-            // Canonical paths can still name the same directory via separate mounts.
-            match path_dir_id(parent) {
-                Ok(id) if id != self.1 => return DestinationMatch::Distinct,
-                Ok(_) => {}
-                Err(error) => return DestinationMatch::Unknown(error),
+impl std::fmt::Display for DestinationUncertainty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PossibleAlias => {
+                f.write_str("the filenames may be aliases under the directory's naming rules")
             }
-        }
-        let Some((left, right)) = target.file_name().zip(visited_key.file_name()) else {
-            return DestinationMatch::Unknown(io::Error::other("target has no basename"));
-        };
-        if left == right {
-            return DestinationMatch::Same;
-        }
-        match (self.0, &visited) {
-            (ResolvedSaveTarget::Existing(_), ResolvedSaveTarget::Existing(_)) => {
-                compare_existing_names(self.2, left, right)
+            Self::SharedFileId => {
+                f.write_str("the filenames share a file ID and may name the same directory entry")
             }
-            (ResolvedSaveTarget::Missing(_), ResolvedSaveTarget::Missing(_))
-                if !distinct_filenames(left, right) =>
-            {
-                DestinationMatch::Unknown(io::Error::other(
-                    "the filenames may be aliases under the directory's naming rules",
-                ))
-            }
-            _ => DestinationMatch::Distinct,
         }
     }
 }
 
-fn compare_existing_names(
-    dir: &Dir,
-    left: &std::ffi::OsStr,
-    right: &std::ffi::OsStr,
-) -> DestinationMatch {
-    let lookup = |name: &std::ffi::OsStr| {
-        let meta = dir.symlink_metadata(name)?;
-        if meta.is_symlink() {
-            return Err(io::Error::other(
-                "a resolved filename became a symbolic link",
-            ));
+/// Read-only evidence about whether two paths lead to the same directory entry.
+pub enum DestinationMatch {
+    Same,
+    Distinct,
+    Unknown(DestinationUncertainty),
+}
+
+/// The resolved destination, compared without creating filesystem entries.
+pub struct SaveDestination<'a> {
+    target: &'a ResolvedSaveTarget,
+    parent_id: FileId,
+    parent_dir: &'a Dir,
+}
+
+impl SaveDestination<'_> {
+    pub fn compare_path(&self, path: &Path) -> io::Result<DestinationMatch> {
+        let Some(visited) = visited_save_target_key(path)? else {
+            return Ok(DestinationMatch::Distinct);
+        };
+        let target = &self.target.key;
+        let visited_key = &visited.key;
+        if visited_key == target {
+            return Ok(DestinationMatch::Same);
         }
-        Ok(meta_id(&meta))
-    };
-    match (lookup(left), lookup(right)) {
-        (Ok(left), Ok(right)) if left != right => DestinationMatch::Distinct,
-        // A shared file ID can also come from two hard links, not just one directory entry.
-        (Ok(_), Ok(_)) => DestinationMatch::Unknown(io::Error::other(
-            "the filenames share a file ID and may name the same directory entry",
-        )),
-        (Err(error), _) | (_, Err(error)) => DestinationMatch::Unknown(error),
+        let same_parent_path = target.parent() == visited_key.parent();
+        if !same_parent_path {
+            let Some(parent) = non_empty_parent(visited_key) else {
+                return Ok(DestinationMatch::Distinct);
+            };
+            // Canonical paths can still name the same directory via separate mounts.
+            if FileId::of_dir(&open_ambient_dir(parent)?)? != self.parent_id {
+                return Ok(DestinationMatch::Distinct);
+            }
+        }
+        let Some((left, right)) = target.file_name().zip(visited_key.file_name()) else {
+            return Err(io::Error::other("save destination has no basename"));
+        };
+        if left == right {
+            return Ok(DestinationMatch::Same);
+        }
+        match (self.target.exists, visited.exists) {
+            (true, true) => {
+                let lookup = |name: &std::ffi::OsStr| {
+                    let meta = self.parent_dir.symlink_metadata(name)?;
+                    if meta.is_symlink() {
+                        return Err(io::Error::other(
+                            "a resolved filename became a symbolic link",
+                        ));
+                    }
+                    Ok(FileId::from_metadata(&meta))
+                };
+                if lookup(left)? != lookup(right)? {
+                    Ok(DestinationMatch::Distinct)
+                } else {
+                    // A shared file ID can also come from two hard links, not just one directory entry.
+                    Ok(DestinationMatch::Unknown(
+                        DestinationUncertainty::SharedFileId,
+                    ))
+                }
+            }
+            (false, false) if !distinct_filenames(left, right) => {
+                Ok(DestinationMatch::Unknown(
+                    DestinationUncertainty::PossibleAlias,
+                ))
+            }
+            _ => Ok(DestinationMatch::Distinct),
+        }
     }
 }
 
@@ -208,37 +225,57 @@ pub fn persist_checked(
     validate: impl Fn(SaveDestination<'_>) -> io::Result<()>,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<Option<Metadata>> {
-    let target = resolve_save_target(path)?;
-    let prepare = |directory: &Dir| {
-        let resolved = save_target_key(&target)?;
-        let parent = non_empty_parent(resolved.key())
-            .ok_or_else(|| io::Error::other("save destination has no parent"))?;
-        let parent_id = dir_id(directory)?;
-        check_visited_parent(parent, parent_id)?;
-        validate(SaveDestination(&resolved, parent_id, directory))?;
-        let permissions = fs::metadata(resolved.key())
-            .ok()
-            .map(|meta| meta.permissions());
-        // The native Windows rename does not apply Win32 filename normalization.
-        #[cfg(windows)]
-        let replacement_name = Some(
-            resolved
-                .key()
-                .file_name()
-                .ok_or_else(|| io::Error::other("save destination has no basename"))?
-                .to_os_string(),
-        );
-        #[cfg(not(windows))]
-        let replacement_name = None;
-        Ok((permissions, replacement_name, move |directory: &Dir| {
-            let current = save_target_key(path)
-                .ok()
-                .filter(|current| current.key() == resolved.key())
-                .ok_or_else(|| io::Error::other("save destination changed"))?;
-            validate(SaveDestination(&current, parent_id, directory))
-        }))
+    let target = if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        Cow::Owned(fs::canonicalize(path)?)
+    } else {
+        Cow::Borrowed(path)
     };
-    persist_with(&target, prepare, write)
+    let parent = non_empty_parent(&target)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target directory is missing"))?;
+    #[cfg(not(windows))]
+    let name = target
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target directory is missing"))?;
+    let directory = open_ambient_dir(parent)?;
+    let resolved = save_target_key(&target)?;
+    let resolved_parent = non_empty_parent(&resolved.key)
+        .ok_or_else(|| io::Error::other("save destination has no parent"))?;
+    let parent_id = FileId::of_dir(&directory)?;
+    let check_visited_parent = |dir_path: &Path| -> io::Result<()> {
+        if FileId::of_dir(&open_ambient_dir(dir_path)?)? != parent_id {
+            return Err(io::Error::other("save directory changed"));
+        }
+        Ok(())
+    };
+    check_visited_parent(resolved_parent)?;
+    validate(SaveDestination {
+        target: &resolved,
+        parent_id,
+        parent_dir: &directory,
+    })?;
+    let permissions = fs::metadata(&resolved.key)
+        .ok()
+        .map(|meta| meta.permissions());
+    // The native Windows rename does not apply Win32 filename normalization.
+    #[cfg(windows)]
+    let name = resolved
+        .key
+        .file_name()
+        .ok_or_else(|| io::Error::other("save destination has no basename"))?;
+    let check = || {
+        check_visited_parent(parent)?;
+        let current = save_target_key(path)
+            .ok()
+            .filter(|current| current.key == resolved.key)
+            .ok_or_else(|| io::Error::other("save destination changed"))?;
+        validate(SaveDestination {
+            target: &current,
+            parent_id,
+            parent_dir: &directory,
+        })
+    };
+    crate::persist(&directory, name, permissions, Some(&check), write)?;
+    Ok(directory.metadata(name).ok())
 }
 
 #[cfg(test)]
@@ -258,22 +295,39 @@ mod tests {
         let alias = dir.path().join("child").join("..").join("note.txt");
         assert_ne!(alias.parent(), visited.parent());
         let directory = open_ambient_dir(alias.parent().unwrap()).unwrap();
-        let parent_id = dir_id(&directory).unwrap();
-        let missing = ResolvedSaveTarget::Missing(alias.clone());
-        let destination = SaveDestination(&missing, parent_id, &directory);
+        let parent_id = FileId::of_dir(&directory).unwrap();
+        let missing = ResolvedSaveTarget {
+            key: alias.clone(),
+            exists: false,
+        };
+        let destination = SaveDestination {
+            target: &missing,
+            parent_id,
+            parent_dir: &directory,
+        };
         assert!(matches!(
             destination.compare_path(&visited),
-            DestinationMatch::Same
+            Ok(DestinationMatch::Same)
         ));
         assert!(matches!(
             destination.compare_path(&parent.join("Note.txt")),
-            DestinationMatch::Unknown(_)
+            Ok(DestinationMatch::Unknown(
+                DestinationUncertainty::PossibleAlias
+            ))
         ));
         fs::write(&visited, b"keep").unwrap();
-        let existing = ResolvedSaveTarget::Existing(alias);
+        let existing = ResolvedSaveTarget {
+            key: alias,
+            exists: true,
+        };
         assert!(matches!(
-            SaveDestination(&existing, parent_id, &directory).compare_path(&visited),
-            DestinationMatch::Same
+            SaveDestination {
+                target: &existing,
+                parent_id,
+                parent_dir: &directory,
+            }
+            .compare_path(&visited),
+            Ok(DestinationMatch::Same)
         ));
     }
 
@@ -294,10 +348,10 @@ mod tests {
         let validate = |destination: SaveDestination<'_>| {
             assert!(matches!(
                 destination.compare_path(&other),
-                DestinationMatch::Distinct
+                Ok(DestinationMatch::Distinct)
             ));
-            match destination.compare_path(&alias) {
-                DestinationMatch::Unknown(error) => Err(error),
+            match destination.compare_path(&alias)? {
+                DestinationMatch::Unknown(reason) => Err(io::Error::other(reason.to_string())),
                 DestinationMatch::Distinct => Ok(()),
                 DestinationMatch::Same => {
                     panic!("a shared file ID does not prove the names are aliases")
@@ -318,14 +372,18 @@ mod tests {
         fs::create_dir(&other).unwrap();
         let target = save_target_key(&dir.path().join("café.txt")).unwrap();
         let directory = open_ambient_dir(dir.path()).unwrap();
-        let destination = SaveDestination(&target, dir_id(&directory).unwrap(), &directory);
+        let destination = SaveDestination {
+            target: &target,
+            parent_id: FileId::of_dir(&directory).unwrap(),
+            parent_dir: &directory,
+        };
         for (relative, is_same) in [
             ("café.txt", true),
             ("new.txt", false),
             ("other/café.txt", false),
             ("gone/café.txt", false),
         ] {
-            let comparison = destination.compare_path(&dir.path().join(relative));
+            let comparison = destination.compare_path(&dir.path().join(relative)).unwrap();
             assert!(
                 matches!(
                     (comparison, is_same),
@@ -336,7 +394,9 @@ mod tests {
         }
         assert!(matches!(
             destination.compare_path(&dir.path().join("cafe\u{301}.txt")),
-            DestinationMatch::Unknown(_)
+            Ok(DestinationMatch::Unknown(
+                DestinationUncertainty::PossibleAlias
+            ))
         ));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         assert_eq!(fs::read_dir(other).unwrap().count(), 0);
@@ -350,10 +410,15 @@ mod tests {
         std::os::unix::fs::symlink("loop.txt", &link).unwrap();
         let target = save_target_key(&dir.path().join("new.txt")).unwrap();
         let directory = open_ambient_dir(dir.path()).unwrap();
-        assert!(matches!(
-            SaveDestination(&target, dir_id(&directory).unwrap(), &directory).compare_path(&link),
-            DestinationMatch::Unknown(_)
-        ));
+        assert!(
+            SaveDestination {
+                target: &target,
+                parent_id: FileId::of_dir(&directory).unwrap(),
+                parent_dir: &directory,
+            }
+            .compare_path(&link)
+            .is_err()
+        );
     }
 
     #[cfg(any(unix, windows))]
@@ -381,7 +446,7 @@ mod tests {
         let replacement = dir.path().join("replacement.txt");
         symlink_file(&other, &replacement).unwrap();
         let validate = |key: SaveDestination<'_>| {
-            assert_eq!(key.0.key(), fs::canonicalize(&original).unwrap());
+            assert_eq!(key.target.key, fs::canonicalize(&original).unwrap());
             fs::rename(&replacement, &link).unwrap();
             Ok(())
         };
@@ -429,11 +494,13 @@ mod tests {
 
             let checks = std::cell::Cell::new(0);
             let validate = |key: SaveDestination<'_>| {
-                match key.compare_path(&visited) {
+                match key.compare_path(&visited)? {
                     DestinationMatch::Same => {
                         return Err(io::Error::other("destination is visited"));
                     }
-                    DestinationMatch::Unknown(error) => return Err(error),
+                    DestinationMatch::Unknown(reason) => {
+                        return Err(io::Error::other(reason.to_string()));
+                    }
                     DestinationMatch::Distinct => {}
                 }
                 if checks.get() == retarget_after_check {
@@ -465,7 +532,7 @@ mod tests {
         let key = save_target_key(&target).unwrap();
 
         let validate = |actual_key: SaveDestination<'_>| {
-            assert_eq!(actual_key.0.key(), key.key());
+            assert_eq!(actual_key.target.key, key.key);
             fs::rename(&visited, dir.path().join("moved-link")).unwrap();
             link_dir(&visited, &other);
             Ok(())
@@ -474,5 +541,21 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_eq!(fs::read(original.join("note.txt")).unwrap(), b"validated");
         assert_eq!(result.unwrap_err().to_string(), "save directory changed");
+    }
+
+    #[test]
+    fn root_visited_path_is_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = save_target_key(&dir.path().join("note.txt")).unwrap();
+        let directory = open_ambient_dir(dir.path()).unwrap();
+        let destination = SaveDestination {
+            target: &target,
+            parent_id: FileId::of_dir(&directory).unwrap(),
+            parent_dir: &directory,
+        };
+        assert!(matches!(
+            destination.compare_path(Path::new("/")),
+            Ok(DestinationMatch::Distinct)
+        ));
     }
 }

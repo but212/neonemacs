@@ -103,7 +103,7 @@ impl RecoveryWorker {
         builder.create(&dir)?;
         let directory = open_recovery_directory(&dir, migrate_legacy)?;
         let worker_dir = directory.try_clone()?;
-        let directory_id = file_id(&directory.dir_metadata()?);
+        let directory_id = registore::FileId::of_dir(&directory)?;
         let shared = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
@@ -176,7 +176,7 @@ impl Drop for RecoveryWorker {
 fn worker_loop(
     dir_path: &Path,
     dir: &Dir,
-    directory_id: [u64; 2],
+    directory_id: registore::FileId,
     pid: u32,
     shared: &(Mutex<QueueState>, Condvar),
 ) {
@@ -413,11 +413,9 @@ pub(super) fn probe_directory(
     }
 }
 
-use registore::meta_id as file_id;
-
-fn reopen_same_directory(path: &Path, expected: [u64; 2]) -> io::Result<Dir> {
+fn reopen_same_directory(path: &Path, expected: registore::FileId) -> io::Result<Dir> {
     let dir = open_recovery_directory(path, false)?;
-    if registore::dir_id(&dir)? != expected {
+    if registore::FileId::of_dir(&dir)? != expected {
         return Err(io::Error::other("recovery directory changed"));
     }
     Ok(dir)
@@ -466,7 +464,7 @@ fn decode_name(bytes: Vec<u8>) -> io::Result<OsString> {
 /// Removes only snapshots whose directory and file identities still match the probe.
 pub(super) fn remove_recovery_snapshots(cleanup: RecoveryCleanup) -> io::Result<()> {
     let directory = PathBuf::from(decode_name(cleanup.directory)?);
-    let dir = reopen_same_directory(&directory, cleanup.directory_id)?;
+    let dir = reopen_same_directory(&directory, cleanup.directory_id.into())?;
     if cleanup.snapshots.is_empty() {
         return Ok(());
     }
@@ -497,14 +495,14 @@ fn remove_matching_snapshot(
     if path.file_name() != Some(name.as_os_str()) || path.extension() != Some(OsStr::new("rec")) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    verify_snapshot_id(dir, path, snapshot.file_id, || {
+    verify_snapshot_id(dir, path, snapshot.file_id.into(), || {
         format!("{} changed since the probe", path.display())
     })?;
     dir.rename(path, stage, path)?;
 
     // Only unlink the entry moved into our private directory. A replacement moved instead
     // of the snapshot is preserved here, without overwriting anything at its original name.
-    delete_staged_snapshot(stage, path, snapshot.file_id)
+    delete_staged_snapshot(stage, path, snapshot.file_id.into())
         .map_err(|error| io::Error::other(format!("{}: {error}", stage_path.join(path).display())))
 }
 
@@ -533,7 +531,7 @@ fn create_cleanup_stage(dir: &Dir) -> io::Result<(String, Dir)> {
     })
 }
 
-fn delete_staged_snapshot(stage: &Dir, path: &Path, expected: [u64; 2]) -> io::Result<()> {
+fn delete_staged_snapshot(stage: &Dir, path: &Path, expected: registore::FileId) -> io::Result<()> {
     verify_snapshot_id(stage, path, expected, || {
         "snapshot changed; staged entry preserved".to_owned()
     })?;
@@ -543,11 +541,11 @@ fn delete_staged_snapshot(stage: &Dir, path: &Path, expected: [u64; 2]) -> io::R
 fn verify_snapshot_id(
     dir: &Dir,
     path: &Path,
-    expected: [u64; 2],
+    expected: registore::FileId,
     mismatch_msg: impl FnOnce() -> String,
 ) -> io::Result<()> {
     let metadata = open_snapshot(dir, path)?.metadata()?;
-    if !metadata.is_file() || file_id(&metadata) != expected {
+    if !metadata.is_file() || registore::FileId::from_metadata(&metadata) != expected {
         return Err(io::Error::other(mismatch_msg()));
     }
     Ok(())
@@ -612,7 +610,7 @@ fn find_latest_recovery_in(
         };
         snapshots.push(RecoverySnapshotRef {
             name: encode_name(name.as_os_str()),
-            file_id: file_id(&file_meta),
+            file_id: registore::FileId::from_metadata(&file_meta).into(),
         });
         let replace = best
             .as_ref()
@@ -628,7 +626,7 @@ fn find_latest_recovery_in(
     let doc = decode_recovery_body(&mut file, eol, body_len)?;
     let cleanup = RecoveryCleanup {
         directory: encode_name(dir_path.as_os_str()),
-        directory_id: file_id(&dir.dir_metadata()?),
+        directory_id: registore::FileId::of_dir(&dir)?.into(),
         snapshots,
     };
     Ok(Some(RecoveredFile { doc, eol, cleanup }))
@@ -1367,8 +1365,10 @@ mod tests {
         let (_, stage) = create_cleanup_stage(&dir).unwrap();
         let name = Path::new("staged.rec");
         stage.write(name, b"keep this").unwrap();
-        let id = file_id(&open_snapshot(&stage, name).unwrap().metadata().unwrap());
-        let other_id = [id[0], id[1] ^ 1];
+        let id =
+            registore::FileId::from_metadata(&open_snapshot(&stage, name).unwrap().metadata().unwrap());
+        let raw: [u64; 2] = id.into();
+        let other_id = registore::FileId::from([raw[0], raw[1] ^ 1]);
         assert!(delete_staged_snapshot(&stage, name, other_id).is_err());
         assert_eq!(stage.read(name).unwrap(), b"keep this");
         delete_staged_snapshot(&stage, name, id).unwrap();

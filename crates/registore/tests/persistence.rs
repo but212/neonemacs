@@ -61,7 +61,7 @@ fn persist_checked_normalizes_a_missing_win32_basename() {
         let path = dir.path().join(alias);
         let canceled = persist_checked(
             &path,
-            |destination| match destination.compare_path(&normal) {
+            |destination| match destination.compare_path(&normal)? {
                 DestinationMatch::Same => Err(io::Error::other("destination is visited")),
                 _ => Ok(()),
             },

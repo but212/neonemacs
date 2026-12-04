@@ -366,13 +366,13 @@ fn save_requested_doc(
         |destination| {
             let visited = ed.buffers().iter().filter(|owner| owner.id() != request.id());
             for path in visited.filter_map(|owner| owner.file_path()) {
-                match destination.compare_path(Path::new(path)) {
+                match destination.compare_path(Path::new(path))? {
                     registore::DestinationMatch::Same => {
                         return Err(std::io::Error::other("another buffer now visits the destination"));
                     }
-                    registore::DestinationMatch::Unknown(error) => {
+                    registore::DestinationMatch::Unknown(reason) => {
                         return Err(std::io::Error::other(format!(
-                            "cannot determine whether another buffer visits the destination ({path}): {error}"
+                            "cannot determine whether another buffer visits the destination ({path}): {reason}"
                         )));
                     }
                     registore::DestinationMatch::Distinct => {}
