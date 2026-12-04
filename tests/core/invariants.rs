@@ -5,8 +5,150 @@ use neonemacs::core::Doc;
 use neonemacs::core::Edit;
 use neonemacs::core::Editor;
 use neonemacs::core::Eol;
-use neonemacs::core::effect::Event;
-use neonemacs::core::{Code, Key, KeySeq, Mode, parse_key_seq, step, switch_to};
+use neonemacs::core::effect::{Event, ReadTarget};
+use neonemacs::core::{
+    Backing, Code, DiskState, FilePath, Key, KeySeq, LexState, Mode, ReadOutcome, SyntaxDef,
+    parse_key_seq, step, switch_to,
+};
+
+#[test]
+fn detached_buffer_updates_preserve_pool_path_uniqueness() {
+    let ed = Editor::default();
+    let backing = Backing::file(FilePath::resolve("", "f.txt"), DiskState::Unknown);
+    let (ed, owner) = ed.add_buffer("f.txt", Doc::from_bytes(b"original"), backing.clone());
+    let (ed, other) = ed.add_buffer("other", Doc::default(), Backing::None);
+    let pool = ed.buffers().clone().with_buffer(other, |b| {
+        b.replace_from_disk(Doc::from_bytes(b"new"), backing, Eol::Crlf)
+    });
+    assert_eq!(pool.get_by_id(other), ed.buffer_by_id(other));
+    assert_eq!(pool.get_by_id(owner), ed.buffer_by_id(owner));
+
+    let pool = pool.with_buffer(owner, |b| {
+        let backing = b.backing().clone();
+        b.replace_from_disk(Doc::from_bytes(b"new"), backing, Eol::Crlf)
+    });
+    assert_eq!(pool.get_by_id(owner).text(), &Doc::from_bytes(b"new"));
+    assert_eq!(pool.get_by_id(owner).eol(), Eol::Crlf);
+}
+
+#[test]
+fn revert_reply_installs_text_and_eol_together_on_a_live_buffer() {
+    let ed = Editor::default();
+    let path = ed.resolve_path("f.txt");
+    let backing = Backing::file(path.clone(), DiskState::Unknown);
+    let (ed, id) = ed.add_buffer("f.txt", Doc::from_bytes(b"old\n"), backing.clone());
+    let ed = switch_to(ed, id).insert_at(0, b"dirty ").boundary();
+    assert!(ed.buffer().modified());
+    assert!(!ed.buffer().undo().groups().is_empty());
+
+    let before = ed.buffer().clone();
+    let ed = ed.with_current_buffer(|b| {
+        b.replace_from_disk(Doc::from_bytes(b"new\n"), backing, Eol::Crlf)
+    });
+    assert_eq!(ed.buffer(), &before);
+
+    let disk = DiskState::Known {
+        mtime: std::time::Duration::from_secs(1),
+        size: 5,
+    };
+    let (ed, effects) = step(
+        ed,
+        Event::FileRead {
+            target: ReadTarget::Revert(id),
+            path: path.clone(),
+            result: Ok(ReadOutcome::Loaded {
+                doc: Doc::from_bytes(b"new\n"),
+                disk,
+                eol: Some(Eol::Crlf),
+            }),
+        },
+    );
+    assert!(effects.is_empty());
+    assert_eq!(ed.buffer().backing(), &Backing::file(path, disk));
+    assert_eq!(ed.buffer().text(), &Doc::from_bytes(b"new\n"));
+    assert_eq!(ed.buffer().eol(), Eol::Crlf);
+    assert!(!ed.buffer().modified());
+    assert!(ed.buffer().undo().groups().is_empty());
+}
+
+#[test]
+fn whole_snapshot_can_replace_an_unbacked_read_only_buffer() {
+    let (ed, id) = Editor::default().add_buffer("preview", Doc::default(), Backing::None);
+    let ed = switch_to(ed, id).insert_at(0, b"long preview").boundary();
+    let ed = ed.with_current_buffer(|b| b.set_view_only(true));
+    assert!(!ed.buffer().undo().groups().is_empty());
+
+    let doc = Doc::from_bytes(b"x\n");
+    let ed = ed.replace_buffer_snapshot(id, doc.clone(), Eol::Crlf);
+    assert_eq!(ed.window().buffer, id);
+    assert_eq!(ed.window().point, 2);
+    assert_eq!(ed.buffer().text(), &doc);
+    assert_eq!(ed.buffer().eol(), Eol::Crlf);
+    assert_eq!(ed.buffer().backing(), &Backing::None);
+    assert!(ed.buffer().view_only());
+    assert!(ed.buffer().modified());
+    assert!(ed.buffer().undo().groups().is_empty());
+}
+
+#[test]
+fn changed_file_snapshot_requires_quit_confirmation() {
+    let ed = Editor::default();
+    let path = ed.resolve_path("f.txt");
+    let backing = Backing::file(path, DiskState::Unknown);
+    let doc = Doc::from_bytes(b"old\n");
+    let (ed, id) = ed.add_buffer("f.txt", doc.clone(), backing.clone());
+    let ed = switch_to(ed, id);
+    let eol = ed.buffer().eol();
+    let unchanged = ed.clone().replace_buffer_snapshot(id, doc.clone(), eol);
+    assert!(!unchanged.buffer().modified());
+
+    for (doc, eol) in [(Doc::from_bytes(b"new\n"), eol), (doc, eol.toggled())] {
+        let ed = ed.clone().replace_buffer_snapshot(id, doc, eol);
+        assert!(ed.buffer().modified());
+        assert_eq!(ed.buffer().backing(), &backing);
+        let (ed, effects) = step(ed, Event::Run("save-buffers-kill-emacs".into()));
+        assert!(effects.is_empty());
+        assert!(matches!(ed.mode(), Mode::Confirm { .. }));
+    }
+}
+
+#[test]
+fn cached_syntax_start_state_requires_a_matching_definition() {
+    let syntax = SyntaxDef::new(
+        "test",
+        vec!["test".into()],
+        vec![],
+        None,
+        vec![],
+        vec![],
+        false,
+    )
+    .with_block_comment("/*", "*/", false)
+    .unwrap();
+    let ed = Editor::default();
+    let buffer = ed
+        .buffer()
+        .clone()
+        .with_text(Doc::from_bytes(b"/*\ncomment"))
+        .ensure_syntax_cache(&syntax, 1);
+    assert_eq!(
+        buffer.syntax_start_state(&syntax, 0),
+        Some(LexState::Normal)
+    );
+    assert!(matches!(
+        buffer.syntax_start_state(&syntax, 1),
+        Some(LexState::BlockComment { .. })
+    ));
+    let other = syntax
+        .clone()
+        .with_block_comment("(*", "*)", false)
+        .unwrap();
+    assert_eq!(buffer.syntax_start_state(&other, 1), None);
+    assert_eq!(
+        buffer.clear_syntax_cache().syntax_start_state(&syntax, 1),
+        None
+    );
+}
 
 #[test]
 fn key_sequence_variants_are_public() {

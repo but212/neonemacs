@@ -28,7 +28,7 @@ mod undo;
 pub mod width;
 mod window;
 
-pub use buffer::{Buffer, BufferId};
+pub use buffer::{Buffer, BufferId, BufferRevision};
 pub use commands::{is_builtin, record_init_error, request_open, switch_to, word_range};
 pub use config::{Config, Setting, ShellSpec, Toggles, Value};
 pub use editor::{
@@ -149,7 +149,7 @@ pub fn step(ed: Editor, event: Event) -> (Editor, Effects) {
             path,
             state,
         } => commands::disk_checked(ed, target, path, state, fx),
-        Event::Written { id, path, result } => (commands::written(ed, id, path, result), fx),
+        Event::Written { request, result } => (ed.finish_write(request, result), fx),
         Event::FileRead {
             target,
             path,

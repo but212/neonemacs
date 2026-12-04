@@ -194,7 +194,7 @@ pub fn yank_pop(ed: Editor) -> Editor {
 
 pub fn view_mode(ed: Editor) -> Editor {
     let on = !ed.buffer().view_only();
-    ed.with_current_buffer(|b| b.set_view_only(on))
+    ed.set_view_only(on)
         .set_message(if on { "View mode on" } else { "View mode off" })
 }
 
@@ -246,6 +246,17 @@ mod tests {
         let (ed, fx) = run_named(ed, name, vec![]);
         assert!(fx.is_empty());
         ed
+    }
+
+    #[test]
+    fn view_mode_preserves_undo_storage() {
+        let (ed, applied) = Editor::default().apply(Edit::insert(0, b"a"));
+        assert!(applied.is_some());
+        let ed = ed.boundary();
+        let storage = ed.buffer().undo().groups()[0].edits().as_ptr();
+        let ed = view_mode(ed);
+        assert!(ed.buffer().view_only());
+        assert_eq!(ed.buffer().undo().groups()[0].edits().as_ptr(), storage);
     }
 
     #[test]

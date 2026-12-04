@@ -2,6 +2,7 @@
 //! Pure: no regex, no heap bloat, no external crate dependencies.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
@@ -40,6 +41,16 @@ struct BlockComment {
 /// Definition of syntax highlighting rules for a language (I-27, I-49).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxDef {
+    data: Arc<SyntaxData>,
+    /// When true, `'` only highlights single-character literals (`'a'`, `'\n'`) as strings so
+    /// lifetimes and labels (`'a`, `'static`) are not tokenized as strings.
+    single_quote_char_only: bool,
+    /// When true, `r#"..."#` raw strings are tokenized across lines.
+    raw_strings: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyntaxData {
     name: String,
     extensions: Vec<String>,
     filenames: Vec<String>,
@@ -51,11 +62,6 @@ pub struct SyntaxDef {
     /// A line starting with this prefix is a heading, drawn whole as a keyword. A definition with
     /// a heading prefix does no other highlighting (I-49).
     heading_prefix: Option<String>,
-    /// When true, `'` only highlights single-character literals (`'a'`, `'\n'`) as strings so
-    /// lifetimes and labels (`'a`, `'static`) are not tokenized as strings.
-    single_quote_char_only: bool,
-    /// When true, `r#"..."#` raw strings are tokenized across lines.
-    raw_strings: bool,
 }
 
 impl SyntaxDef {
@@ -96,15 +102,17 @@ impl SyntaxDef {
         types.dedup();
 
         Self {
-            name,
-            extensions,
-            filenames,
-            line_comment,
-            block_comment: None,
-            keywords,
-            types,
-            case_insensitive,
-            heading_prefix: None,
+            data: Arc::new(SyntaxData {
+                name,
+                extensions,
+                filenames,
+                line_comment,
+                block_comment: None,
+                keywords,
+                types,
+                case_insensitive,
+                heading_prefix: None,
+            }),
             single_quote_char_only: false,
             raw_strings: false,
         }
@@ -112,16 +120,17 @@ impl SyntaxDef {
 
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.name
+        &self.data.name
     }
 
     #[must_use]
     pub fn line_comment(&self) -> Option<&str> {
-        self.line_comment.as_deref()
+        self.data.line_comment.as_deref()
     }
 
-    pub(crate) const fn has_multiline_state(&self) -> bool {
-        self.heading_prefix.is_none() && (self.block_comment.is_some() || self.raw_strings)
+    pub(crate) fn has_multiline_state(&self) -> bool {
+        self.data.heading_prefix.is_none()
+            && (self.data.block_comment.is_some() || self.raw_strings)
     }
 
     /// Extends a visible line prefix to finish a keyword or disambiguate an opener.
@@ -135,9 +144,10 @@ impl SyntaxDef {
         line_end: usize,
     ) -> Option<usize> {
         let max_word = self
+            .data
             .keywords
             .iter()
-            .chain(&self.types)
+            .chain(&self.data.types)
             .map(String::len)
             .max()
             .unwrap_or(0);
@@ -152,7 +162,8 @@ impl SyntaxDef {
             0
         };
         let opener = raw_opener.max(self.line_comment().map_or(0, str::len)).max(
-            self.block_comment
+            self.data
+                .block_comment
                 .as_ref()
                 .map_or(0, |rule| rule.open.len()),
         );
@@ -162,7 +173,7 @@ impl SyntaxDef {
 
     #[must_use]
     pub fn heading_prefix(&self) -> Option<&str> {
-        self.heading_prefix.as_deref()
+        self.data.heading_prefix.as_deref()
     }
 
     #[must_use]
@@ -190,7 +201,7 @@ impl SyntaxDef {
                 "nested_block_comments requires that the closer not prefix the opener",
             ));
         }
-        self.block_comment = Some(BlockComment {
+        Arc::make_mut(&mut self.data).block_comment = Some(BlockComment {
             open,
             close,
             nested,
@@ -206,7 +217,7 @@ impl SyntaxDef {
 
     #[must_use]
     pub fn with_heading_prefix(mut self, prefix: Option<String>) -> Self {
-        self.heading_prefix = prefix;
+        Arc::make_mut(&mut self.data).heading_prefix = prefix;
         self
     }
 
@@ -217,7 +228,7 @@ impl SyntaxDef {
     }
 
     fn contains_word(&self, list: &[String], word: &str) -> bool {
-        if self.case_insensitive {
+        if self.data.case_insensitive {
             list.binary_search_by(|k| cmp_ignore_ascii_case(k.as_str(), word))
                 .is_ok()
         } else {
@@ -228,13 +239,13 @@ impl SyntaxDef {
     /// Checks if a word is a keyword using binary search in $O(\log K)$ (I-50).
     #[must_use]
     pub fn is_keyword(&self, word: &str) -> bool {
-        self.contains_word(&self.keywords, word)
+        self.contains_word(&self.data.keywords, word)
     }
 
     /// Checks if a word is a type using binary search in $O(\log T)$ (I-50).
     #[must_use]
     pub fn is_type(&self, word: &str) -> bool {
-        self.contains_word(&self.types, word)
+        self.contains_word(&self.data.types, word)
     }
 }
 
@@ -260,7 +271,7 @@ impl SyntaxRegistry {
 
     #[must_use]
     pub fn register(mut self, def: SyntaxDef) -> Self {
-        if let Some(pos) = self.languages.iter().position(|l| l.name == def.name) {
+        if let Some(pos) = self.languages.iter().position(|l| l.name() == def.name()) {
             self.languages[pos] = def;
         } else {
             self.languages.push(def);
@@ -281,7 +292,7 @@ impl SyntaxRegistry {
         if let Some(def) = self
             .languages
             .iter()
-            .find(|l| l.filenames.iter().any(|f| f == basename))
+            .find(|l| l.data.filenames.iter().any(|f| f == basename))
         {
             return Some(def);
         }
@@ -293,7 +304,7 @@ impl SyntaxRegistry {
         }
         self.languages
             .iter()
-            .find(|l| l.extensions.iter().any(|e| e == ext))
+            .find(|l| l.data.extensions.iter().any(|e| e == ext))
     }
 }
 
@@ -352,7 +363,7 @@ fn highlight_aligned(
     range: Range<usize>,
     start_state: LexState,
 ) -> (Vec<TokenKind>, LexState) {
-    if let Some(prefix) = &syntax.heading_prefix {
+    if let Some(prefix) = syntax.heading_prefix() {
         return (
             highlight_heading(doc, range, prefix.as_bytes()),
             LexState::Normal,
@@ -392,8 +403,7 @@ impl<'a> LineLexer<'a> {
     fn new(syntax: &'a SyntaxDef, bytes: &'a [u8], state: LexState) -> Self {
         let n = bytes.len();
         let comment_bytes = syntax
-            .line_comment
-            .as_deref()
+            .line_comment()
             .filter(|p| !p.is_empty())
             .map(str::as_bytes);
         Self {
@@ -456,7 +466,7 @@ impl<'a> LineLexer<'a> {
     }
 
     fn start_block_comment(mut self) -> (Self, bool) {
-        let Some(rule) = &self.syntax.block_comment else {
+        let Some(rule) = &self.syntax.data.block_comment else {
             return (self, false);
         };
         let open = rule.open.as_bytes();
@@ -474,7 +484,7 @@ impl<'a> LineLexer<'a> {
     }
 
     fn continue_block_comment(mut self, depth: NonZeroUsize) -> Self {
-        let Some(rule) = &self.syntax.block_comment else {
+        let Some(rule) = &self.syntax.data.block_comment else {
             self.state = LexState::Normal;
             return self;
         };
@@ -732,7 +742,7 @@ mod tests {
 
     /// The language name that `name` (a file or buffer name) resolves to (I-49).
     fn lang<'a>(reg: &'a SyntaxRegistry, name: &str) -> Option<&'a str> {
-        reg.find_by_filename(name).map(|d| d.name.as_str())
+        reg.find_by_filename(name).map(SyntaxDef::name)
     }
 
     #[test]
@@ -881,7 +891,9 @@ mod tests {
             Vec::new(),
             false,
         );
-        assert_eq!(def.keywords, vec!["apple", "middle", "zebra"]);
+        assert_eq!(def.data.keywords, vec!["apple", "middle", "zebra"]);
+        let cloned = def.clone();
+        assert!(Arc::ptr_eq(&cloned.data, &def.data));
         assert!(def.is_keyword("apple"));
         assert!(def.is_keyword("middle"));
         assert!(def.is_keyword("zebra"));

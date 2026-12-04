@@ -136,7 +136,11 @@ pub enum MatchKind {
 /// A yes-or-no question that must be answered before the command continues (I-04).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirm {
-    SaveExternal(BufferId),
+    /// Overwrite an external change to this buffer's checked file (I-04).
+    SaveExternal {
+        id: BufferId,
+        path: FilePath,
+    },
     /// `write-file` to `path`, where a file already exists (I-04).
     OverwriteFile {
         id: BufferId,

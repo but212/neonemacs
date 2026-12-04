@@ -367,7 +367,9 @@ fn window_cells_into(
         if target_row < grid_rows && area.x < grid_cols {
             let max_w = area.w.min(grid_cols - area.x);
             let row_start = target_row * grid_cols + area.x;
-            let start_state = buf.syntax_start_state(line).unwrap_or(LexState::Normal);
+            let start_state = syntax
+                .and_then(|def| buf.syntax_start_state(def, line))
+                .unwrap_or(LexState::Normal);
             line_cells_into(
                 &mut grid[row_start..row_start + max_w],
                 syntax,
@@ -963,11 +965,14 @@ mod tests {
     }
 
     fn status_editor(eol: Eol) -> Editor {
-        Editor::new(Config::default()).with_current_buffer(|b| {
-            b.with_text(Doc::from_bytes(b"abc"))
-                .set_eol(eol)
-                .set_name("f.txt")
-        })
+        let config = Config::default()
+            .set(
+                crate::core::Setting::DefaultEol,
+                crate::core::Value::Str(eol.label().to_ascii_lowercase()),
+            )
+            .unwrap();
+        Editor::new(config)
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc")).set_name("f.txt"))
     }
 
     #[test]

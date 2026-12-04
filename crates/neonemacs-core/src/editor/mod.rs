@@ -5,17 +5,20 @@
 //! Every transition takes the editor by value and returns the new one.
 
 use alloc::collections::{BTreeSet, VecDeque};
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 mod edit;
 mod interaction;
 mod kill_ring;
 
 use crate::Doc;
-use crate::buffer::BufferPool;
+use crate::buffer::{BufferPool, BufferRevision};
 use crate::config::Config;
-use crate::effect::RecoveredFile;
-use crate::file::{Backing, FilePath};
+use crate::effect::{Effect, Effects, RecoveredFile, WriteRequest};
+use crate::eol::Eol;
+use crate::file::{Backing, DiskState, FilePath};
 use crate::keymap::{KeyAliases, Keymap};
 use crate::syntax::{SyntaxDef, SyntaxRegistry};
 use crate::window::WindowManager;
@@ -99,6 +102,9 @@ pub struct Editor {
     quit: bool,
     settings: Settings,
     pending_recoveries: VecDeque<PendingRecovery>,
+    pending_writes: Vec<WriteRequest>,
+    // Identifies an in-flight startup candidate independently of document revisions.
+    startup_origin: Option<Arc<()>>,
 }
 
 impl Default for Editor {
@@ -128,7 +134,44 @@ impl Editor {
             quit: false,
             settings: Settings::new(config),
             pending_recoveries: VecDeque::new(),
+            pending_writes: Vec::new(),
+            startup_origin: None,
         }
+    }
+
+    /// Configures a fresh editor, then applies the configured encoding to its clean scratch
+    /// if no retained undo entry refers to its EOL. This is initialization, not an edit.
+    ///
+    /// # Errors
+    /// Returns the error from `configure` without publishing an editor.
+    pub fn configure_startup<T, E>(
+        configure: impl FnOnce(Self) -> Result<(Self, T), E>,
+    ) -> Result<(Self, T), E> {
+        let origin = Arc::new(());
+        let ed = Self {
+            startup_origin: Some(Arc::clone(&origin)),
+            ..Self::default()
+        };
+        let (mut ed, result) = configure(ed)?;
+        if !ed
+            .startup_origin
+            .as_ref()
+            .is_some_and(|candidate| Arc::ptr_eq(candidate, &origin))
+        {
+            return Ok((ed, result));
+        }
+        ed.startup_origin = None;
+        let scratch = ed.buffers.iter().find(|b| {
+            b.backing().is_scratch() && !b.modified()
+                // EOL inverses describe the previous encoding; do not change their baseline.
+                && !b.undo().groups().iter().flat_map(crate::undo::Group::edits)
+                    .any(|entry| matches!(entry.edit, crate::undo::Edit::SetEol { .. }))
+        });
+        if let Some(id) = scratch.map(Buffer::id) {
+            let eol = ed.config().default_eol();
+            ed.buffers = ed.buffers.update_trusted(id, |b| b.set_eol(eol));
+        }
+        Ok((ed, result))
     }
 
     #[must_use]
@@ -424,7 +467,9 @@ impl Editor {
         if old.buffer == id {
             return self;
         }
-        self = self.with_buffer(old.buffer, |b| b.set_saved_point(old.point));
+        self.buffers = self
+            .buffers
+            .update_trusted(old.buffer, |b| b.set_saved_point(old.point));
         let point = self.buffer_by_id(id).saved_point();
         if index == self.windows.selected() {
             self.last = LastCommand::Other;
@@ -466,37 +511,171 @@ impl Editor {
 
     /// Updates buffer `id`, snapping visiting windows' anchors if the document root changes (I-01).
     /// Changing the selected document's revision clears its command chain even on root reuse (I-38).
-    /// Panics when `id` is unknown (I-20).
+    /// Rejects file path conflicts and any EOL change, leaving the buffer unchanged, even if `f`
+    /// produces a whole-document replacement with [`Buffer::replace_from_disk`]. Use [`Self::apply`]
+    /// for undoable EOL edits or [`Self::replace_buffer_snapshot`] for host-supplied text and EOL.
+    /// To install a disk snapshot and its metadata, pass [`crate::Event::FileRead`] with
+    /// [`crate::effect::ReadTarget::Revert`] to [`crate::step`].
+    /// Panics when `id` is unknown or the update changes it.
     #[must_use]
     pub fn with_buffer(mut self, id: BufferId, f: impl FnOnce(Buffer) -> Buffer) -> Self {
-        let mut root_changed = false;
-        let mut revision_changed = false;
-        let mut old_groups = 0;
-        self.buffers = self.buffers.with_buffer(id, |buffer| {
-            let old_text = buffer.text().clone();
-            let old_revision = Arc::clone(buffer.revision());
-            old_groups = buffer.undo().groups().len();
-            let buffer = f(buffer);
-            root_changed = !old_text.has_same_root(buffer.text());
-            revision_changed = !Arc::ptr_eq(&old_revision, buffer.revision());
-            buffer
-        });
-        if self.window().buffer == id {
-            let groups = self.buffer().undo().groups().len();
-            if revision_changed {
-                self.selected_document_replaced();
-            } else if groups < old_groups {
-                self.rebase_undo_chain(old_groups - groups, groups);
-            } else if groups > old_groups {
-                // Installing an untrimmed snapshot must not resurrect an older chain.
-                self.clear_undo_chain();
-            }
+        let old = self.buffers.get_by_id(id);
+        let next = f(old.clone());
+        assert_eq!(next.id(), id, "buffer update changed its id");
+        if old.eol() != next.eol() {
+            return self.set_message(
+                "Use an EOL edit or replace the whole document to change line endings",
+            );
+        }
+        let root_changed = !old.text().has_same_root(next.text());
+        let revision_changed = !Arc::ptr_eq(old.revision(), next.revision());
+        let old_groups = old.undo().groups().len();
+        let installed;
+        (self.buffers, installed) = self.buffers.try_replace(id, next);
+        if !installed {
+            return self.set_message("Another buffer is visiting that file");
+        }
+        if self.window().buffer == id && revision_changed {
+            self.selected_document_replaced();
+        } else {
+            self.reconcile_undo_groups(id, old_groups);
         }
         if root_changed {
             self.snap_window_anchors(id, false)
         } else {
             self
         }
+    }
+
+    fn reconcile_undo_groups(&mut self, id: BufferId, old_groups: usize) {
+        if self.window().buffer != id {
+            return;
+        }
+        let groups = self.buffer().undo().groups().len();
+        if groups < old_groups {
+            self.rebase_undo_chain(old_groups - groups, groups);
+        } else if groups > old_groups {
+            // Installing an untrimmed snapshot must not resurrect an older chain.
+            self.clear_undo_chain();
+        }
+    }
+
+    /// Whether the host still owes a terminal reply for this write request.
+    #[must_use]
+    pub fn is_write_pending(&self, request: &WriteRequest) -> bool {
+        self.pending_writes.contains(request)
+    }
+
+    /// Reserves a destination until the host reports success or failure (I-05).
+    pub(crate) fn begin_write(mut self, request: WriteRequest, mut fx: Effects) -> (Self, Effects) {
+        if self
+            .pending_writes
+            .iter()
+            .any(|pending| pending.path() == request.path())
+        {
+            return (
+                self.set_message(format!(
+                    "Save already in progress for {}",
+                    request.path().as_str()
+                )),
+                fx,
+            );
+        }
+        self.pending_writes.push(request.clone());
+        fx.push(Effect::WriteFile(request));
+        (self, fx)
+    }
+
+    /// Releases the destination even if the source was closed or the write failed.
+    pub(crate) fn finish_write(
+        mut self,
+        request: WriteRequest,
+        result: Result<(DiskState, BufferRevision), String>,
+    ) -> Self {
+        let Some(index) = self
+            .pending_writes
+            .iter()
+            .position(|pending| pending == &request)
+        else {
+            return self;
+        };
+        self.pending_writes.swap_remove(index);
+        match result {
+            Ok((disk, revision)) => self.record_written(request, disk, revision),
+            Err(e) if self.buffers.find_by_id(request.id()).is_some() => {
+                self.set_message(format!("Save failed: {e}"))
+            }
+            Err(_) => self,
+        }
+    }
+
+    /// Records a successful write only while the source binding still matches the request.
+    /// Another buffer owning the destination also prevents reconciliation (I-36, I-37).
+    fn record_written(
+        mut self,
+        request: WriteRequest,
+        disk: DiskState,
+        revision: BufferRevision,
+    ) -> Self {
+        let id = request.id();
+        let path = request.path();
+        let Some(buffer) = self.buffers.find_by_id(id) else {
+            return self;
+        };
+        if buffer.backing().resolved_path() != request.source_path() {
+            return self.set_message(format!(
+                "Wrote {}, but the buffer now visits a different file",
+                path.as_str(),
+            ));
+        }
+        if self
+            .buffers
+            .find_by_path(path.as_str())
+            .is_some_and(|b| b.id() != id)
+        {
+            return self.set_message(format!(
+                "Wrote {}, but another buffer now visits it",
+                path.as_str()
+            ));
+        }
+        let current = buffer.write_revision() == revision;
+        let message = if current {
+            format!("Wrote {}", path.as_str())
+        } else {
+            format!("Wrote {}; current revision not saved", path.as_str())
+        };
+        let old_groups = buffer.undo().groups().len();
+        let undo_limit = self.config().undo_limit();
+        self.buffers = self.buffers.update_trusted(id, |b| {
+            let b = if b.backing().resolved_path() == Some(path) {
+                b
+            } else {
+                b.set_name(path.buffer_name())
+                    .set_backing(Backing::file(path.clone(), disk))
+            };
+            let b = b.record_saved(disk, undo_limit);
+            if current { b } else { b.mark_modified() }
+        });
+        self.reconcile_undo_groups(id, old_groups);
+        self.set_message(message)
+    }
+
+    /// Installs a host-supplied whole document and its EOL, even in a read-only buffer.
+    /// Resets undo, snaps window anchors, and resets vertical scroll. Preserves the backing
+    /// and read-only flag. A file-backed buffer becomes dirty if its document root or EOL
+    /// changes; otherwise the modified flag is preserved. Use [`crate::Event::FileRead`]
+    /// to install a disk snapshot and record its baseline.
+    ///
+    /// # Panics
+    /// Panics when `id` is unknown.
+    #[must_use]
+    pub fn replace_buffer_snapshot(self, id: BufferId, text: Doc, eol: Eol) -> Self {
+        self.replace_buffer_text(id, |b| {
+            let dirty =
+                b.file_path().is_some() && (!b.text().has_same_root(&text) || b.eol() != eol);
+            let b = b.with_text(text).set_eol(eol);
+            if dirty { b.mark_modified() } else { b }
+        })
     }
 
     /// Replaces the whole text, snaps point, and resets vertical scroll in affected windows.
@@ -506,7 +685,7 @@ impl Editor {
         id: BufferId,
         f: impl FnOnce(Buffer) -> Buffer,
     ) -> Self {
-        self.buffers = self.buffers.with_buffer(id, f);
+        self.buffers = self.buffers.update_trusted(id, f);
         if self.window().buffer == id {
             self.selected_document_replaced();
         }
@@ -522,11 +701,11 @@ impl Editor {
     ) -> Self {
         self.buffers = self
             .buffers
-            .with_buffer(id, |b| b.ensure_syntax_cache(def, through));
+            .update_trusted(id, |b| b.ensure_syntax_cache(def, through));
         self
     }
 
-    /// Like `with_buffer`, for the buffer of the selected window.
+    /// Like [`Self::with_buffer`], for the buffer of the selected window.
     #[must_use]
     pub fn with_current_buffer(self, f: impl FnOnce(Buffer) -> Buffer) -> Self {
         let id = self.window().buffer;
@@ -537,13 +716,21 @@ impl Editor {
     #[must_use]
     pub fn set_mark(mut self, mark: Option<usize>) -> Self {
         let id = self.window().buffer;
-        self.buffers = self.buffers.with_buffer(id, |b| b.set_mark(mark));
+        self.buffers = self.buffers.update_trusted(id, |b| b.set_mark(mark));
+        self
+    }
+
+    pub(crate) fn set_view_only(mut self, view_only: bool) -> Self {
+        let id = self.window().buffer;
+        self.buffers = self
+            .buffers
+            .update_trusted(id, |b| b.set_view_only(view_only));
         self
     }
 
     pub(crate) fn deactivate_mark(mut self) -> Self {
         let id = self.window().buffer;
-        self.buffers = self.buffers.with_buffer(id, Buffer::deactivate_mark);
+        self.buffers = self.buffers.update_trusted(id, Buffer::deactivate_mark);
         self
     }
 
@@ -592,12 +779,22 @@ impl Editor {
         self
     }
 
-    /// Adds a buffer and returns its id. Ids are never reused.
+    /// Adds a buffer or returns the id of the buffer already visiting its path (I-37).
     #[must_use]
-    pub fn add_buffer(mut self, name: &str, text: Doc, backing: Backing) -> (Self, BufferId) {
-        let eol = self.settings.config.default_eol();
-        let (buffers, id) = self.buffers.add(name, text, backing, eol);
-        self.buffers = buffers;
+    pub fn add_buffer(self, name: &str, text: Doc, backing: Backing) -> (Self, BufferId) {
+        let eol = self.config().default_eol();
+        self.add_buffer_with_eol(name, text, backing, eol)
+    }
+
+    pub(crate) fn add_buffer_with_eol(
+        mut self,
+        name: &str,
+        text: Doc,
+        backing: Backing,
+        eol: Eol,
+    ) -> (Self, BufferId) {
+        let id;
+        (self.buffers, id) = self.buffers.add(name, text, backing, eol);
         (self, id)
     }
 
@@ -624,7 +821,7 @@ mod tests {
     use super::*;
     use crate::keymap::Key;
     use crate::test_support::{editor_with, press, text};
-    use crate::{Eol, Setting, Value, parse_key_seq};
+    use crate::{Setting, Value, parse_key_seq};
     use alloc::borrow::ToOwned;
 
     #[test]
@@ -656,6 +853,47 @@ mod tests {
     }
 
     #[test]
+    fn generic_update_cannot_publish_an_eol_change() {
+        for view_only in [false, true] {
+            let ed = editor_with("original").with_current_buffer(|b| b.set_view_only(view_only));
+            let original = ed.buffer().clone();
+            let ed = ed.with_current_buffer(|b| {
+                let eol = b.eol().toggled();
+                b.with_text(Doc::from_bytes(b"candidate")).set_eol(eol)
+            });
+            assert_eq!(ed.buffer(), &original);
+        }
+    }
+
+    #[test]
+    fn startup_cannot_change_a_scratch_from_another_editor() {
+        let live = editor_with("a\nb\n");
+        let original = live.buffer().clone();
+        let config = live
+            .config()
+            .set(Setting::DefaultEol, Value::Str("crlf".to_owned()))
+            .unwrap();
+        let (ed, ()) =
+            Editor::configure_startup(|_| Ok::<(Editor, ()), ()>((live.set_config(config), ())))
+                .unwrap();
+        assert_eq!(ed.buffer(), &original);
+    }
+
+    #[test]
+    fn duplicate_file_paths_reuse_the_owner_and_refuse_rebinding() {
+        let ed = editor_with("scratch");
+        let original = ed.buffer().clone();
+        let backing = Backing::file(ed.resolve_path("same.txt"), crate::DiskState::Unknown);
+        let (ed, owner) = ed.add_buffer("owner", Doc::from_bytes(b"file"), backing.clone());
+        let (ed, duplicate) = ed.add_buffer("other", Doc::default(), backing.clone());
+        assert_eq!(duplicate, owner);
+        assert_eq!(ed.buffers().len(), 2);
+        let ed = ed.with_current_buffer(|b| b.set_backing(backing).set_name("rebound"));
+        assert_eq!(ed.buffer(), &original);
+        assert_eq!(ed.buffer_by_id(owner).name(), "owner");
+    }
+
+    #[test]
     fn metadata_only_buffer_update_preserves_windows() {
         let ed = editor_with("abcd")
             .with_window(|w| Window {
@@ -683,10 +921,13 @@ mod tests {
         let (ed, id) = ed.add_buffer("n", Doc::default(), Backing::None);
         assert_eq!(ed.buffer_by_id(id).eol(), Eol::Crlf);
 
-        let ed = ed
-            .with_buffer(id, |b| b.set_eol(Eol::Lf))
-            .kill_buffer_id(scratch);
+        let ed = ed.kill_buffer_id(scratch);
         assert_eq!(ed.buffer().id(), id);
+        let (ed, applied) = ed.apply(crate::Edit::SetEol {
+            from: Eol::Crlf,
+            to: Eol::Lf,
+        });
+        assert!(applied.is_some());
         assert_eq!(ed.buffer().eol(), Eol::Lf);
         let ed = ed.kill_buffer_id(id);
         assert!(ed.buffer().backing().is_scratch());
@@ -848,28 +1089,26 @@ mod tests {
                     .with_text(Doc::from_bytes(b"/* open\nx"))
             });
         let ed = render::scroll_with_areas(ed, 20, 6).0;
-        assert_eq!(
-            ed.buffer().syntax_start_state(1),
-            Some(LexState::BlockComment {
-                depth: NonZeroUsize::MIN
-            })
-        );
+        let block = LexState::BlockComment {
+            depth: NonZeroUsize::MIN,
+        };
+        assert_eq!(ed.buffer().syntax_line_ends(&c_style).first(), Some(&block));
 
         // Replacing syntax definition via with_syntax_registry clears cached LexState.
-        let ed = ed.with_syntax_registry(|reg| reg.register(pascal_style));
-        let ed = render::scroll_with_areas(ed, 20, 6).0;
-        assert_eq!(ed.buffer().syntax_start_state(1), Some(LexState::Normal));
-
-        // Replacing settings via adopt_settings also clears cached LexState.
-        let fresh =
-            Editor::new(Config::default()).with_syntax_registry(|reg| reg.register(c_style));
-        let ed = ed.adopt_settings(fresh);
+        let ed = ed.with_syntax_registry(|reg| reg.register(pascal_style.clone()));
+        assert!(ed.buffer().syntax_line_ends(&c_style).is_empty());
         let ed = render::scroll_with_areas(ed, 20, 6).0;
         assert_eq!(
-            ed.buffer().syntax_start_state(1),
-            Some(LexState::BlockComment {
-                depth: NonZeroUsize::MIN
-            })
+            ed.buffer().syntax_line_ends(&pascal_style).first(),
+            Some(&LexState::Normal)
         );
+
+        // Replacing settings via adopt_settings also clears cached LexState.
+        let fresh = Editor::new(Config::default())
+            .with_syntax_registry(|reg| reg.register(c_style.clone()));
+        let ed = ed.adopt_settings(fresh);
+        assert!(ed.buffer().syntax_line_ends(&pascal_style).is_empty());
+        let ed = render::scroll_with_areas(ed, 20, 6).0;
+        assert_eq!(ed.buffer().syntax_line_ends(&c_style).first(), Some(&block));
     }
 }

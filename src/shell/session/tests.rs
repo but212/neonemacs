@@ -910,6 +910,7 @@ fn idle_backup_retries_an_unchanged_snapshot_after_a_write_failure() {
 #[test]
 fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
     use crate::core::Eol;
+    use crate::core::effect::Event;
     use crate::shell::recovery::parse_recovery_file;
     use std::time::Duration;
 
@@ -976,7 +977,7 @@ fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
     assert_eq!(meta.eol, Eol::Lf);
 
     // Changing EOL alone must enqueue a fresh backup
-    session.ed = session.ed.with_current_buffer(|b| b.set_eol(Eol::Crlf));
+    (session.ed, _) = step(session.ed, Event::Run("toggle-eol".into()));
     session.tick();
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while std::time::Instant::now() < deadline {

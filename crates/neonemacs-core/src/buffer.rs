@@ -19,6 +19,18 @@ pub const SCRATCH_NAME: &str = "*scratch*";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BufferId(pub u32);
 
+/// Identity of the document and EOL used for a write, without retaining the text.
+#[derive(Debug, Clone)]
+pub struct BufferRevision(Arc<()>, Eol);
+
+impl PartialEq for BufferRevision {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) && self.1 == other.1
+    }
+}
+
+impl Eq for BufferRevision {}
+
 /// The mark of a buffer. Only an active mark makes a region, which is shown on screen. A text
 /// edit, `C-g`, or a copy turns an active mark into an inactive one, which stays for
 /// `exchange-point-and-mark` and Lua (I-47).
@@ -54,6 +66,12 @@ impl Mark {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct SyntaxCache {
+    syntax: SyntaxDef,
+    line_ends: Vec<LexState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Buffer {
     id: BufferId,
     name: String,
@@ -72,7 +90,7 @@ pub struct Buffer {
     saved_point: usize,
     eol: Eol,
     /// Per-line end-of-line `LexState` cache for multi-line syntax highlighting.
-    syntax_cache: Vec<LexState>,
+    syntax_cache: Option<SyntaxCache>,
 }
 
 impl Buffer {
@@ -91,7 +109,7 @@ impl Buffer {
             mark: Mark::Unset,
             saved_point: 0,
             eol: Eol::default(),
-            syntax_cache: Vec::new(),
+            syntax_cache: None,
         }
     }
 
@@ -112,6 +130,12 @@ impl Buffer {
 
     pub(crate) const fn revision(&self) -> &Arc<()> {
         &self.revision
+    }
+
+    /// Captures the revision of the same text and EOL the host reads for a write.
+    #[must_use]
+    pub fn write_revision(&self) -> BufferRevision {
+        BufferRevision(Arc::clone(&self.revision), self.eol)
     }
 
     fn advance_revision(&mut self) {
@@ -224,34 +248,54 @@ impl Buffer {
         self
     }
 
+    /// Sets the encoding on a detached buffer. Live edits must use `Editor::apply`.
     #[must_use]
     pub const fn set_eol(mut self, eol: Eol) -> Self {
         self.eol = eol;
         self
     }
 
+    /// Start state of `line` for this definition, if cached. Line zero always starts normal.
     #[must_use]
-    pub fn syntax_start_state(&self, line: usize) -> Option<LexState> {
-        if line == 0 {
-            Some(LexState::Normal)
-        } else {
-            self.syntax_cache.get(line - 1).copied()
+    pub fn syntax_start_state(&self, syntax: &SyntaxDef, line: usize) -> Option<LexState> {
+        match line.checked_sub(1) {
+            None => Some(LexState::Normal),
+            Some(previous) => self.syntax_line_ends(syntax).get(previous).copied(),
         }
+    }
+
+    /// Cached end-of-line states for this definition, starting at line zero.
+    #[must_use]
+    pub fn syntax_line_ends(&self, syntax: &SyntaxDef) -> &[LexState] {
+        self.syntax_cache
+            .as_ref()
+            .filter(|cache| &cache.syntax == syntax)
+            .map_or(&[], |cache| cache.line_ends.as_slice())
     }
 
     #[must_use]
     pub fn ensure_syntax_cache(mut self, syntax: &SyntaxDef, through_line: usize) -> Self {
         let total_lines = self.text.total_lines();
         let target = through_line.min(total_lines);
-        let start_line = self.syntax_cache.len();
+        if self
+            .syntax_cache
+            .as_ref()
+            .is_some_and(|cache| &cache.syntax != syntax)
+        {
+            self.syntax_cache = None;
+        }
+        if target == 0 {
+            return self;
+        }
+        let cache = self.syntax_cache.get_or_insert_with(|| SyntaxCache {
+            syntax: syntax.clone(),
+            line_ends: Vec::new(),
+        });
+        let start_line = cache.line_ends.len();
         if start_line >= target {
             return self;
         }
-        let mut state = if start_line == 0 {
-            LexState::Normal
-        } else {
-            self.syntax_cache[start_line - 1]
-        };
+        let mut state = cache.line_ends.last().copied().unwrap_or(LexState::Normal);
         let total = self.text.total_bytes();
         let mut start = self.text.line_to_offset(start_line).unwrap_or(total);
         for line in start_line..target {
@@ -263,7 +307,7 @@ impl Buffer {
             let end = next.map_or(total, |offset| offset.saturating_sub(1));
             let (_, next_state) =
                 highlight_line_with_state(Some(syntax), &self.text, start..end, state);
-            self.syntax_cache.push(next_state);
+            cache.line_ends.push(next_state);
             state = next_state;
             start = next.unwrap_or(total);
         }
@@ -272,14 +316,14 @@ impl Buffer {
 
     #[must_use]
     pub fn clear_syntax_cache(mut self) -> Self {
-        self.syntax_cache.clear();
+        self.syntax_cache = None;
         self
     }
 
     #[must_use]
     pub fn set_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
-        self.syntax_cache.clear();
+        self.syntax_cache = None;
         self
     }
 
@@ -299,7 +343,7 @@ impl Buffer {
         self.advance_revision();
         self.saved_point = self.text.floor_boundary(self.saved_point);
         self.mark = self.mark.map(|m| self.text.floor_boundary(m));
-        self.syntax_cache.clear();
+        self.syntax_cache = None;
         self
     }
 
@@ -318,6 +362,10 @@ impl Buffer {
         self
     }
 
+    /// Installs a clean disk snapshot on a detached buffer, resetting undo history.
+    /// [`crate::Editor::with_buffer`] rejects an EOL change from this method. To replace a live
+    /// file buffer (including its EOL), pass [`crate::Event::FileRead`] with
+    /// [`crate::effect::ReadTarget::Revert`] to [`crate::step`].
     #[must_use]
     pub fn replace_from_disk(mut self, text: Doc, backing: Backing, eol: Eol) -> Self {
         self.backing = backing;
@@ -372,9 +420,9 @@ impl Buffer {
             }
         };
         self.advance_revision();
-        if let Some(off) = edit_offset {
+        if let (Some(off), Some(cache)) = (edit_offset, &mut self.syntax_cache) {
             let line = line_at(&self.text, off.min(self.text.total_bytes()));
-            self.syntax_cache.truncate(line);
+            cache.line_ends.truncate(line);
         }
         let clean_epoch = (!self.modified).then_some(self.epoch);
         self.modified = true;
@@ -435,6 +483,12 @@ impl BufferPool {
         &self.buffers[self.index_of(id)]
     }
 
+    /// Looks up a buffer that may have been closed since a host request was issued.
+    #[must_use]
+    pub fn find_by_id(&self, id: BufferId) -> Option<&Buffer> {
+        self.buffers.iter().find(|b| b.id == id)
+    }
+
     #[must_use]
     pub fn find_by_path(&self, path: &str) -> Option<&Buffer> {
         self.buffers.iter().find(|b| b.file_path() == Some(path))
@@ -462,10 +516,17 @@ impl BufferPool {
         self.find_unbacked(name).or_else(|| self.find_by_name(name))
     }
 
-    /// Adds a buffer with an automatically assigned unique id. Ids are never reused.
-    /// A copied scratch backing is treated as unbacked (I-42).
+    /// Adds a buffer with a fresh id, or returns the existing owner of its path (I-37).
+    /// Ids are never reused. A copied scratch backing is treated as unbacked (I-42).
     #[must_use]
     pub fn add(self, name: &str, text: Doc, backing: Backing, eol: Eol) -> (Self, BufferId) {
+        if let Some(id) = backing
+            .path()
+            .and_then(|path| self.find_by_path(path))
+            .map(Buffer::id)
+        {
+            return (self, id);
+        }
         let backing = if backing.is_scratch() {
             Backing::None
         } else {
@@ -486,13 +547,37 @@ impl BufferPool {
         (self, id)
     }
 
-    /// Replaces the buffer with `id` by `f` applied to it. Only the existing scratch slot can
-    /// retain scratch backing, and only while it is named `*scratch*` (I-42).
+    /// Updates a buffer in this pool, leaving it unchanged if another buffer owns the new path.
+    /// Live editor updates must go through `Editor::with_buffer`.
     ///
     /// # Panics
     /// Panics when `id` is unknown (I-20) or `f` changes the buffer id.
     #[must_use]
-    pub fn with_buffer(mut self, id: BufferId, f: impl FnOnce(Buffer) -> Buffer) -> Self {
+    pub fn with_buffer(self, id: BufferId, f: impl FnOnce(Buffer) -> Buffer) -> Self {
+        let next = f(self.get_by_id(id).clone());
+        self.try_replace(id, next).0
+    }
+
+    /// Installs a candidate from a general update, or leaves the pool unchanged on a path conflict.
+    pub(crate) fn try_replace(self, id: BufferId, next: Buffer) -> (Self, bool) {
+        assert_eq!(next.id, id, "buffer update changed its id");
+        if next.file_path() != self.get_by_id(id).file_path()
+            && let Some(path) = next.file_path()
+            && self.find_by_path(path).is_some()
+        {
+            return (self, false);
+        }
+        (self.update_trusted(id, |_| next), true)
+    }
+
+    /// Applies a trusted update. Before rebinding, the caller must check that no other buffer
+    /// owns the destination path (I-37). Only the existing scratch slot can retain scratch
+    /// backing, and only while it is named `*scratch*` (I-42).
+    ///
+    /// # Panics
+    /// Panics when `id` is unknown (I-20) or `f` changes the buffer id.
+    #[must_use]
+    pub(crate) fn update_trusted(mut self, id: BufferId, f: impl FnOnce(Buffer) -> Buffer) -> Self {
         let i = self.index_of(id);
         let buf = self.buffers.remove(i);
         let was_scratch = buf.backing.is_scratch();
@@ -546,6 +631,34 @@ impl<'a> IntoIterator for &'a BufferPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syntax_cache_recomputes_when_definition_changes() {
+        let plain = SyntaxDef::new(
+            "test",
+            [String::from("test")].into(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        let comments = plain.clone().with_block_comment("/*", "*/", false).unwrap();
+        let b = Buffer::new(
+            BufferId(0),
+            "notes.test",
+            Doc::from_bytes(b"/*\nlet x"),
+            Backing::None,
+        );
+        let b = b.ensure_syntax_cache(&comments, 1);
+        assert!(matches!(
+            b.syntax_line_ends(&comments),
+            [LexState::BlockComment { .. }]
+        ));
+        assert!(b.syntax_line_ends(&plain).is_empty());
+        let b = b.ensure_syntax_cache(&plain, 1);
+        assert_eq!(b.syntax_line_ends(&plain), &[LexState::Normal]);
+    }
 
     #[test]
     fn buffer_pool_starts_with_scratch_and_kill_last_recreates_it() {

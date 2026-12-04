@@ -13,8 +13,8 @@ pub mod session;
 pub mod startup;
 pub mod terminal;
 
-use crate::core::effect::{Effect, Effects, Event};
-use crate::core::{Editor, ShellSpec, step};
+use crate::core::effect::{Effect, Effects, Event, WriteRequest};
+use crate::core::{BufferRevision, DiskState, Editor, ShellSpec, step};
 use mlua::Lua;
 use std::cell::RefCell;
 use std::env;
@@ -269,15 +269,16 @@ fn perform(
             state: file::disk_state(Path::new(path.as_str())),
             path,
         },
-        Effect::WriteFile { id, path } => {
+        Effect::WriteFile(request) => {
             let result = {
                 let guard = cell.borrow();
                 let ed = guard.as_ref().expect("editor is not in the cell (I-21)");
-                let buf = ed.buffer_by_id(id);
-                file::save_doc(Path::new(path.as_str()), buf.eol(), buf.text())
-                    .map_err(|e| e.to_string())
+                if !ed.is_write_pending(&request) {
+                    return None;
+                }
+                save_requested_doc(ed, &request)
             };
-            Event::Written { id, path, result }
+            Event::Written { request, result }
         }
         Effect::ReadFile {
             target,
@@ -339,6 +340,51 @@ fn perform(
     Some(event)
 }
 
+fn save_requested_doc(
+    ed: &Editor,
+    request: &WriteRequest,
+) -> Result<(DiskState, BufferRevision), String> {
+    let buf = ed
+        .buffers()
+        .find_by_id(request.id())
+        .ok_or_else(|| "buffer was closed".to_owned())?;
+    if buf.file_path() != request.source_path().map(|p| p.as_str()) {
+        return Err("buffer now visits a different file".to_owned());
+    }
+    if ed
+        .buffers()
+        .find_by_path(request.path().as_str())
+        .is_some_and(|owner| owner.id() != request.id())
+    {
+        return Err("another buffer now visits the destination".to_owned());
+    }
+    let revision = buf.write_revision();
+    file::save_doc_checked(
+        Path::new(request.path().as_str()),
+        buf.eol(),
+        buf.text(),
+        |destination| {
+            let visited = ed.buffers().iter().filter(|owner| owner.id() != request.id());
+            for path in visited.filter_map(|owner| owner.file_path()) {
+                match destination.compare_path(Path::new(path)) {
+                    registore::DestinationMatch::Same => {
+                        return Err(std::io::Error::other("another buffer now visits the destination"));
+                    }
+                    registore::DestinationMatch::Unknown(error) => {
+                        return Err(std::io::Error::other(format!(
+                            "cannot determine whether another buffer visits the destination ({path}): {error}"
+                        )));
+                    }
+                    registore::DestinationMatch::Distinct => {}
+                }
+            }
+            Ok(())
+        },
+    )
+    .map(|disk| (disk, revision))
+    .map_err(|e| e.to_string())
+}
+
 /// The most bytes of stdout or stderr that a shell command may produce before it is killed.
 const MAX_SHELL_OUTPUT: usize = 4 << 20;
 
@@ -397,7 +443,23 @@ fn run_shell_capped(command: &str, shell: &ShellSpec, cap: usize) -> Result<Stri
 mod tests {
     use super::*;
     use crate::core::effect::{ReadTarget, StatTarget};
-    use crate::core::{DiskState, FilePath, ReadOutcome};
+    use crate::core::{FilePath, ReadOutcome};
+
+    fn request_save_as(ed: Editor, path: FilePath) -> (Editor, WriteRequest) {
+        let id = ed.buffer().id();
+        let (ed, effects) = step(
+            ed,
+            Event::Disk {
+                target: StatTarget::SaveAs(id),
+                path,
+                state: DiskState::Unknown,
+            },
+        );
+        let [Effect::WriteFile(request)] = effects.as_slice() else {
+            panic!("expected a save-as write");
+        };
+        (ed, request.clone())
+    }
 
     #[test]
     fn effect_round_trip_yields_one_event_each() {
@@ -408,6 +470,8 @@ mod tests {
         let ed = Editor::new(Config::default())
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"hi")));
         let id = ed.buffer().id();
+        let revision = ed.buffer().write_revision();
+        let (ed, request) = request_save_as(ed, path.clone());
         let cell = Rc::new(RefCell::new(Some(ed)));
         let perform = |effect| super::perform(&cell, effect, None, &RecoveryPolicy::Disabled);
 
@@ -423,16 +487,13 @@ mod tests {
                 state: DiskState::Unknown
             })
         );
-        let write = perform(Effect::WriteFile {
-            id,
-            path: path.clone(),
-        });
+        let write = perform(Effect::WriteFile(request.clone()));
         assert!(matches!(
             write,
             Some(Event::Written {
-                result: Ok(DiskState::Known { size: 2, .. }),
-                ..
-            })
+                request: reply,
+                result: Ok((DiskState::Known { size: 2, .. }, written)),
+            }) if written == revision && reply == request
         ));
         let read = perform(Effect::ReadFile {
             target: ReadTarget::Revert(id),
@@ -491,6 +552,74 @@ mod tests {
     }
 
     #[test]
+    fn queued_write_does_not_overwrite_a_newly_visited_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("saved.txt");
+        std::fs::write(&destination, b"keep").unwrap();
+        let path = FilePath::resolve("", destination.to_str().unwrap());
+        let ed = Editor::default().insert_at(0, b"replace");
+        let id = ed.buffer().id();
+        let (ed, effects) = step(
+            ed,
+            Event::Disk {
+                target: StatTarget::SaveAs(id),
+                path: path.clone(),
+                state: file::disk_state(&destination),
+            },
+        );
+        assert!(effects.is_empty());
+        let (ed, effects) = step(
+            ed,
+            Event::Key(crate::core::Key::plain(crate::core::Code::Char('y'))),
+        );
+        let [Effect::WriteFile(request)] = effects.as_slice() else {
+            panic!("expected a save-as write");
+        };
+        let request = request.clone();
+        let (ed, owner) = ed.add_buffer(
+            "saved.txt",
+            crate::core::Doc::from_bytes(b"keep"),
+            crate::core::Backing::file(path, file::disk_state(&destination)),
+        );
+        let ed = perform_all(ed, None, effects, &RecoveryPolicy::Disabled);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"keep");
+        assert_eq!(
+            ed.buffer_by_id(owner).text(),
+            &crate::core::Doc::from_bytes(b"keep")
+        );
+        assert!(ed.buffer_by_id(id).modified());
+        assert!(!ed.is_write_pending(&request));
+    }
+
+    #[test]
+    fn queued_write_skips_closed_or_rebound_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("saved.txt");
+        let ed = Editor::default().insert_at(0, b"hi");
+        let id = ed.buffer().id();
+        let (ed, request) =
+            request_save_as(ed, FilePath::resolve("", destination.to_str().unwrap()));
+        let rebound = ed.clone().with_current_buffer(|b| {
+            b.set_backing(crate::core::Backing::file(
+                request.path().clone(),
+                DiskState::Unknown,
+            ))
+        });
+        for ed in [ed.kill_buffer_id(id), rebound] {
+            let before = ed.buffer().clone();
+            let ed = perform_all(
+                ed,
+                None,
+                vec![Effect::WriteFile(request.clone())],
+                &RecoveryPolicy::Disabled,
+            );
+            assert_eq!(ed.buffer(), &before);
+            assert!(!ed.is_write_pending(&request));
+            assert!(!destination.exists());
+        }
+    }
+
+    #[test]
     fn exhausted_lua_heap_does_not_skip_native_writes() {
         use crate::core::Config;
 
@@ -510,7 +639,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("saved.txt");
-        let id = ed.buffer().id();
+        let (ed, request) = request_save_as(ed, FilePath::resolve("", path.to_str().unwrap()));
         let ed = perform_all(
             ed,
             Some(&lua),
@@ -518,10 +647,7 @@ mod tests {
                 Effect::RunLua {
                     name: "test".to_owned(),
                 },
-                Effect::WriteFile {
-                    id,
-                    path: FilePath::resolve("", path.to_str().unwrap()),
-                },
+                Effect::WriteFile(request),
             ],
             &RecoveryPolicy::Disabled,
         );

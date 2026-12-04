@@ -2,10 +2,9 @@
 //! transition that asks the shell for anything panics, so such a test belongs in `tests/`,
 //! where the shell performs the effects (I-14, I-15).
 
-use crate::commands::file::write_buffer;
 use crate::config::Config;
 use crate::editor::{BufferId, Editor};
-use crate::effect::{Effect, Effects, Event};
+use crate::effect::{Effects, Event};
 use crate::eol::Eol;
 use crate::file::{Backing, DiskState, FilePath};
 use crate::keymap::{Code, Key, parse_keys};
@@ -92,7 +91,13 @@ pub fn editor_with(s: &str) -> Editor {
 }
 
 /// Replaces the selected buffer with an unmodified file-backed buffer holding `bytes`.
-pub fn file_buffer(ed: Editor, bytes: &[u8], eol: Eol) -> Editor {
+pub fn file_buffer(mut ed: Editor, bytes: &[u8], eol: Eol) -> Editor {
+    let from = ed.buffer().eol();
+    if from != eol {
+        let (next, applied) = ed.apply(crate::Edit::SetEol { from, to: eol });
+        assert!(applied.is_some());
+        ed = next;
+    }
     ed.with_current_buffer(|b| {
         b.with_text(Doc::from_bytes(bytes))
             .set_name("f.txt")
@@ -100,18 +105,14 @@ pub fn file_buffer(ed: Editor, bytes: &[u8], eol: Eol) -> Editor {
                 FilePath::resolve("", "f.txt"),
                 DiskState::Unknown,
             ))
-            .set_eol(eol)
             .mark_clean()
     })
 }
 
 /// The bytes that saving buffer `id` would write.
 pub fn saved_bytes(ed: &Editor, id: BufferId) -> Vec<u8> {
-    let fx = write_buffer(ed, id, Vec::new());
-    let Effect::WriteFile { id: write_id, .. } = &fx[0] else {
-        panic!("expected WriteFile");
-    };
-    let buf = ed.buffer_by_id(*write_id);
+    let buf = ed.buffer_by_id(id);
+    assert!(buf.file_path().is_some());
     let doc = buf.text();
     let mut out = Vec::with_capacity(doc.total_bytes());
     let Ok(()) = encode_doc_eol::<core::convert::Infallible>(doc, buf.eol(), |chunk| {

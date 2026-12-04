@@ -25,7 +25,7 @@ impl Editor {
         let span = edit.span;
         let mut dropped_res = None;
         let undo_limit = self.settings.config.undo_limit();
-        self.buffers = self.buffers.with_buffer(id, |buf| {
+        self.buffers = self.buffers.update_trusted(id, |buf| {
             let (buf, dropped) = buf.apply_recorded(edit, undo_limit);
             dropped_res = dropped;
             buf
@@ -126,7 +126,7 @@ impl Editor {
         let id = self.window().buffer;
         let limit = self.settings.config.undo_limit();
         let old_groups = self.buffer().undo().groups().len();
-        self.buffers = self.buffers.with_buffer(id, |b| b.close_undo(limit));
+        self.buffers = self.buffers.update_trusted(id, |b| b.close_undo(limit));
         let groups = self.buffer().undo().groups().len();
         let dropped = old_groups - groups;
         if dropped > 0 {
@@ -242,7 +242,7 @@ impl Editor {
         let (mut ed, closed_dropped) = self.close_undo_group();
         // The group opened on text equal to the saved one, so undoing all of it restores that text (I-41).
         if complete && clean_epoch == Some(ed.buffer_by_id(id).epoch()) {
-            ed = ed.with_buffer(id, Buffer::restore_clean);
+            ed.buffers = ed.buffers.update_trusted(id, Buffer::restore_clean);
         }
         (ed, complete.then_some(dropped + closed_dropped))
     }
@@ -503,6 +503,29 @@ mod tests {
         Config::default()
             .set(Setting::UndoLimit, Value::Int(limit))
             .unwrap()
+    }
+
+    #[test]
+    fn undo_to_clean_preserves_prior_undo_storage() {
+        let ed = type_char(saved(""), 'a').boundary();
+        let ed = ed.with_current_buffer(|b| b.record_saved(DiskState::Unknown, 1 << 20));
+        let ed = type_char(ed, 'b').boundary();
+        let before = ed.buffer().undo().groups()[0].edits().as_ptr();
+        let ed = undo(ed);
+        assert!(!ed.buffer().modified());
+        assert_eq!(text(&ed), "a");
+        assert_eq!(ed.buffer().undo().groups()[0].edits().as_ptr(), before);
+    }
+
+    #[test]
+    fn editing_back_to_saved_bytes_does_not_make_a_buffer_clean() {
+        let ed = saved("A");
+        let (ed, applied) = ed.replace_range(0, 1, b"B");
+        assert!(applied);
+        let (ed, applied) = ed.replace_range(0, 1, b"A");
+        assert!(applied);
+        assert_eq!(text(&ed), "A");
+        assert!(ed.buffer().modified());
     }
 
     #[test]
@@ -989,6 +1012,35 @@ mod tests {
         let (ed, _) = step(ed, Event::Run("yank-pop".to_owned()));
         assert_eq!(text(&ed), "line1\nline2");
         assert_eq!(ed.message(), "Previous command was not a yank");
+    }
+
+    #[test]
+    fn save_rebases_undo_after_trimming() {
+        for destination in ["f.txt", "other.txt"] {
+            let mut ed = saved("");
+            for (i, byte) in b"abcd".iter().enumerate() {
+                ed = ed.apply(Edit::insert(i, [*byte])).0.boundary();
+            }
+            let ed = undo(ed).set_config(config_with_undo_limit(4));
+            assert_eq!(text(&ed), "abc");
+            assert_eq!(ed.buffer().undo().groups().len(), 5);
+            let request = crate::effect::WriteRequest::new(
+                ed.buffer().id(),
+                ed.buffer().backing().resolved_path().cloned(),
+                crate::FilePath::resolve("", destination),
+            );
+            let (ed, _) = ed.begin_write(request.clone(), Vec::new());
+            let revision = ed.buffer().write_revision();
+            let (ed, _) = step(
+                ed,
+                Event::Written {
+                    request,
+                    result: Ok((DiskState::Unknown, revision)),
+                },
+            );
+            assert_eq!(ed.buffer().undo().groups().len(), 4);
+            assert_eq!(text(&undo(ed)), "ab", "destination: {destination}");
+        }
     }
 
     #[test]

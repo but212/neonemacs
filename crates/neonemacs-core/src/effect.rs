@@ -4,12 +4,13 @@
 //! An interactive session handles `RunShell`, `ReloadInit`, and `Suspend` itself.
 
 use crate::Doc;
-use crate::buffer::BufferId;
+use crate::buffer::{BufferId, BufferRevision};
 use crate::config::ShellSpec;
 use crate::eol::Eol;
 use crate::file::{DiskState, FilePath, ReadOutcome};
 use crate::keymap::Key;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub type Effects = Vec<Effect>;
@@ -21,11 +22,9 @@ pub enum Effect {
         target: StatTarget,
         path: FilePath,
     },
-    /// Writes buffer `id` to `path` atomically. Only after the I-04 check or a confirmation.
-    WriteFile {
-        id: BufferId,
-        path: FilePath,
-    },
+    /// Writes a buffer atomically after the I-04 check or a confirmation. The host must
+    /// return exactly one [`Event::Written`], including when it skips the write.
+    WriteFile(WriteRequest),
     /// Reads `path`. A file longer than `max_size` produces `ReadOutcome::TooLarge` without reading its body.
     ReadFile {
         target: ReadTarget,
@@ -50,6 +49,64 @@ pub enum Effect {
     ReloadInit,
     /// Suspends the interactive terminal session (`SIGTSTP` on Unix).
     Suspend,
+}
+
+/// The source binding and destination of a validated write. The host returns this request
+/// unchanged in [`Event::Written`]. Each attempt has a distinct identity, even if its paths
+/// are unchanged. An own-file save has the same source and destination.
+///
+/// ```compile_fail,E0616
+/// use neonemacs_core::{FilePath, effect::WriteRequest};
+/// fn retarget(mut request: WriteRequest, path: FilePath) {
+///     request.path = path;
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct WriteRequest {
+    id: BufferId,
+    source_path: Option<FilePath>,
+    path: FilePath,
+    attempt: Arc<()>,
+}
+
+impl PartialEq for WriteRequest {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.attempt, &other.attempt)
+    }
+}
+
+impl Eq for WriteRequest {}
+
+impl WriteRequest {
+    #[must_use]
+    pub const fn id(&self) -> BufferId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn source_path(&self) -> Option<&FilePath> {
+        self.source_path.as_ref()
+    }
+
+    #[must_use]
+    pub const fn path(&self) -> &FilePath {
+        &self.path
+    }
+
+    #[must_use]
+    pub(crate) fn new(id: BufferId, source_path: Option<FilePath>, path: FilePath) -> Self {
+        Self {
+            id,
+            source_path,
+            path,
+            attempt: Arc::new(()),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn save(id: BufferId, path: FilePath) -> Self {
+        Self::new(id, Some(path.clone()), path)
+    }
 }
 
 /// Why a disk state was read (I-04).
@@ -122,10 +179,10 @@ pub enum Event {
         path: FilePath,
         state: DiskState,
     },
+    /// Releases the pending write. A success also reports disk metadata and the written revision.
     Written {
-        id: BufferId,
-        path: FilePath,
-        result: Result<DiskState, String>,
+        request: WriteRequest,
+        result: Result<(DiskState, BufferRevision), String>,
     },
     FileRead {
         target: ReadTarget,

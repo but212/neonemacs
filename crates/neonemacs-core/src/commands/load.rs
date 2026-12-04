@@ -57,7 +57,10 @@ pub fn revert_buffer(ed: Editor) -> (Editor, Option<Effect>) {
 
 /// Asks the shell to read the file again. The result comes back as `FileRead` (C-12).
 pub fn revert_now(ed: Editor, id: BufferId) -> (Editor, Option<Effect>) {
-    let Some(path) = ed.buffer_by_id(id).backing().resolved_path().cloned() else {
+    let Some(buffer) = ed.buffers().find_by_id(id) else {
+        return (ed, None);
+    };
+    let Some(path) = buffer.backing().resolved_path().cloned() else {
         return (ed.set_message("Buffer has no file to revert to"), None);
     };
     let effect = Effect::ReadFile {
@@ -77,6 +80,17 @@ pub fn file_read(
     path: FilePath,
     result: Result<ReadOutcome, String>,
 ) -> (Editor, Option<Effect>) {
+    if let ReadTarget::Revert(id) = target {
+        let Some(buffer) = ed.buffers().find_by_id(id) else {
+            return (ed, None);
+        };
+        if buffer.backing().resolved_path() != Some(&path) {
+            return (
+                ed.set_message("Revert failed: buffer no longer visits that file"),
+                None,
+            );
+        }
+    }
     let default_eol = ed.config().default_eol();
     if let ReadTarget::Open { show, .. } = target
         && let Some(id) = ed.buffers().find_by_path(path.as_str()).map(Buffer::id)
@@ -109,9 +123,12 @@ pub fn file_read(
     };
     match target {
         ReadTarget::Open { line, show } => {
-            let (mut ed, id) =
-                ed.add_buffer(path.buffer_name(), doc, Backing::file(path.clone(), disk));
-            ed = ed.with_buffer(id, |b| b.set_eol(eol));
+            let (mut ed, id) = ed.add_buffer_with_eol(
+                path.buffer_name(),
+                doc,
+                Backing::file(path.clone(), disk),
+                eol,
+            );
             if let Some(n) = line {
                 let pos = goto_line_offset(ed.buffer_by_id(id).text(), n);
                 ed = ed.with_buffer(id, |b| b.set_saved_point(pos));
@@ -270,6 +287,38 @@ mod tests {
         );
         assert_eq!(ed.buffer().eol(), Eol::Crlf);
         assert_eq!(saved_bytes(&ed, id), b"a\r\nb\r\n");
+    }
+
+    #[test]
+    fn closed_buffer_ignores_successful_revert_reply() {
+        let ed = file_buffer(Editor::default(), b"old\n", Eol::Lf);
+        let id = ed.buffer().id();
+        let path = ed.buffer().backing().resolved_path().unwrap().clone();
+        let ed = ed.kill_buffer_id(id);
+        let new_buffer = ed.buffer().clone();
+        let (ed, fx) = apply_read(
+            ed,
+            ReadTarget::Revert(id),
+            path,
+            Ok(ReadOutcome::from_bytes(DiskState::Unknown, b"new\n")),
+        );
+        assert!(fx.is_empty());
+        assert_eq!(ed.buffer(), &new_buffer);
+    }
+
+    #[test]
+    fn revert_reply_for_a_different_path_does_not_replace_the_buffer() {
+        let ed = file_buffer(Editor::default(), b"current\n", Eol::Lf);
+        let before = ed.buffer().clone();
+        let read = ReadOutcome::from_bytes(DiskState::Unknown, b"old\r\n");
+        let (ed, fx) = apply_read(
+            ed,
+            ReadTarget::Revert(before.id()),
+            FilePath::resolve("", "old.txt"),
+            Ok(read),
+        );
+        assert!(fx.is_empty());
+        assert_eq!(ed.buffer(), &before);
     }
 
     #[test]
