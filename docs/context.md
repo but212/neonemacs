@@ -95,7 +95,7 @@ The system partitions strictly into a pure functional core and an imperative she
 - **Unified Command Model (I-67)**: A built-in invocation returns the next editor and at most one new effect, without receiving any pending effects. Dispatch appends the new effect, if any, after those already pending. Follow-up prompt keys and host events are separate transitions.
 - **Modal State Transitions & Invariant Totality**: Confirmations and argument prompts (disk conflict, overwrite, buffer termination, unsaved exit, query-replace) construct explicit modal objects on `Editor::mode` and enforce total key resolution (I-46): every key either mutates state or explains rejection in the echo area.
 - **Internationalized Input Translation (`KeyAliases`, I-48)**: Maps non-Latin layouts (e.g. Korean 2-set) to ASCII exclusively for modal prompt answers and fallback prefix/modifier lookups when exact matching fails, bypassing self-insert, prompt input, and search queries.
-- **Prefix Sequence State Machine**: Multi-key sequences (`C-x`, `Esc`) enter pending prefix mode echoed in the echo area (I-47); panic-room cancellation (`C-g`, `Esc`) intercepts before keymap resolution (I-53).
+- **Prefix Sequence State Machine**: In normal mode, unprefixed `C-x` and `Esc` enter pending prefix mode (I-47); `C-g` cancels before lookup even with a pending prefix (I-53). Binding registration uses the same routing rules and rejects sequences reserved for those actions. `C-x ESC` is still bindable: `Esc` only starts a Meta prefix when there is no pending prefix.
 
 ### 2.5 Typography, Display, and Terminal
 
@@ -202,7 +202,7 @@ This table consolidates all operational and structural invariants governing `neo
 | **I-09** | Consecutive kill commands append removed text segments to the same kill ring entry. | Runtime (`KillRing::append_last`) |
 | **I-10** | *Retired*: Removed along with persistent undo (`.<name>.undo`). | - |
 | **I-11** | Configuration settings validate value ranges and types at ingress. String values parse into domain types (`Eol`, `Metrics`). `tab-width` accepts integers from 1 to 255 inclusive on 64-bit targets, and from 1 to 16 on narrower targets. Invalid `set` calls make no state modifications. | Runtime boundary (`Config::set`) + regression tests (`tab_width_respects_the_target_column_range`, `expand_tabs_inserts_spaces_to_next_stop_as_one_undo_step`) |
-| **I-12** | Key bindings are single keys or `C-x` two-key sequences. | Type (`KeySeq`) + Parser boundary (`parse_key_seq`) |
+| **I-12** | Key bindings are single keys or `C-x` two-key sequences. The sequences `C-g`, `C-x`, `ESC`, and `C-x C-g` can be parsed but cannot be registered as bindings. A Lua `bind` of a reserved sequence returns an error, subject to I-54 when it propagates from `init.lua`. | Type (`KeySeq`, `BindableKeySeq`) + Parser boundary (`parse_key_seq`) + shared routing (`Prefix::lookup_key`) |
 | **I-13** | *Retired*: Merged into I-04 and I-06. | - |
 | **I-14** | `neonemacs-core` never imports I/O crates (`crossterm`, `mlua`); usage of `std::fs` and `std::process` is strictly forbidden. | Crate graph (`Cargo.toml`) + text scan (`tests/purity.rs`) |
 | **I-15** | Every `Effect` is answered by at most one `Event`. Each issued `WriteFile` requires a `Written` reply, even when the host skips or cancels the write. Interactive `RunShell`, `ReloadInit`, and `Suspend` are handed to `ShellSession`; concurrent `RunShell` rejection yields no event. | Type (`shell::perform`) + Runtime (`handle_interactive`, `Editor::finish_write`) |

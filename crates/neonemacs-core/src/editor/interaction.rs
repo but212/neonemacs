@@ -5,6 +5,7 @@
 use crate::buffer::BufferId;
 use crate::effect::RecoveredFile;
 use crate::file::FilePath;
+use crate::keymap::Prefix;
 use crate::search::Pattern;
 use crate::width::Metrics;
 use alloc::borrow::ToOwned;
@@ -36,14 +37,6 @@ pub enum LastCommand {
         start: usize,
         end: usize,
     },
-}
-
-/// Key prefix waiting for its second key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Prefix {
-    None,
-    CtlX,
-    Meta,
 }
 
 /// A line of input, read after a prompt label (§4, §8).

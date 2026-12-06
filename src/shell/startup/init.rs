@@ -205,6 +205,16 @@ mod tests {
         assert_eq!(ed.message(), "");
     }
 
+    #[test]
+    fn a_reserved_binding_rejects_the_init_candidate() {
+        let source = InitSource::Loaded(
+            "set(\"fill-column\", 85)\nbind(\"C-x C-g\", \"forward-char\")".to_owned(),
+        );
+        let (ed, _) = start(Path::new(""), source, &RecoveryPolicy::Disabled).unwrap();
+        assert_ne!(ed.config().fill_column(), 85);
+        assert_eq!(ed.keymap().lookup(&parse_key_seq("C-x C-g").unwrap()), None);
+    }
+
     fn first_line_of_rejection(src: &str) -> String {
         let Err(ConfigureError::Rejected(text)) = loaded(src) else {
             panic!("{src} must be rejected");

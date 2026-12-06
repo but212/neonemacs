@@ -19,12 +19,13 @@ use crate::config::Config;
 use crate::effect::{Effect, Effects, RecoveredFile, WriteRequest};
 use crate::eol::Eol;
 use crate::file::{Backing, DiskCheckpoint, DiskState, FilePath};
+pub use crate::keymap::Prefix;
 use crate::keymap::{KeyAliases, Keymap};
 use crate::syntax::{SyntaxDef, SyntaxRegistry};
 use crate::window::WindowManager;
 pub use interaction::{
-    Confirm, Direction, Isearch, LastCommand, MatchKind, Mode, Prefix, Prompt, Purpose,
-    QueryReplace, SearchProgress,
+    Confirm, Direction, Isearch, LastCommand, MatchKind, Mode, Prompt, Purpose, QueryReplace,
+    SearchProgress,
 };
 pub use kill_ring::KillRing;
 

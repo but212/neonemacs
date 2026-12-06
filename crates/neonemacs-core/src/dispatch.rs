@@ -1,9 +1,9 @@
 //! Key interpretation and command dispatching (§3, §4).
 //! Decouples routing and command execution lifecycle from Editor state management.
 
-use crate::editor::{CANCEL_MESSAGE, Confirm, Editor, Mode, Prefix};
+use crate::editor::{CANCEL_MESSAGE, Confirm, Editor, Mode};
 use crate::effect::{Effect, Effects};
-use crate::keymap::{Code, Key, KeyAliases, KeySeq};
+use crate::keymap::{Key, KeyAliases, Prefix, ReservedKey};
 use crate::{LastCommand, commands};
 use alloc::borrow::ToOwned;
 use alloc::format;
@@ -84,35 +84,20 @@ pub fn handle_normal_key(
     fx: Effects,
 ) -> (Editor, Effects) {
     ed = ed.set_mode(Mode::normal());
-    if key == Key::ctrl('g') {
-        ed = ed.deactivate_mark().set_message(CANCEL_MESSAGE);
-        return (ed, fx);
-    }
-    if prefix == Prefix::None {
-        let next = if key == Key::plain(Code::Esc) {
-            Prefix::Meta
-        } else if key == Key::ctrl('x') {
-            Prefix::CtlX
-        } else {
-            Prefix::None
-        };
-        if next != Prefix::None {
-            return (ed.set_mode(Mode::Normal { prefix: next }), fx);
+    let keys = match prefix.lookup_key(key) {
+        Ok(keys) => keys,
+        Err(ReservedKey::Cancel) => {
+            return (ed.deactivate_mark().set_message(CANCEL_MESSAGE), fx);
         }
-    }
-    let sequence = |key: Key| match prefix {
-        Prefix::None => KeySeq::Single(key),
-        Prefix::CtlX => KeySeq::CtlX(key),
-        Prefix::Meta => KeySeq::Single(key.with_meta()),
+        Err(ReservedKey::Prefix(prefix)) => return (ed.set_mode(Mode::Normal { prefix }), fx),
     };
-    let keys = sequence(key);
     // An explicit binding wins; plain text never falls back through an alias (I-48).
     let binding = ed.keymap().lookup(&keys).or_else(|| {
         if prefix == Prefix::None && key.text().is_some() {
             return None;
         }
         ed.keymap()
-            .lookup(&sequence(ed.key_aliases().rewrite(key)?))
+            .lookup(&prefix.sequence(ed.key_aliases().rewrite(key)?))
     });
     if let Some(name) = binding.map(str::to_owned) {
         run_named(ed, &name, fx)
@@ -158,7 +143,7 @@ pub fn command<T>(ed: Editor, run: impl FnOnce(Editor) -> (Editor, T)) -> (Edito
 mod tests {
     use super::*;
     use crate::editor::Confirm;
-    use crate::keymap::AliasTarget;
+    use crate::keymap::{AliasTarget, Code};
     use crate::test_support::{press, text, typ};
 
     fn asking() -> Editor {
@@ -267,6 +252,24 @@ mod tests {
         assert!(matches!(ed.mode(), Mode::Prompt(_)), "Esc ㅌ ran M-x");
         let ed = press(hangul(), ch('ㅌ').with_meta());
         assert!(matches!(ed.mode(), Mode::Prompt(_)), "Alt+ㅌ ran M-x");
+
+        let ed = hangul()
+            .with_keymap(|km| km.bind_str("C-M-g", "execute-extended-command").unwrap())
+            .with_key_aliases(|a| a.alias('ㅎ', to("g")));
+        let ed = press(press(ed, Key::plain(Code::Esc)), Key::ctrl('ㅎ'));
+        assert!(matches!(ed.mode(), Mode::Prompt(_)), "Esc C-ㅎ ran C-M-g");
+    }
+
+    #[test]
+    fn prefixed_escape_can_run_a_command_but_ctrl_g_cancels() {
+        let ed = Editor::default()
+            .with_keymap(|km| km.bind_str("C-x ESC", "execute-extended-command").unwrap());
+        let pending = press(ed, Key::ctrl('x'));
+        let cancelled = press(pending.clone(), Key::ctrl('g'));
+        assert_eq!(cancelled.mode(), &Mode::normal());
+        assert_eq!(cancelled.message(), CANCEL_MESSAGE);
+        let ran = press(pending, Key::plain(Code::Esc));
+        assert!(matches!(ran.mode(), Mode::Prompt(_)));
     }
 
     #[test]
