@@ -474,7 +474,7 @@ mod tests {
     }
 
     fn undo_fx(ed: Editor) -> (Editor, Effects) {
-        command(ed, Vec::new(), Editor::undo)
+        command(ed, |ed| ed.undo(Vec::new()))
     }
 
     #[test]

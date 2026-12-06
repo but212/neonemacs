@@ -117,7 +117,8 @@ pub fn handle_normal_key(
     if let Some(name) = binding.map(str::to_owned) {
         run_named(ed, &name, fx)
     } else if let (Prefix::None, Some(c)) = (prefix, key.text()) {
-        command(ed, fx, |e, fx| (e.self_insert(c), fx))
+        let (ed, ()) = command(ed, |ed| (ed.self_insert(c), ()));
+        (ed, fx)
     } else {
         ed = ed.set_message(format!("{} is undefined", keys.describe()));
         (ed, fx)
@@ -134,11 +135,9 @@ pub fn run_named(ed: Editor, name: &str, mut fx: Effects) -> (Editor, Effects) {
         ed
     };
     if let Some(run) = commands::find(name) {
-        command(ed, fx, |ed, mut fx| {
-            let (ed, effect) = run(ed);
-            fx.extend(effect);
-            (ed, fx)
-        })
+        let (ed, effect) = command(ed, run);
+        fx.extend(effect);
+        (ed, fx)
     } else {
         let ed = ed.begin_command();
         fx.push(Effect::RunLua {
@@ -148,14 +147,11 @@ pub fn run_named(ed: Editor, name: &str, mut fx: Effects) -> (Editor, Effects) {
     }
 }
 
-/// Runs one command. The undo group ends after every command that is not an insert.
-pub fn command(
-    ed: Editor,
-    fx: Effects,
-    run: impl FnOnce(Editor, Effects) -> (Editor, Effects),
-) -> (Editor, Effects) {
-    let (ed, fx) = run(ed.begin_command(), fx);
-    (ed.end_command(), fx)
+/// Runs a synchronous command without passing pending effects to it.
+/// `end_command` closes the undo group unless the command was an insert.
+pub fn command<T>(ed: Editor, run: impl FnOnce(Editor) -> (Editor, T)) -> (Editor, T) {
+    let (ed, output) = run(ed.begin_command());
+    (ed.end_command(), output)
 }
 
 #[cfg(test)]
@@ -187,6 +183,16 @@ mod tests {
 
     fn ch(c: char) -> Key {
         Key::plain(Code::Char(c))
+    }
+
+    #[test]
+    fn command_returns_its_effect_and_closes_the_undo_group() {
+        let (ed, ()) = command(Editor::default(), |ed| (ed.insert_at(0, b"a"), ()));
+        let (ed, effect) = command(ed, |ed| (ed.insert_at(1, b"b"), Some(Effect::ReloadInit)));
+
+        assert_eq!(effect, Some(Effect::ReloadInit));
+        assert_eq!(text(&ed), "ab");
+        assert_eq!(text(&press(ed, Key::ctrl('/'))), "a");
     }
 
     #[test]

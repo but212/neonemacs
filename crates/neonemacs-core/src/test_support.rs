@@ -71,7 +71,7 @@ pub fn set_mark(ed: Editor) -> Editor {
 ///
 /// Panics if the command causes an effect.
 pub fn run_command(ed: Editor, run: impl FnOnce(Editor, Effects) -> (Editor, Effects)) -> Editor {
-    let (ed, fx) = dispatch::command(ed, Vec::new(), run);
+    let (ed, fx) = dispatch::command(ed, |ed| run(ed, Vec::new()));
     no_effects(ed, &fx)
 }
 

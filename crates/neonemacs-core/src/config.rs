@@ -114,45 +114,46 @@ pub enum Value {
     Str(String),
 }
 
-/// One configurable setting. Every name Lua can pass to `get` and `set` is a variant (I-52).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Setting {
-    FillColumn,
-    TabWidth,
-    ExpandTabs,
-    CaseFoldSearch,
-    MaxFileSize,
-    UndoLimit,
-    KillRingMax,
-    AmalgamatingUndoLimit,
-    SyntaxHighlight,
-    IsearchWrap,
-    EchoPrefix,
-    DefaultEol,
-    ShellFileName,
-    ShellCommandSwitch,
-    AmbiguousWidth,
+macro_rules! define_settings {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        /// One configurable setting. Every name Lua can pass to `get` and `set` is a variant (I-52).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Setting {
+            $($variant),+
+        }
+
+        impl Setting {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            #[must_use]
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name),+
+                }
+            }
+        }
+    };
+}
+
+define_settings! {
+    FillColumn => "fill-column",
+    TabWidth => "tab-width",
+    ExpandTabs => "expand-tabs",
+    CaseFoldSearch => "case-fold-search",
+    MaxFileSize => "max-file-size",
+    UndoLimit => "undo-limit",
+    KillRingMax => "kill-ring-max",
+    AmalgamatingUndoLimit => "amalgamating-undo-limit",
+    SyntaxHighlight => "syntax-highlight",
+    IsearchWrap => "isearch-wrap",
+    EchoPrefix => "echo-prefix",
+    DefaultEol => "default-eol",
+    ShellFileName => "shell-file-name",
+    ShellCommandSwitch => "shell-command-switch",
+    AmbiguousWidth => "ambiguous-width",
 }
 
 impl Setting {
-    pub const ALL: &'static [Self] = &[
-        Self::FillColumn,
-        Self::TabWidth,
-        Self::ExpandTabs,
-        Self::CaseFoldSearch,
-        Self::MaxFileSize,
-        Self::UndoLimit,
-        Self::KillRingMax,
-        Self::AmalgamatingUndoLimit,
-        Self::SyntaxHighlight,
-        Self::IsearchWrap,
-        Self::EchoPrefix,
-        Self::DefaultEol,
-        Self::ShellFileName,
-        Self::ShellCommandSwitch,
-        Self::AmbiguousWidth,
-    ];
-
     /// Parses a setting name coming from Lua.
     ///
     /// # Errors
@@ -163,27 +164,6 @@ impl Setting {
             .copied()
             .find(|s| s.name() == name)
             .ok_or_else(|| format!("unknown setting: {name}"))
-    }
-
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::FillColumn => "fill-column",
-            Self::TabWidth => "tab-width",
-            Self::ExpandTabs => "expand-tabs",
-            Self::CaseFoldSearch => "case-fold-search",
-            Self::MaxFileSize => "max-file-size",
-            Self::UndoLimit => "undo-limit",
-            Self::KillRingMax => "kill-ring-max",
-            Self::AmalgamatingUndoLimit => "amalgamating-undo-limit",
-            Self::SyntaxHighlight => "syntax-highlight",
-            Self::IsearchWrap => "isearch-wrap",
-            Self::EchoPrefix => "echo-prefix",
-            Self::DefaultEol => "default-eol",
-            Self::ShellFileName => "shell-file-name",
-            Self::ShellCommandSwitch => "shell-command-switch",
-            Self::AmbiguousWidth => "ambiguous-width",
-        }
     }
 }
 
@@ -329,7 +309,11 @@ impl Config {
                     bounded(name, expect_int(name, &value)?, 1, i64::MAX)?;
             }
             Setting::AmbiguousWidth => {
-                next.metrics.cjk = bounded::<u8>(name, expect_int(name, &value)?, 1, 2)? == 2;
+                next.metrics.cjk = match expect_int(name, &value)? {
+                    1 => false,
+                    2 => true,
+                    _ => return Err(format!("{name} must be between 1 and 2")),
+                };
             }
             Setting::ShellFileName => {
                 next.shell.program = non_empty(name, expect_str(name, value)?)?;
@@ -537,29 +521,27 @@ mod tests {
     }
 
     #[test]
-    fn all_lists_every_variant_once() {
-        // The match has no wildcard, so a new variant fails to compile until it gets an index;
-        // the length check then fails until the variant is added to `ALL`.
-        const fn index(s: Setting) -> usize {
-            match s {
-                Setting::FillColumn => 0,
-                Setting::TabWidth => 1,
-                Setting::ExpandTabs => 2,
-                Setting::CaseFoldSearch => 3,
-                Setting::MaxFileSize => 4,
-                Setting::UndoLimit => 5,
-                Setting::KillRingMax => 6,
-                Setting::AmalgamatingUndoLimit => 7,
-                Setting::SyntaxHighlight => 8,
-                Setting::IsearchWrap => 9,
-                Setting::EchoPrefix => 10,
-                Setting::DefaultEol => 11,
-                Setting::ShellFileName => 12,
-                Setting::ShellCommandSwitch => 13,
-                Setting::AmbiguousWidth => 14,
-            }
-        }
-        let indexes: Vec<usize> = Setting::ALL.iter().map(|&s| index(s)).collect();
-        assert_eq!(indexes, (0..15).collect::<Vec<usize>>());
+    fn all_lists_setting_names_in_public_order() {
+        let names: Vec<&str> = Setting::ALL.iter().map(|&s| s.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "fill-column",
+                "tab-width",
+                "expand-tabs",
+                "case-fold-search",
+                "max-file-size",
+                "undo-limit",
+                "kill-ring-max",
+                "amalgamating-undo-limit",
+                "syntax-highlight",
+                "isearch-wrap",
+                "echo-prefix",
+                "default-eol",
+                "shell-file-name",
+                "shell-command-switch",
+                "ambiguous-width",
+            ]
+        );
     }
 }

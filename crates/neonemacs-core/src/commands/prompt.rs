@@ -170,14 +170,17 @@ fn submit(ed: Editor, p: Prompt, fx: Effects) -> (Editor, Effects) {
                 )
             }
         }
-        Purpose::QueryTo { kind, from } => command(ed, fx, |e, fx| {
-            let (e, result) = start_query_replace(e, &from, &input, kind);
-            let e = match result {
-                Ok(()) => e,
-                Err(msg) => e.set_message(msg),
-            };
-            (e, fx)
-        }),
+        Purpose::QueryTo { kind, from } => {
+            let (ed, ()) = command(ed, |ed| {
+                let (ed, result) = start_query_replace(ed, &from, &input, kind);
+                let ed = match result {
+                    Ok(()) => ed,
+                    Err(msg) => ed.set_message(msg),
+                };
+                (ed, ())
+            });
+            (ed, fx)
+        }
     }
 }
 
