@@ -105,7 +105,7 @@ The system partitions strictly into a pure functional core and an imperative she
 
 ### 2.6 Configuration, Lua Runtime, and CLI
 
-- **Closed Configuration Model (`Setting`, I-52)**: Closed `Setting` enum: `Config::get` is total; `Config::set` parses incoming values into typed domain primitives (`Eol`, `Metrics`, bounded numeric ranges) at ingress (I-11), making invalid configurations unrepresentable.
+- **Closed Configuration Model (`Setting`, I-52)**: Closed `Setting` enum: `Config::get` is total; `Config::set` parses incoming values into typed domain primitives (`Eol`, `Metrics`, bounded numeric ranges) at ingress (I-11), making invalid configurations unrepresentable. `Config` stores `tab-width` and `ambiguous-width` together in `Metrics`; other on/off settings use named boolean fields and typed getters. `tab-width` defaults to 8. On 64-bit targets it uses the full `NonZeroU8` range supported by `Metrics` (1–255 columns). Narrower targets retain the previous cap of 16 because wider tab stops can overflow `usize` display columns on moderately sized lines.
 - **Panic Room Safeguards (I-53)**: Permanent safeguards (terminal raw mode restoration, external modification validation, modal confirmations, `C-g`/`Esc` cancellation) that settings, Lua extensions, and key rebinding cannot disable.
 - **Lua Extensibility & Sandbox Boundary (I-57)**: Sandboxed Lua 5.4 with `io`, `os`, `package`, and dynamic loading removed; extensions access only safe editor APIs (pure buffer inspection and character-snapped mutation, declarative syntax registration, keybindings, and commands).
 - **Transactional Configuration Lifecycle (I-54, I-58)**: Evaluates configuration against an isolated candidate editor; success atomically swaps settings and Lua state while preserving active buffers, windows, and edit histories, while errors discard the candidate and log full diagnostics to `*init-log*`.
@@ -199,7 +199,7 @@ This table consolidates all operational and structural invariants governing `neo
 | **I-08** | At least one buffer exists at all times. Closing the final buffer spawns an empty `*scratch*`. Closing a visited buffer safely retargets viewing windows to a surviving buffer. | Runtime (`BufferPool`) |
 | **I-09** | Consecutive kill commands append removed text segments to the same kill ring entry. | Runtime (`KillRing::append_last`) |
 | **I-10** | *Retired*: Removed along with persistent undo (`.<name>.undo`). | - |
-| **I-11** | Configuration settings validate value ranges and types at ingress. String values parse into domain types (`Eol`, `Metrics`). Invalid `set` calls make no state modifications. | Runtime boundary (`Config::set`) |
+| **I-11** | Configuration settings validate value ranges and types at ingress. String values parse into domain types (`Eol`, `Metrics`). `tab-width` accepts integers from 1 to 255 inclusive on 64-bit targets, and from 1 to 16 on narrower targets. Invalid `set` calls make no state modifications. | Runtime boundary (`Config::set`) + regression tests (`tab_width_respects_the_target_column_range`, `expand_tabs_inserts_spaces_to_next_stop_as_one_undo_step`) |
 | **I-12** | Key bindings are single keys or `C-x` two-key sequences. | Type (`KeySeq`) + Parser boundary (`parse_key_seq`) |
 | **I-13** | *Retired*: Merged into I-04 and I-06. | - |
 | **I-14** | `neonemacs-core` never imports I/O crates (`crossterm`, `mlua`); usage of `std::fs` and `std::process` is strictly forbidden. | Crate graph (`Cargo.toml`) + text scan (`tests/purity.rs`) |

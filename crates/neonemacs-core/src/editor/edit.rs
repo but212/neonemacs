@@ -791,6 +791,11 @@ mod tests {
             (8, "abcdefg", 1),
             (8, "가", 6),
             (4, "", 4),
+            (16, "", 16),
+            #[cfg(target_pointer_width = "64")]
+            (17, "가", 15),
+            #[cfg(target_pointer_width = "64")]
+            (255, "", 255),
         ] {
             let ed = Editor::new(
                 Config::default()

@@ -30,7 +30,7 @@ mod window;
 
 pub use buffer::{Buffer, BufferId, BufferRevision};
 pub use commands::{is_builtin, record_init_error, request_open, switch_to, word_range};
-pub use config::{Config, Setting, ShellSpec, Toggles, Value};
+pub use config::{Config, Setting, ShellSpec, Value};
 pub use editor::{
     CANCEL_MESSAGE, Confirm, Editor, LastCommand, MatchKind, Mode, Prefix, Prompt, Purpose, Window,
 };
