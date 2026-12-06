@@ -1365,8 +1365,9 @@ mod tests {
         let (_, stage) = create_cleanup_stage(&dir).unwrap();
         let name = Path::new("staged.rec");
         stage.write(name, b"keep this").unwrap();
-        let id =
-            registore::FileId::from_metadata(&open_snapshot(&stage, name).unwrap().metadata().unwrap());
+        let id = registore::FileId::from_metadata(
+            &open_snapshot(&stage, name).unwrap().metadata().unwrap(),
+        );
         let raw: [u64; 2] = id.into();
         let other_id = registore::FileId::from([raw[0], raw[1] ^ 1]);
         assert!(delete_staged_snapshot(&stage, name, other_id).is_err());

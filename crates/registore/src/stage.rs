@@ -309,13 +309,9 @@ mod tests {
                 }
                 Ok(())
             };
-            let result = persist(
-                &parent,
-                OsStr::new("note.txt"),
-                None,
-                Some(&check),
-                |w| w.write_all(b"new"),
-            );
+            let result = persist(&parent, OsStr::new("note.txt"), None, Some(&check), |w| {
+                w.write_all(b"new")
+            });
             if cancel {
                 assert_eq!(result.unwrap_err().to_string(), "canceled before commit");
                 assert_eq!(fs::read(&target).unwrap(), b"old");
@@ -352,13 +348,9 @@ mod tests {
                 Ok(())
             }
         };
-        let result = persist(
-            &parent,
-            OsStr::new("note.txt"),
-            None,
-            Some(&check),
-            |w| w.write_all(b"new"),
-        );
+        let result = persist(&parent, OsStr::new("note.txt"), None, Some(&check), |w| {
+            w.write_all(b"new")
+        });
         assert_eq!(result.unwrap_err().to_string(), "save destination changed");
         assert_eq!(fs::read(staging.into_inner().unwrap()).unwrap(), b"keep");
     }

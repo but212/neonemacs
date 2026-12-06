@@ -50,6 +50,38 @@ fn line_breaks_metrics_and_bounds_work() {
 }
 
 #[test]
+fn line_coordinates_preserve_boundaries_across_slices() {
+    let boundary = 32 * MAX_SLICE_BYTES;
+    let mut data = vec![b'a'; boundary];
+    data[0] = b'\n';
+    data[boundary - 1] = b'\n';
+    data.extend_from_slice("é\n".as_bytes());
+    let tree = WeaveTree::from_bytes(&data);
+    let end = data.len();
+
+    assert_eq!(tree.offset_to_line(boundary - 1), Ok(1));
+    assert_eq!(tree.offset_to_line(boundary), Ok(2));
+    assert_eq!(
+        tree.offset_to_line(boundary + 1),
+        Err(DocError::InvalidBoundary {
+            offset: boundary + 1,
+        })
+    );
+    assert_eq!(tree.offset_to_line(end - 1), Ok(2));
+    assert_eq!(tree.line_to_offset(2), Ok(boundary));
+    assert_eq!(tree.line_to_offset(3), Ok(end));
+    assert_eq!(tree.offset_to_line(end), Ok(3));
+    assert_eq!(
+        tree.offset_to_line(end + 1),
+        Err(DocError::OutOfBounds {
+            offset: end + 1,
+            len: 0,
+            total: end,
+        })
+    );
+}
+
+#[test]
 fn streaming_traverses_multi_slice_tree() {
     let mut raw = Vec::new();
     for i in 0..(MAX_SLICE_BYTES + 200) {
@@ -70,7 +102,10 @@ fn streaming_traverses_multi_slice_tree() {
 
     assert_eq!(collect_range(&tree, 0..tree.total_bytes()), raw);
     assert_eq!(collect_range_rev(&tree, 0..tree.total_bytes()), raw);
-    assert!(tree.total_lines() > 11);
+    assert_eq!(
+        tree.total_lines(),
+        1 + memchr::memchr_iter(b'\n', &raw).count()
+    );
 }
 
 #[test]
@@ -102,6 +137,32 @@ fn streaming_stops_at_the_requested_slice_in_both_directions() {
     }
 }
 
+#[test]
+fn reverse_units_keep_byte_offsets_across_slices() {
+    let boundary = MAX_SLICE_BYTES;
+    let mut data = vec![b'a'; boundary - 2];
+    data.extend_from_slice("é".as_bytes());
+    data.push(0xFF);
+    data.extend_from_slice("😀!".as_bytes());
+    let tree = WeaveTree::from_bytes(&data);
+
+    let mut units = Vec::new();
+    let result = tree.try_for_each_unit_rev(boundary - 3..data.len() - 1, |offset, unit, len| {
+        units.push((offset, unit, len));
+        ControlFlow::<()>::Continue(())
+    });
+    assert_eq!(result, Ok(ControlFlow::Continue(())));
+    assert_eq!(
+        units,
+        [
+            (boundary + 1, Unit::Char('😀'), 4),
+            (boundary, Unit::Raw(0xFF), 1),
+            (boundary - 2, Unit::Char('é'), 2),
+            (boundary - 3, Unit::Char('a'), 1),
+        ]
+    );
+}
+
 proptest! {
     #[test]
     fn proptest_summary_monoid_and_edits(
@@ -130,9 +191,11 @@ proptest! {
             prop_assert_eq!(restored, tree);
 
             let snapped = next.floor_boundary(off);
-            let m = next.offset_to_line(snapped).unwrap();
-            let line_start = next.line_to_offset(m).unwrap();
-            prop_assert!(line_start <= snapped);
+            let prefix = &oracle[..snapped];
+            let expected_line = memchr::memchr_iter(b'\n', prefix).count();
+            let expected_start = memchr::memrchr(b'\n', prefix).map_or(0, |pos| pos + 1);
+            prop_assert_eq!(next.offset_to_line(snapped), Ok(expected_line));
+            prop_assert_eq!(next.line_to_offset(expected_line), Ok(expected_start));
 
             tree = next;
         }
@@ -148,6 +211,9 @@ proptest! {
         let lo = tree.floor_boundary(a.min(b).min(tree.total_bytes()));
         let hi = tree.ceil_boundary(a.max(b).min(tree.total_bytes()));
 
+        let slice = tree.slice(lo..hi).unwrap();
+        slice.assert_invariants();
+        prop_assert_eq!(&collect_range(&slice, 0..slice.total_bytes()), &data[lo..hi]);
         prop_assert_eq!(&collect_range(&tree, lo..hi), &data[lo..hi]);
         prop_assert_eq!(&collect_range_rev(&tree, lo..hi), &data[lo..hi]);
 
@@ -199,6 +265,16 @@ fn deleting_all_but_one_byte_can_retain_the_original_backing() {
     drop(inverse);
     assert_eq!(tree.total_bytes(), 1);
     assert_eq!(tree.backing_bytes(), MAX_SLICE_BYTES);
+}
+
+#[test]
+fn backing_bytes_counts_buffer_length_after_in_place_truncation() {
+    let mut tree = WeaveTree::from_bytes(&[b'x'; 5000]);
+    for offset in [4000, 3000, 2000] {
+        (tree, _) = tree.replace(offset, 1000, b"").unwrap();
+    }
+    assert_eq!(tree.backing_bytes(), 2000);
+    assert_eq!(tree.slice(0..1).unwrap().backing_bytes(), 2000);
 }
 
 #[test]
@@ -300,12 +376,9 @@ fn edit_seam_near_usize_max_does_not_overflow() {
                 .unwrap();
         }
     }
-    let rem_tail = target % CHUNK_CAP;
-    if rem_tail > 0 {
-        let tail_bytes = vec![b'a'; rem_tail];
-        let off = acc.total_bytes();
-        (acc, _) = acc.replace(off, 0, &tail_bytes).unwrap();
-    }
+    let tail_bytes = vec![b'a'; target % CHUNK_CAP];
+    let off = acc.total_bytes();
+    (acc, _) = acc.replace(off, 0, &tail_bytes).unwrap();
 
     let (tree, _) = acc.replace(target, 0, &[0xA9]).unwrap();
     assert_eq!(tree.total_bytes(), usize::MAX - 2);

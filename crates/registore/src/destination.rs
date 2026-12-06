@@ -175,11 +175,9 @@ impl SaveDestination<'_> {
                     ))
                 }
             }
-            (false, false) if !distinct_filenames(left, right) => {
-                Ok(DestinationMatch::Unknown(
-                    DestinationUncertainty::PossibleAlias,
-                ))
-            }
+            (false, false) if !distinct_filenames(left, right) => Ok(DestinationMatch::Unknown(
+                DestinationUncertainty::PossibleAlias,
+            )),
             _ => Ok(DestinationMatch::Distinct),
         }
     }
@@ -383,7 +381,9 @@ mod tests {
             ("other/café.txt", false),
             ("gone/café.txt", false),
         ] {
-            let comparison = destination.compare_path(&dir.path().join(relative)).unwrap();
+            let comparison = destination
+                .compare_path(&dir.path().join(relative))
+                .unwrap();
             assert!(
                 matches!(
                     (comparison, is_same),
