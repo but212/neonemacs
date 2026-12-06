@@ -266,7 +266,7 @@ fn perform(
     let event = match effect {
         Effect::StatDisk { target, path } => Event::Disk {
             target,
-            state: file::disk_state(Path::new(path.as_str())),
+            outcome: file::inspect_disk(Path::new(path.as_str())),
             path,
         },
         Effect::WriteFile(request) => {
@@ -308,7 +308,7 @@ fn perform(
             }
         }
         Effect::DeleteRecovery(cleanup) => {
-            return recovery::remove_recovery_snapshots(cleanup)
+            return recovery::remove_recovery_snapshots(&cleanup)
                 .err()
                 .map(|error| {
                     Event::RecoveryCleanupFailed(format!("Cannot clean up crash backups: {error}"))
@@ -442,7 +442,7 @@ fn run_shell_capped(command: &str, shell: &ShellSpec, cap: usize) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::effect::{ReadTarget, StatTarget};
+    use crate::core::effect::{ReadTarget, StatOutcome, StatTarget};
     use crate::core::{FilePath, ReadOutcome};
 
     fn request_save_as(ed: Editor, path: FilePath) -> (Editor, WriteRequest) {
@@ -452,7 +452,7 @@ mod tests {
             Event::Disk {
                 target: StatTarget::SaveAs(id),
                 path,
-                state: DiskState::Unknown,
+                outcome: StatOutcome::Missing,
             },
         );
         let [Effect::WriteFile(request)] = effects.as_slice() else {
@@ -484,7 +484,7 @@ mod tests {
             Some(Event::Disk {
                 target: StatTarget::Save(id),
                 path: path.clone(),
-                state: DiskState::Unknown
+                outcome: StatOutcome::Missing
             })
         );
         let write = perform(Effect::WriteFile(request.clone()));
@@ -564,7 +564,7 @@ mod tests {
             Event::Disk {
                 target: StatTarget::SaveAs(id),
                 path: path.clone(),
-                state: file::disk_state(&destination),
+                outcome: file::inspect_disk(&destination),
             },
         );
         assert!(effects.is_empty());

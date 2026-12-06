@@ -3,7 +3,7 @@
 
 use crate::commands::load::revert_now;
 use crate::editor::{Buffer, BufferId, Confirm, Editor};
-use crate::effect::{Effect, Effects, RecoveredFile, StatTarget, WriteRequest};
+use crate::effect::{Effect, Effects, RecoveredFile, StatOutcome, StatTarget, WriteRequest};
 use crate::file::{DiskState, FilePath};
 use crate::undo::Edit;
 use alloc::format;
@@ -47,6 +47,33 @@ pub fn save_buffers_kill_emacs(ed: Editor) -> Editor {
     }
 }
 
+/// Applies the inspection of a save destination (I-04).
+pub(crate) fn disk_inspected(
+    ed: Editor,
+    target: StatTarget,
+    path: FilePath,
+    outcome: StatOutcome,
+    fx: Effects,
+) -> (Editor, Effects) {
+    let state = match outcome {
+        StatOutcome::Missing => DiskState::Unknown,
+        StatOutcome::Present { mtime, size } => DiskState::Known { mtime, size },
+        StatOutcome::Failed(error) => {
+            if ed.buffers().find_by_id(target.id()).is_none() {
+                return (ed, fx);
+            }
+            return (
+                ed.set_message(format!(
+                    "Cannot check {} before saving: {error}",
+                    path.as_str()
+                )),
+                fx,
+            );
+        }
+    };
+    disk_checked(ed, target, path, state, fx)
+}
+
 /// Applies the disk state the shell found for `path` (I-04).
 ///
 /// - A save asks when the state differs from the one recorded at the read. A file created
@@ -55,7 +82,7 @@ pub fn save_buffers_kill_emacs(ed: Editor) -> Editor {
 ///
 /// A regular save is canceled if the buffer no longer visits the checked path.
 #[must_use]
-pub fn disk_checked(
+fn disk_checked(
     ed: Editor,
     target: StatTarget,
     path: FilePath,
@@ -220,6 +247,40 @@ mod tests {
         DiskState::Known {
             mtime: core::time::Duration::ZERO,
             size,
+        }
+    }
+
+    fn outcome(state: DiskState) -> StatOutcome {
+        match state {
+            DiskState::Unknown => StatOutcome::Missing,
+            DiskState::Known { mtime, size } => StatOutcome::Present { mtime, size },
+        }
+    }
+
+    #[test]
+    fn failed_disk_inspection_blocks_save_and_save_as() {
+        for save_as in [false, true] {
+            let ed = file_buffer(Editor::default(), b"abc", Eol::Lf);
+            let (ed, effect) = if save_as {
+                let (ed, target, path) = stat_for_write(ed, "other.txt");
+                (ed, Some(Effect::StatDisk { target, path }))
+            } else {
+                save_buffer(ed)
+            };
+            let Some(Effect::StatDisk { target, path }) = effect else {
+                panic!("expected a save destination inspection");
+            };
+            let (ed, effects) = step(
+                ed,
+                Event::Disk {
+                    target,
+                    path,
+                    outcome: StatOutcome::Failed("permission denied".into()),
+                },
+            );
+            assert!(effects.is_empty());
+            assert_eq!(ed.mode(), &Mode::normal());
+            assert!(ed.message().contains("permission denied"));
         }
     }
 
@@ -471,7 +532,7 @@ mod tests {
                 Event::Disk {
                     target,
                     path,
-                    state,
+                    outcome: outcome(state),
                 },
             );
             assert!(fx.is_empty());
@@ -490,7 +551,7 @@ mod tests {
             Event::Disk {
                 target,
                 path: path.clone(),
-                state,
+                outcome: outcome(state),
             },
         );
         assert!(matches!(ed.mode(), Mode::Confirm { .. }));
@@ -816,7 +877,7 @@ mod tests {
 
     #[test]
     fn confirmed_recover_file_ignores_closed_buffer() {
-        use crate::effect::{RecoveredFile, RecoveryCleanup, RecoverySnapshotRef};
+        use crate::effect::{RecoveredFile, RecoveryCleanup};
 
         let (ed, id) = Editor::default().add_buffer("f.txt", Doc::default(), Backing::None);
         let ed = ed.kill_buffer_id(id);
@@ -824,14 +885,7 @@ mod tests {
         let recovered = RecoveredFile {
             doc: Doc::from_bytes(b"recovered"),
             eol: Eol::Lf,
-            cleanup: RecoveryCleanup {
-                directory: b"/state".to_vec(),
-                directory_id: [1, 2],
-                snapshots: alloc::vec![RecoverySnapshotRef {
-                    name: b"1-1-abc.rec".to_vec(),
-                    file_id: [1, 1],
-                }],
-            },
+            cleanup: RecoveryCleanup::new::<()>(Vec::new()),
         };
         let (ed, fx) = confirmed(ed, Confirm::RecoverFile { id, recovered }, Vec::new());
         assert!(fx.is_empty());

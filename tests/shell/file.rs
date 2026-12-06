@@ -273,7 +273,7 @@ fn request_own_write(ed: Editor, path: &Path) -> (Editor, WriteRequest) {
         Event::Disk {
             target: StatTarget::Save(id),
             path: core_path(path),
-            state: file::disk_state(path),
+            outcome: file::inspect_disk(path),
         },
     );
     let [Effect::WriteFile(request)] = fx.as_slice() else {

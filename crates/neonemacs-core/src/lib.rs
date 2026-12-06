@@ -147,8 +147,8 @@ pub fn step(ed: Editor, event: Event) -> (Editor, Effects) {
         Event::Disk {
             target,
             path,
-            state,
-        } => commands::disk_checked(ed, target, path, state, fx),
+            outcome,
+        } => commands::file::disk_inspected(ed, target, path, outcome, fx),
         Event::Written { request, result } => (ed.finish_write(request, result), fx),
         Event::FileRead {
             target,

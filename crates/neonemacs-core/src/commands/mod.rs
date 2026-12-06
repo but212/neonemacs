@@ -10,7 +10,7 @@ pub mod shell_output;
 pub mod text;
 
 pub use basic::switch_to;
-pub use file::{confirmed, declined, disk_checked};
+pub use file::{confirmed, declined};
 pub use load::{file_read, recovery_probed, request_open};
 pub use prompt::prompt_key;
 pub use search::{isearch_key, query_key};

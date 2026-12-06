@@ -2,7 +2,7 @@
 
 mod format;
 
-use crate::core::effect::{RecoveredFile, RecoveryCleanup, RecoverySnapshotRef};
+use crate::core::effect::{RecoveredFile, RecoveryCleanup};
 use crate::core::{BufferId, Doc, DocBuilder, Eol, EolStreamDecoder, FilePath, encode_doc_eol};
 use crate::shell::{file, xdg_env_path};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -421,57 +421,99 @@ fn reopen_same_directory(path: &Path, expected: registore::FileId) -> io::Result
     Ok(dir)
 }
 
-// The core transports these bytes unchanged. Preserve native paths without a lossy UTF-8 round trip.
-fn encode_name(name: &OsStr) -> Vec<u8> {
+struct CleanupPlan {
+    directory: PathBuf,
+    directory_id: registore::FileId,
+    snapshots: Vec<RecoverySnapshotRef>,
+}
+
+struct RecoverySnapshotRef {
+    name: OsString,
+    file_id: registore::FileId,
+}
+
+impl CleanupPlan {
+    fn from_token(token: &RecoveryCleanup) -> io::Result<Self> {
+        let Some([directory, first, others @ ..]) = token.frames::<Self>() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a recovery probe token",
+            ));
+        };
+        let (directory_id, directory) = decode_cleanup_entry(directory)?;
+        let snapshots = core::iter::once(first)
+            .chain(others)
+            .map(|frame| {
+                let (file_id, name) = decode_cleanup_entry(frame)?;
+                Ok(RecoverySnapshotRef { name, file_id })
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            directory: directory.into(),
+            directory_id,
+            snapshots,
+        })
+    }
+}
+
+// A frame holds a file identity (two little-endian u64s) and a native pathname.
+// Only the shell uses this in-memory layout; it is not part of the .rec format.
+fn encode_cleanup_entry(id: registore::FileId, name: &OsStr) -> Vec<u8> {
+    let [dev, ino] = id.into();
+    let mut frame = Vec::from(dev.to_le_bytes());
+    frame.extend_from_slice(&ino.to_le_bytes());
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        name.encode_wide().flat_map(u16::to_le_bytes).collect()
+        frame.extend(name.encode_wide().flat_map(u16::to_le_bytes));
     }
     #[cfg(not(windows))]
-    name.as_encoded_bytes().to_vec()
+    frame.extend_from_slice(name.as_encoded_bytes());
+    frame
 }
 
-#[cfg_attr(windows, allow(clippy::needless_pass_by_value))]
-fn decode_name(bytes: Vec<u8>) -> io::Result<OsString> {
+fn decode_cleanup_entry(frame: &[u8]) -> io::Result<(registore::FileId, OsString)> {
+    let (dev, rest) = frame
+        .split_first_chunk::<8>()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let (ino, name) = rest
+        .split_first_chunk::<8>()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let id = [u64::from_le_bytes(*dev), u64::from_le_bytes(*ino)].into();
     #[cfg(windows)]
-    {
+    let name = {
         use std::os::windows::ffi::OsStringExt;
-        let (chunks, remainder) = bytes.as_chunks::<2>();
+        let (units, remainder) = name.as_chunks::<2>();
         if !remainder.is_empty() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let wide: Vec<u16> = chunks.iter().copied().map(u16::from_le_bytes).collect();
+        let wide: Vec<u16> = units.iter().copied().map(u16::from_le_bytes).collect();
         if wide.contains(&0) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Ok(OsString::from_wide(&wide))
-    }
+        OsString::from_wide(&wide)
+    };
     #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        if bytes.contains(&0) {
+    let name = {
+        use std::os::unix::ffi::OsStrExt;
+        if name.contains(&0) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Ok(OsString::from_vec(bytes))
-    }
+        OsStr::from_bytes(name).to_owned()
+    };
     #[cfg(not(any(unix, windows)))]
-    String::from_utf8(bytes)
-        .map(OsString::from)
-        .map_err(|_| io::ErrorKind::InvalidInput.into())
+    let name = OsString::from(std::str::from_utf8(name).map_err(|_| io::ErrorKind::InvalidInput)?);
+    Ok((id, name))
 }
 
 /// Removes only snapshots whose directory and file identities still match the probe.
-pub(super) fn remove_recovery_snapshots(cleanup: RecoveryCleanup) -> io::Result<()> {
-    let directory = PathBuf::from(decode_name(cleanup.directory)?);
-    let dir = reopen_same_directory(&directory, cleanup.directory_id.into())?;
-    if cleanup.snapshots.is_empty() {
-        return Ok(());
-    }
+pub(super) fn remove_recovery_snapshots(cleanup: &RecoveryCleanup) -> io::Result<()> {
+    let plan = CleanupPlan::from_token(cleanup)?;
+    let dir = reopen_same_directory(&plan.directory, plan.directory_id)?;
     let (stage_name, stage) = create_cleanup_stage(&dir)?;
-    let stage_path = directory.join(stage_name);
+    let stage_path = plan.directory.join(stage_name);
     let mut first_error = None;
-    for snapshot in cleanup.snapshots {
+    for snapshot in &plan.snapshots {
         let result = remove_matching_snapshot(&dir, &stage, &stage_path, snapshot);
         if let Err(error) = result
             && error.kind() != io::ErrorKind::NotFound
@@ -488,21 +530,21 @@ fn remove_matching_snapshot(
     dir: &Dir,
     stage: &Dir,
     stage_path: &Path,
-    snapshot: RecoverySnapshotRef,
+    snapshot: &RecoverySnapshotRef,
 ) -> io::Result<()> {
-    let name = decode_name(snapshot.name)?;
-    let path = Path::new(&name);
-    if path.file_name() != Some(name.as_os_str()) || path.extension() != Some(OsStr::new("rec")) {
+    let name = snapshot.name.as_os_str();
+    let path = Path::new(name);
+    if path.file_name() != Some(name) || path.extension() != Some(OsStr::new("rec")) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    verify_snapshot_id(dir, path, snapshot.file_id.into(), || {
+    verify_snapshot_id(dir, path, snapshot.file_id, || {
         format!("{} changed since the probe", path.display())
     })?;
     dir.rename(path, stage, path)?;
 
     // Only unlink the entry moved into our private directory. A replacement moved instead
     // of the snapshot is preserved here, without overwriting anything at its original name.
-    delete_staged_snapshot(stage, path, snapshot.file_id.into())
+    delete_staged_snapshot(stage, path, snapshot.file_id)
         .map_err(|error| io::Error::other(format!("{}: {error}", stage_path.join(path).display())))
 }
 
@@ -608,10 +650,10 @@ fn find_latest_recovery_in(
         let Some(body_len) = file_meta.len().checked_sub(header_total_len) else {
             continue;
         };
-        snapshots.push(RecoverySnapshotRef {
-            name: encode_name(name.as_os_str()),
-            file_id: registore::FileId::from_metadata(&file_meta).into(),
-        });
+        snapshots.push(encode_cleanup_entry(
+            registore::FileId::from_metadata(&file_meta),
+            name.as_os_str(),
+        ));
         let replace = best
             .as_ref()
             .is_none_or(|(timestamp, ..)| meta.timestamp_secs >= *timestamp);
@@ -624,11 +666,9 @@ fn find_latest_recovery_in(
     };
     check_body_size(body_len, max_body_bytes)?;
     let doc = decode_recovery_body(&mut file, eol, body_len)?;
-    let cleanup = RecoveryCleanup {
-        directory: encode_name(dir_path.as_os_str()),
-        directory_id: registore::FileId::of_dir(&dir)?.into(),
-        snapshots,
-    };
+    let directory = encode_cleanup_entry(registore::FileId::of_dir(dir)?, dir_path.as_os_str());
+    snapshots.insert(0, directory);
+    let cleanup = RecoveryCleanup::new::<CleanupPlan>(snapshots);
     Ok(Some(RecoveredFile { doc, eol, cleanup }))
 }
 
@@ -646,6 +686,40 @@ mod tests {
     ) -> io::Result<Option<RecoveredFile>> {
         let directory = open_recovery_directory(dir, false)?;
         find_latest_recovery_in(&directory, dir, path, self_pid, max_body_bytes, is_alive)
+    }
+
+    #[test]
+    fn cleanup_rejects_a_token_not_issued_by_the_probe() {
+        let error = remove_recovery_snapshots(&RecoveryCleanup::new::<()>(Vec::new())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn cleanup_rejects_a_truncated_frame_before_touching_the_directory() {
+        let directory = encode_cleanup_entry([1, 2].into(), OsStr::new("nonexistent-directory"));
+        let token = RecoveryCleanup::new::<CleanupPlan>(vec![directory, vec![1]]);
+        let error = remove_recovery_snapshots(&token).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cleanup_entry_preserves_native_non_unicode_names() {
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStrExt;
+            OsStr::from_bytes(b"\xff.rec").to_owned()
+        };
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0xd800, 46, 114, 101, 99])
+        };
+        let id = [123, 456].into();
+        assert_eq!(
+            decode_cleanup_entry(&encode_cleanup_entry(id, &name)).unwrap(),
+            (id, name)
+        );
     }
 
     #[test]
@@ -858,16 +932,11 @@ mod tests {
         let found = find_latest_recovery_with(dir.path(), target_path, 500, u64::MAX, |_| false)
             .unwrap()
             .unwrap();
-        assert_eq!(found.cleanup.snapshots.len(), 2);
+        let plan = CleanupPlan::from_token(&found.cleanup).unwrap();
+        assert_eq!(plan.snapshots.len(), 2);
         for file in [older_file, newer_file] {
-            let name = encode_name(file.file_name().unwrap());
-            assert!(
-                found
-                    .cleanup
-                    .snapshots
-                    .iter()
-                    .any(|snapshot| snapshot.name == name)
-            );
+            let name = file.file_name().unwrap();
+            assert!(plan.snapshots.iter().any(|snapshot| snapshot.name == name));
         }
         assert_eq!(found.doc, Doc::from_bytes(b"line1\nline2"));
         assert_eq!(found.eol, Eol::Crlf);
@@ -931,7 +1000,8 @@ mod tests {
             find_latest_recovery_with(dir.path(), target_path, 500, u64::MAX, |pid| pid == 200)
                 .unwrap()
                 .unwrap();
-        assert_eq!(found.cleanup.snapshots.len(), 1);
+        let plan = CleanupPlan::from_token(&found.cleanup).unwrap();
+        assert_eq!(plan.snapshots.len(), 1);
         assert_eq!(found.doc, Doc::from_bytes(b"crashed-instance"));
     }
 
@@ -1104,11 +1174,9 @@ mod tests {
             find_latest_recovery_with(dir.path(), target_path, 500, 5, |_| false)
                 .unwrap()
                 .unwrap();
-        assert_eq!(cleanup.snapshots.len(), 1);
-        assert_eq!(
-            cleanup.snapshots[0].name,
-            encode_name(small_file.file_name().unwrap())
-        );
+        let plan = CleanupPlan::from_token(&cleanup).unwrap();
+        assert_eq!(plan.snapshots.len(), 1);
+        assert_eq!(plan.snapshots[0].name, small_file.file_name().unwrap());
         assert_eq!(doc, Doc::from_bytes(b"good"));
     }
 
@@ -1127,11 +1195,9 @@ mod tests {
             find_latest_recovery_with(dir.path(), "//server/share/note.txt", 500, 8, |_| false)
                 .unwrap()
                 .unwrap();
-        assert_eq!(cleanup.snapshots.len(), 1);
-        assert_eq!(
-            cleanup.snapshots[0].name,
-            encode_name(artifact.file_name().unwrap())
-        );
+        let plan = CleanupPlan::from_token(&cleanup).unwrap();
+        assert_eq!(plan.snapshots.len(), 1);
+        assert_eq!(plan.snapshots[0].name, artifact.file_name().unwrap());
         assert_eq!(doc, snap.doc);
         assert_eq!(encoded_body_len(&snap), 8);
     }
@@ -1211,11 +1277,9 @@ mod tests {
             find_latest_recovery_with(&dir, "/work/note.txt", 500, 100, |_| false)
                 .unwrap()
                 .unwrap();
-        assert_eq!(cleanup.snapshots.len(), 1);
-        assert_eq!(
-            cleanup.snapshots[0].name,
-            encode_name(orphan.file_name().unwrap())
-        );
+        let plan = CleanupPlan::from_token(&cleanup).unwrap();
+        assert_eq!(plan.snapshots.len(), 1);
+        assert_eq!(plan.snapshots[0].name, orphan.file_name().unwrap());
         assert_eq!(doc, Doc::from_bytes(b"unsaved"));
     }
 
@@ -1294,11 +1358,11 @@ mod tests {
         fs::rename(&path, &moved).unwrap();
         symlink(other.path(), &path).unwrap();
         assert!(probe_directory(&path, target, 9003, false).is_err());
-        assert!(remove_recovery_snapshots(cleanup.clone()).is_err());
+        assert!(remove_recovery_snapshots(&cleanup).is_err());
         // Another real, private directory at the path is also a replacement.
         fs::remove_file(&path).unwrap();
         fs::rename(other.path(), &path).unwrap();
-        let error = remove_recovery_snapshots(cleanup).unwrap_err();
+        let error = remove_recovery_snapshots(&cleanup).unwrap_err();
         assert!(error.to_string().contains("recovery directory changed"));
 
         worker.enqueue_remove(snap.buffer_id, snap.path.clone());
@@ -1351,7 +1415,7 @@ mod tests {
         write_recovery_file(dir.path(), 101, &snap).unwrap();
         let replacement_bytes = fs::read(&replaced).unwrap();
 
-        let error = remove_recovery_snapshots(cleanup).unwrap_err();
+        let error = remove_recovery_snapshots(&cleanup).unwrap_err();
         assert!(error.to_string().contains("changed since the probe"));
         assert_eq!(fs::read(replaced).unwrap(), replacement_bytes);
         assert!(!unchanged.exists());

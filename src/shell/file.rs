@@ -1,5 +1,6 @@
 //! File I/O for the shell: reads, atomic saves, and disk state (§8, A2, A12).
 
+use crate::core::effect::StatOutcome;
 use crate::core::{DiskState, Doc, Eol, EolStreamDecoder, ReadOutcome, encode_doc_eol};
 use registore::{SaveDestination, persist_checked};
 use std::fs::{self, File};
@@ -12,16 +13,42 @@ fn state_of(meta: &fs::Metadata) -> DiskState {
 
 fn disk_checkpoint(mtime: io::Result<std::time::SystemTime>, size: u64) -> DiskState {
     mtime.map_or(DiskState::Unknown, |mtime| DiskState::Known {
-        mtime: mtime
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default(),
+        mtime: epoch_mtime(mtime),
         size,
     })
 }
 
+fn epoch_mtime(mtime: std::time::SystemTime) -> std::time::Duration {
+    mtime
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// Reads a checkpoint for a buffer. This intentionally collapses unavailable metadata.
+/// Use [`inspect_disk`] for a save destination check.
 #[must_use]
 pub fn disk_state(path: &Path) -> DiskState {
     fs::metadata(path).map_or(DiskState::Unknown, |m| state_of(&m))
+}
+
+/// Inspects a save destination without treating metadata errors as absence.
+#[must_use]
+pub fn inspect_disk(path: &Path) -> StatOutcome {
+    stat_outcome(fs::metadata(path))
+}
+
+fn stat_outcome(meta: io::Result<fs::Metadata>) -> StatOutcome {
+    match meta {
+        Ok(meta) => match meta.modified() {
+            Ok(mtime) => StatOutcome::Present {
+                mtime: epoch_mtime(mtime),
+                size: meta.len(),
+            },
+            Err(error) => StatOutcome::Failed(error.to_string()),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => StatOutcome::Missing,
+        Err(error) => StatOutcome::Failed(error.to_string()),
+    }
 }
 
 /// Reads `path` in 64 KiB blocks directly into a `Doc` B-Tree without allocating a flat buffer.
@@ -109,6 +136,18 @@ mod tests {
     use std::ffi::OsString;
 
     use super::*;
+
+    #[test]
+    fn disk_inspection_distinguishes_absence_from_failure() {
+        assert_eq!(
+            stat_outcome(Err(io::ErrorKind::NotFound.into())),
+            StatOutcome::Missing
+        );
+        assert!(matches!(
+            stat_outcome(Err(io::ErrorKind::PermissionDenied.into())),
+            StatOutcome::Failed(_)
+        ));
+    }
 
     #[test]
     fn roundtrip_exact() {

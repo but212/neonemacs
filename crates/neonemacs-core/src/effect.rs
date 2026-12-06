@@ -12,6 +12,7 @@ use crate::keymap::Key;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::{any::Any, marker::PhantomData, time::Duration};
 
 pub type Effects = Vec<Effect>;
 
@@ -127,6 +128,14 @@ impl StatTarget {
     }
 }
 
+/// Result of inspecting a save destination, not a stored buffer checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatOutcome {
+    Missing,
+    Present { mtime: Duration, size: u64 },
+    Failed(String),
+}
+
 /// Why a file was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadTarget {
@@ -148,18 +157,53 @@ pub enum InitLoad {
 }
 
 /// Shell-issued cleanup token. The core only passes it back on a `y` or `n` answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryCleanup {
-    pub directory: Vec<u8>,
-    pub directory_id: [u64; 2],
-    pub snapshots: Vec<RecoverySnapshotRef>,
+/// Clones share the same token identity; separately issued tokens never compare equal.
+///
+/// ```compile_fail,E0609
+/// use neonemacs_core::effect::RecoveryCleanup;
+/// fn inspect(token: &RecoveryCleanup) -> usize {
+///     token.snapshots.len()
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use neonemacs_core::effect::RecoveryCleanup;
+/// struct HostAction;
+/// impl Drop for HostAction {
+///     fn drop(&mut self) { panic!("host code ran"); }
+/// }
+/// let _token = RecoveryCleanup::new::<HostAction>(HostAction);
+/// ```
+#[derive(Debug, Clone)]
+pub struct RecoveryCleanup(Arc<dyn Any + Send + Sync>);
+
+// Type erasure hides the issuer tag. No value of that type is stored or dropped.
+struct CleanupFrames<Issuer>(Vec<Vec<u8>>, PhantomData<fn() -> Issuer>);
+
+impl RecoveryCleanup {
+    /// Carries inert bytes tagged with an issuer-chosen type. Use a private tag
+    /// so callers cannot construct tokens accepted by the issuer.
+    #[must_use]
+    pub fn new<Issuer: 'static>(frames: Vec<Vec<u8>>) -> Self {
+        Self(Arc::new(CleanupFrames::<Issuer>(frames, PhantomData)))
+    }
+
+    /// Returns the byte frames only to a caller with the matching issuer tag.
+    #[must_use]
+    pub fn frames<Issuer: 'static>(&self) -> Option<&[Vec<u8>]> {
+        self.0
+            .downcast_ref::<CleanupFrames<Issuer>>()
+            .map(|frames| frames.0.as_slice())
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoverySnapshotRef {
-    pub name: Vec<u8>,
-    pub file_id: [u64; 2],
+impl PartialEq for RecoveryCleanup {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
+
+impl Eq for RecoveryCleanup {}
 
 /// Decoded crash recovery snapshot returned by `Event::RecoveryProbed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,7 +221,7 @@ pub enum Event {
     Disk {
         target: StatTarget,
         path: FilePath,
-        state: DiskState,
+        outcome: StatOutcome,
     },
     /// Releases the pending write. A success also reports disk metadata and the written revision.
     Written {
@@ -199,6 +243,7 @@ pub enum Event {
     ShellDone(Result<String, String>),
     /// Error text when the Lua command failed. The core shows its first line.
     LuaDone(Result<(), String>),
-    /// Answers `ReloadInit`.
+    /// Reports the session's `ReloadInit` outcome for messages and logging. The session
+    /// commits successful settings and the Lua state before sending this event.
     InitLoaded(InitLoad),
 }

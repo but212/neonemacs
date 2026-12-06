@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn open_emits_probe_recovery_and_confirm_handles_yes_no_cancel() {
-        use crate::effect::{RecoveredFile, RecoveryCleanup, RecoverySnapshotRef};
+        use crate::effect::{RecoveredFile, RecoveryCleanup};
         use crate::keymap::{Code, Key};
         use core::time::Duration;
 
@@ -500,14 +500,7 @@ mod tests {
             }]
         );
 
-        let cleanup = RecoveryCleanup {
-            directory: b"/state".to_vec(),
-            directory_id: [1, 2],
-            snapshots: alloc::vec![RecoverySnapshotRef {
-                name: b"1-1-abc.rec".to_vec(),
-                file_id: [1, 3],
-            }],
-        };
+        let cleanup = RecoveryCleanup::new::<()>(Vec::new());
         let rec = RecoveredFile {
             doc: Doc::from_bytes(b"recovered"),
             eol: Eol::Crlf,
@@ -552,25 +545,14 @@ mod tests {
 
     #[test]
     fn pending_recoveries_keep_order_and_skip_killed_buffers() {
-        use crate::effect::{RecoveredFile, RecoveryCleanup, RecoverySnapshotRef};
+        use crate::effect::{RecoveredFile, RecoveryCleanup};
         use crate::keymap::{Code, Key};
 
         let (ed, first) = Editor::default().add_buffer("first", Doc::default(), Backing::None);
         let (ed, killed) = ed.add_buffer("killed", Doc::default(), Backing::None);
         let (ed, next) = ed.add_buffer("next", Doc::default(), Backing::None);
         let (mut ed, last) = ed.add_buffer("last", Doc::default(), Backing::None);
-        let recovery = |id: BufferId| RecoveredFile {
-            doc: Doc::from_bytes(b"recovered"),
-            eol: Eol::Lf,
-            cleanup: RecoveryCleanup {
-                directory: b"/state".to_vec(),
-                directory_id: [1, 2],
-                snapshots: alloc::vec![RecoverySnapshotRef {
-                    name: b"1-1-abc.rec".to_vec(),
-                    file_id: [1, id.0.into()],
-                }],
-            },
-        };
+        let next_cleanup = RecoveryCleanup::new::<()>(Vec::new());
         let active_recovery = |ed: &Editor| match ed.mode() {
             Mode::Confirm {
                 kind: Confirm::RecoverFile { id, .. },
@@ -583,7 +565,15 @@ mod tests {
                 ed,
                 Event::RecoveryProbed {
                     id,
-                    result: Ok(Some(recovery(id))),
+                    result: Ok(Some(RecoveredFile {
+                        doc: Doc::from_bytes(b"recovered"),
+                        eol: Eol::Lf,
+                        cleanup: if id == next {
+                            next_cleanup.clone()
+                        } else {
+                            RecoveryCleanup::new::<()>(Vec::new())
+                        },
+                    })),
                 },
             );
             ed = updated;
@@ -601,7 +591,7 @@ mod tests {
         assert_eq!(active_recovery(&ed), Some(next));
 
         let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('n'))));
-        assert_eq!(fx, [Effect::DeleteRecovery(recovery(next).cleanup)]);
+        assert_eq!(fx, [Effect::DeleteRecovery(next_cleanup)]);
         assert_eq!(active_recovery(&ed), Some(last));
 
         let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Esc)));
