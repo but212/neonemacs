@@ -102,7 +102,7 @@ fn own_save_is_not_external() {
 }
 
 #[test]
-fn unknown_disk_state_saves_without_asking() {
+fn confirmed_missing_file_saves_without_asking() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("new.txt");
     let ed = visit(Editor::default(), &path);
@@ -291,8 +291,7 @@ fn written_records_disk_and_reports_wrote() {
     let ed = visit(Editor::default(), &path);
     let id = ed.window().buffer;
     let (ed, request) = request_own_write(typ(ed, "x"), &path);
-    fs::write(&path, b"xabc").unwrap();
-    let disk = file::disk_state(&path);
+    let disk = file::save_doc(&path, ed.buffer().eol(), ed.buffer().text()).unwrap();
     let revision = ed.buffer().write_revision();
 
     let (ed, fx) = step(
@@ -306,7 +305,10 @@ fn written_records_disk_and_reports_wrote() {
     assert!(!buf.modified());
     assert_eq!(
         *buf.backing(),
-        Backing::file(FilePath::resolve("", path.to_str().unwrap()), disk)
+        Backing::File {
+            path: FilePath::resolve("", path.to_str().unwrap()),
+            disk: disk.into()
+        }
     );
     assert_eq!(fx, [] as [Effect; 0]);
     assert_eq!(ed.message(), format!("Wrote {}", cp.as_str()));
@@ -482,7 +484,10 @@ fn save_as_does_not_create_a_missing_target_visited_through_a_link() {
         let (ed, id) = ed.add_buffer(
             "link.txt",
             neonemacs::core::Doc::default(),
-            Backing::file(core_path(&alias), neonemacs::core::DiskState::Unknown),
+            Backing::File {
+                path: core_path(&alias),
+                disk: neonemacs::core::DiskState::Unknown,
+            },
         );
         neonemacs::core::switch_to(ed, id)
     };
@@ -615,8 +620,9 @@ fn save_symlink_target_and_stat_disk_consistency() {
     let stat_via_target = file::disk_state(&real_file);
 
     assert_eq!(
-        state_after_save, stat_via_link,
-        "DiskState returned by save must match disk_state(link)"
+        neonemacs::core::DiskState::from(state_after_save),
+        stat_via_link,
+        "The saved checkpoint must match disk_state(link)"
     );
     assert_eq!(
         stat_via_link, stat_via_target,

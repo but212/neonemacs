@@ -344,7 +344,7 @@ mod tests {
 
     use super::*;
     use crate::Backing;
-    use crate::DiskState;
+    use crate::DiskCheckpoint;
     use crate::config::Config;
     use crate::dispatch::command;
     use crate::effect::Effect;
@@ -460,16 +460,23 @@ mod tests {
         }
     }
 
+    fn checkpoint(size: u64) -> DiskCheckpoint {
+        DiskCheckpoint {
+            mtime: core::time::Duration::ZERO,
+            size,
+        }
+    }
+
     /// A file-backed buffer that was just saved with `saved` as its text.
     fn saved(saved: &str) -> Editor {
         use crate::file::{Backing, DiskState, FilePath};
         Editor::new(Config::default()).with_current_buffer(|b| {
             b.with_text(Doc::from_bytes(saved.as_bytes()))
-                .set_backing(Backing::file(
-                    FilePath::resolve("", "f.txt"),
-                    DiskState::Unknown,
-                ))
-                .record_saved(DiskState::Unknown, 1 << 20)
+                .set_backing(Backing::File {
+                    path: FilePath::resolve("", "f.txt"),
+                    disk: DiskState::Unknown,
+                })
+                .record_saved(checkpoint(saved.len() as u64), 1 << 20)
         })
     }
 
@@ -508,7 +515,7 @@ mod tests {
     #[test]
     fn undo_to_clean_preserves_prior_undo_storage() {
         let ed = type_char(saved(""), 'a').boundary();
-        let ed = ed.with_current_buffer(|b| b.record_saved(DiskState::Unknown, 1 << 20));
+        let ed = ed.with_current_buffer(|b| b.record_saved(checkpoint(1), 1 << 20));
         let ed = type_char(ed, 'b').boundary();
         let before = ed.buffer().undo().groups()[0].edits().as_ptr();
         let ed = undo(ed);
@@ -531,7 +538,7 @@ mod tests {
     #[test]
     fn a_save_after_the_edit_makes_undo_modified() {
         let ed = type_char(saved(""), 'a');
-        let ed = ed.with_current_buffer(|b| b.record_saved(DiskState::Unknown, 1 << 20));
+        let ed = ed.with_current_buffer(|b| b.record_saved(checkpoint(1), 1 << 20));
         let ed = undo(ed);
         assert_eq!(text(&ed), "");
         assert!(ed.buffer().modified());
@@ -1040,7 +1047,7 @@ mod tests {
                 ed,
                 Event::Written {
                     request,
-                    result: Ok((DiskState::Unknown, revision)),
+                    result: Ok((checkpoint(3), revision)),
                 },
             );
             assert_eq!(ed.buffer().undo().groups().len(), 4);
@@ -1053,7 +1060,7 @@ mod tests {
         let ed = saved("12345");
         let (ed, _) = ed.apply(Edit::delete(0, 5));
         assert_eq!(ed.buffer().undo().groups().len(), 1);
-        let ed = ed.with_current_buffer(|b| b.record_saved(DiskState::Unknown, 4));
+        let ed = ed.with_current_buffer(|b| b.record_saved(checkpoint(0), 4));
         assert_eq!(ed.buffer().undo().groups(), []);
         let ed = undo(ed);
         assert_eq!(ed.message(), "No further undo information");

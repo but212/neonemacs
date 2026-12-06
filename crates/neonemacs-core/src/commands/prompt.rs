@@ -400,7 +400,10 @@ mod tests {
         let (ed, file) = Editor::default().add_buffer(
             "*init-log*",
             Doc::default(),
-            Backing::file(path, DiskState::Unknown),
+            Backing::File {
+                path,
+                disk: DiskState::Unknown,
+            },
         );
         let ed = switch_to_named(ed, "*init-log*");
         assert_eq!(ed.window().buffer, file);

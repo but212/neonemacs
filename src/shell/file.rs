@@ -1,34 +1,38 @@
 //! File I/O for the shell: reads, atomic saves, and disk state (§8, A2, A12).
 
 use crate::core::effect::StatOutcome;
-use crate::core::{DiskState, Doc, Eol, EolStreamDecoder, ReadOutcome, encode_doc_eol};
+use crate::core::{
+    DiskCheckpoint, DiskState, Doc, Eol, EolStreamDecoder, ReadOutcome, encode_doc_eol,
+};
 use registore::{SaveDestination, persist_checked};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
-fn state_of(meta: &fs::Metadata) -> DiskState {
-    disk_checkpoint(meta.modified(), meta.len())
+fn checkpoint_of(meta: &fs::Metadata) -> Option<DiskCheckpoint> {
+    meta.modified()
+        .ok()
+        .map(|mtime| disk_checkpoint(mtime, meta.len()))
 }
 
-fn disk_checkpoint(mtime: io::Result<std::time::SystemTime>, size: u64) -> DiskState {
-    mtime.map_or(DiskState::Unknown, |mtime| DiskState::Known {
-        mtime: epoch_mtime(mtime),
+fn disk_checkpoint(mtime: std::time::SystemTime, size: u64) -> DiskCheckpoint {
+    DiskCheckpoint {
+        mtime: mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default(),
         size,
-    })
+    }
 }
 
-fn epoch_mtime(mtime: std::time::SystemTime) -> std::time::Duration {
-    mtime
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-}
-
-/// Reads a checkpoint for a buffer. This intentionally collapses unavailable metadata.
+/// Reads a buffer baseline. Metadata errors other than `NotFound` leave it unknown.
 /// Use [`inspect_disk`] for a save destination check.
 #[must_use]
 pub fn disk_state(path: &Path) -> DiskState {
-    fs::metadata(path).map_or(DiskState::Unknown, |m| state_of(&m))
+    match fs::metadata(path) {
+        Ok(meta) => checkpoint_of(&meta).map_or(DiskState::Unknown, DiskState::Known),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => DiskState::Missing,
+        Err(_) => DiskState::Unknown,
+    }
 }
 
 /// Inspects a save destination without treating metadata errors as absence.
@@ -40,10 +44,7 @@ pub fn inspect_disk(path: &Path) -> StatOutcome {
 fn stat_outcome(meta: io::Result<fs::Metadata>) -> StatOutcome {
     match meta {
         Ok(meta) => match meta.modified() {
-            Ok(mtime) => StatOutcome::Present {
-                mtime: epoch_mtime(mtime),
-                size: meta.len(),
-            },
+            Ok(mtime) => StatOutcome::Present(disk_checkpoint(mtime, meta.len())),
             Err(error) => StatOutcome::Failed(error.to_string()),
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => StatOutcome::Missing,
@@ -70,7 +71,7 @@ pub fn read_raw(path: &Path, max_size: u64) -> io::Result<ReadOutcome> {
     let (doc, eol) = read_streamed(&mut file, len)?;
     Ok(ReadOutcome::Loaded {
         doc,
-        disk: state_of(&meta),
+        checkpoint: checkpoint_of(&meta),
         eol,
     })
 }
@@ -113,7 +114,8 @@ fn read_streamed(file: &mut File, n: u64) -> io::Result<(Doc, Option<Eol>)> {
 /// # Errors
 /// Returns `io::Error` if canonicalization or atomic file writing fails, or if
 /// LF encoding would cause reopening the file to drop a literal CR from the document.
-pub fn save_doc(path: &Path, eol: Eol, doc: &Doc) -> io::Result<DiskState> {
+/// Also returns an error if replacement succeeded but the resulting metadata is unavailable.
+pub fn save_doc(path: &Path, eol: Eol, doc: &Doc) -> io::Result<DiskCheckpoint> {
     save_doc_checked(path, eol, doc, |_| Ok(()))
 }
 
@@ -123,7 +125,7 @@ pub(crate) fn save_doc_checked(
     eol: Eol,
     doc: &Doc,
     validate: impl Fn(SaveDestination<'_>) -> io::Result<()>,
-) -> io::Result<DiskState> {
+) -> io::Result<DiskCheckpoint> {
     let meta = persist_checked(path, validate, |w| {
         if eol == Eol::Crlf {
             return encode_doc_eol(doc, eol, |chunk| w.write_all(chunk));
@@ -146,9 +148,15 @@ pub(crate) fn save_doc_checked(
             w.write_all(chunk)
         })
     })?;
-    Ok(meta.map_or(DiskState::Unknown, |meta| {
-        disk_checkpoint(meta.modified().map(|mtime| mtime.into_std()), meta.len())
-    }))
+    let missing_metadata = || {
+        io::Error::other(format!(
+            "wrote {}, but disk metadata is unavailable",
+            path.display()
+        ))
+    };
+    let meta = meta.ok_or_else(missing_metadata)?;
+    let mtime = meta.modified().map_err(|_| missing_metadata())?;
+    Ok(disk_checkpoint(mtime.into_std(), meta.len()))
 }
 
 #[cfg(test)]
@@ -247,6 +255,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.txt");
         assert_eq!(read_raw(&path, 0).unwrap(), ReadOutcome::Missing);
+        assert_eq!(disk_state(&path), DiskState::Missing);
         fs::write(&path, b"").unwrap();
         assert!(matches!(
             read_raw(&path, 0).unwrap(),
@@ -259,7 +268,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.txt");
         let state = save_doc(&path, Eol::Lf, &Doc::from_bytes(b"hi")).unwrap();
-        assert!(matches!(state, DiskState::Known { size: 2, .. }));
+        assert_eq!(state.size, 2);
+        assert_eq!(inspect_disk(&path), StatOutcome::Present(state));
+        let ReadOutcome::Loaded { checkpoint, .. } = read_raw(&path, 2).unwrap() else {
+            panic!("expected loaded file");
+        };
+        assert_eq!(checkpoint, Some(state));
         let names: Vec<OsString> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -296,10 +310,13 @@ mod tests {
         let path = dir.path().join("exact.txt");
         fs::write(&path, b"0123456789").unwrap();
 
-        let ReadOutcome::Loaded { doc, disk, .. } = read_raw(&path, 10).unwrap() else {
+        let ReadOutcome::Loaded {
+            doc, checkpoint, ..
+        } = read_raw(&path, 10).unwrap()
+        else {
             panic!("expected loaded file");
         };
-        assert!(matches!(disk, DiskState::Known { size: 10, .. }));
+        assert!(matches!(checkpoint, Some(DiskCheckpoint { size: 10, .. })));
         assert_eq!(doc, Doc::from_bytes(b"0123456789"));
     }
 

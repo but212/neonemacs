@@ -7,12 +7,12 @@ use crate::Doc;
 use crate::buffer::{BufferId, BufferRevision};
 use crate::config::ShellSpec;
 use crate::eol::Eol;
-use crate::file::{DiskState, FilePath, ReadOutcome};
+use crate::file::{DiskCheckpoint, FilePath, ReadOutcome};
 use crate::keymap::Key;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::{any::Any, marker::PhantomData, time::Duration};
+use core::{any::Any, marker::PhantomData};
 
 pub type Effects = Vec<Effect>;
 
@@ -132,7 +132,7 @@ impl StatTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatOutcome {
     Missing,
-    Present { mtime: Duration, size: u64 },
+    Present(DiskCheckpoint),
     Failed(String),
 }
 
@@ -223,10 +223,20 @@ pub enum Event {
         path: FilePath,
         outcome: StatOutcome,
     },
-    /// Releases the pending write. A success also reports disk metadata and the written revision.
+    /// Releases the pending write. A success reports a [`DiskCheckpoint`] and the written revision.
+    /// If replacement succeeded but metadata is unavailable, return an error that says so.
+    ///
+    /// ```compile_fail,E0308
+    /// use neonemacs_core::{BufferRevision, DiskState};
+    /// use neonemacs_core::effect::{Event, WriteRequest};
+    ///
+    /// fn missing_checkpoint(request: WriteRequest, revision: BufferRevision) -> Event {
+    ///     Event::Written { request, result: Ok((DiskState::Unknown, revision)) }
+    /// }
+    /// ```
     Written {
         request: WriteRequest,
-        result: Result<(DiskState, BufferRevision), String>,
+        result: Result<(DiskCheckpoint, BufferRevision), String>,
     },
     FileRead {
         target: ReadTarget,

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use weave_tree::DocError;
 
 use crate::eol::Eol;
-use crate::file::{Backing, DiskState};
+use crate::file::{Backing, DiskCheckpoint, DiskState};
 use crate::syntax::{LexState, SyntaxDef, highlight_line_with_state};
 use crate::undo::{Edit, RecordedEdit, UndoLog};
 use crate::{Doc, Replace, line_at};
@@ -353,9 +353,21 @@ impl Buffer {
         self
     }
 
+    /// Records a completed save with its disk checkpoint (I-05).
+    /// To mark a buffer clean without recording a save, use [`Self::mark_clean`].
+    ///
+    /// ```compile_fail,E0308
+    /// use neonemacs_core::{Buffer, DiskState};
+    ///
+    /// fn record_missing(buffer: Buffer) -> Buffer {
+    ///     buffer.record_saved(DiskState::Missing, 1024)
+    /// }
+    /// ```
     #[must_use]
-    pub fn record_saved(mut self, new_disk: DiskState, undo_limit: usize) -> Self {
-        self.backing = self.backing.with_disk(new_disk);
+    pub fn record_saved(mut self, checkpoint: DiskCheckpoint, undo_limit: usize) -> Self {
+        if let Backing::File { disk, .. } = &mut self.backing {
+            *disk = DiskState::Known(checkpoint);
+        }
         self.modified = false;
         self.epoch = self.epoch.wrapping_add(1);
         self.undo = self.undo.close_with_limit(undo_limit);
@@ -536,7 +548,7 @@ impl BufferPool {
     }
 
     pub(crate) fn add_scratch(self, eol: Eol) -> (Self, BufferId) {
-        self.insert(SCRATCH_NAME, Doc::default(), Backing::scratch(), eol)
+        self.insert(SCRATCH_NAME, Doc::default(), Backing::Scratch {}, eol)
     }
 
     fn insert(mut self, name: &str, text: Doc, backing: Backing, eol: Eol) -> (Self, BufferId) {

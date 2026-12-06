@@ -101,10 +101,10 @@ pub fn file_buffer(mut ed: Editor, bytes: &[u8], eol: Eol) -> Editor {
     ed.with_current_buffer(|b| {
         b.with_text(Doc::from_bytes(bytes))
             .set_name("f.txt")
-            .set_backing(Backing::file(
-                FilePath::resolve("", "f.txt"),
-                DiskState::Unknown,
-            ))
+            .set_backing(Backing::File {
+                path: FilePath::resolve("", "f.txt"),
+                disk: DiskState::Unknown,
+            })
             .mark_clean()
     })
 }

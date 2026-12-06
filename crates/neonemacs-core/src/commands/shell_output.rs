@@ -329,7 +329,10 @@ more"
         let (ed, file) = Editor::default().add_buffer(
             "*init-log*",
             Doc::from_bytes(b"mine"),
-            Backing::file(path, DiskState::Unknown),
+            Backing::File {
+                path,
+                disk: DiskState::Unknown,
+            },
         );
         let ed = ed.with_buffer(file, Buffer::mark_modified);
 

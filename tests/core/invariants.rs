@@ -7,14 +7,17 @@ use neonemacs::core::Editor;
 use neonemacs::core::Eol;
 use neonemacs::core::effect::{Event, ReadTarget};
 use neonemacs::core::{
-    Backing, Code, DiskState, FilePath, Key, KeySeq, LexState, Mode, ReadOutcome, SyntaxDef,
-    parse_key_seq, step, switch_to,
+    Backing, Code, DiskCheckpoint, DiskState, FilePath, Key, KeySeq, LexState, Mode, ReadOutcome,
+    SyntaxDef, parse_key_seq, step, switch_to,
 };
 
 #[test]
 fn detached_buffer_updates_preserve_pool_path_uniqueness() {
     let ed = Editor::default();
-    let backing = Backing::file(FilePath::resolve("", "f.txt"), DiskState::Unknown);
+    let backing = Backing::File {
+        path: FilePath::resolve("", "f.txt"),
+        disk: DiskState::Unknown,
+    };
     let (ed, owner) = ed.add_buffer("f.txt", Doc::from_bytes(b"original"), backing.clone());
     let (ed, other) = ed.add_buffer("other", Doc::default(), Backing::None);
     let pool = ed.buffers().clone().with_buffer(other, |b| {
@@ -35,7 +38,10 @@ fn detached_buffer_updates_preserve_pool_path_uniqueness() {
 fn revert_reply_installs_text_and_eol_together_on_a_live_buffer() {
     let ed = Editor::default();
     let path = ed.resolve_path("f.txt");
-    let backing = Backing::file(path.clone(), DiskState::Unknown);
+    let backing = Backing::File {
+        path: path.clone(),
+        disk: DiskState::Unknown,
+    };
     let (ed, id) = ed.add_buffer("f.txt", Doc::from_bytes(b"old\n"), backing.clone());
     let ed = switch_to(ed, id).insert_at(0, b"dirty ").boundary();
     assert!(ed.buffer().modified());
@@ -47,7 +53,7 @@ fn revert_reply_installs_text_and_eol_together_on_a_live_buffer() {
     });
     assert_eq!(ed.buffer(), &before);
 
-    let disk = DiskState::Known {
+    let checkpoint = DiskCheckpoint {
         mtime: std::time::Duration::from_secs(1),
         size: 5,
     };
@@ -58,13 +64,19 @@ fn revert_reply_installs_text_and_eol_together_on_a_live_buffer() {
             path: path.clone(),
             result: Ok(ReadOutcome::Loaded {
                 doc: Doc::from_bytes(b"new\n"),
-                disk,
+                checkpoint: Some(checkpoint),
                 eol: Some(Eol::Crlf),
             }),
         },
     );
     assert!(effects.is_empty());
-    assert_eq!(ed.buffer().backing(), &Backing::file(path, disk));
+    assert_eq!(
+        ed.buffer().backing(),
+        &Backing::File {
+            path,
+            disk: DiskState::Known(checkpoint)
+        }
+    );
     assert_eq!(ed.buffer().text(), &Doc::from_bytes(b"new\n"));
     assert_eq!(ed.buffer().eol(), Eol::Crlf);
     assert!(!ed.buffer().modified());
@@ -94,7 +106,10 @@ fn whole_snapshot_can_replace_an_unbacked_read_only_buffer() {
 fn changed_file_snapshot_requires_quit_confirmation() {
     let ed = Editor::default();
     let path = ed.resolve_path("f.txt");
-    let backing = Backing::file(path, DiskState::Unknown);
+    let backing = Backing::File {
+        path,
+        disk: DiskState::Unknown,
+    };
     let doc = Doc::from_bytes(b"old\n");
     let (ed, id) = ed.add_buffer("f.txt", doc.clone(), backing.clone());
     let ed = switch_to(ed, id);

@@ -18,7 +18,7 @@ use crate::buffer::{BufferPool, BufferRevision};
 use crate::config::Config;
 use crate::effect::{Effect, Effects, RecoveredFile, WriteRequest};
 use crate::eol::Eol;
-use crate::file::{Backing, DiskState, FilePath};
+use crate::file::{Backing, DiskCheckpoint, DiskState, FilePath};
 use crate::keymap::{KeyAliases, Keymap};
 use crate::syntax::{SyntaxDef, SyntaxRegistry};
 use crate::window::WindowManager;
@@ -590,7 +590,7 @@ impl Editor {
     pub(crate) fn finish_write(
         mut self,
         request: WriteRequest,
-        result: Result<(DiskState, BufferRevision), String>,
+        result: Result<(DiskCheckpoint, BufferRevision), String>,
     ) -> Self {
         let Some(index) = self
             .pending_writes
@@ -601,7 +601,7 @@ impl Editor {
         };
         self.pending_writes.swap_remove(index);
         match result {
-            Ok((disk, revision)) => self.record_written(request, disk, revision),
+            Ok((checkpoint, revision)) => self.record_written(request, checkpoint, revision),
             Err(e) if self.buffers.find_by_id(request.id()).is_some() => {
                 self.set_message(format!("Save failed: {e}"))
             }
@@ -614,7 +614,7 @@ impl Editor {
     fn record_written(
         mut self,
         request: WriteRequest,
-        disk: DiskState,
+        checkpoint: DiskCheckpoint,
         revision: BufferRevision,
     ) -> Self {
         let id = request.id();
@@ -650,10 +650,12 @@ impl Editor {
             let b = if b.backing().resolved_path() == Some(path) {
                 b
             } else {
-                b.set_name(path.buffer_name())
-                    .set_backing(Backing::file(path.clone(), disk))
+                b.set_name(path.buffer_name()).set_backing(Backing::File {
+                    path: path.clone(),
+                    disk: DiskState::Known(checkpoint),
+                })
             };
-            let b = b.record_saved(disk, undo_limit);
+            let b = b.record_saved(checkpoint, undo_limit);
             if current { b } else { b.mark_modified() }
         });
         self.reconcile_undo_groups(id, old_groups);
@@ -883,7 +885,10 @@ mod tests {
     fn duplicate_file_paths_reuse_the_owner_and_refuse_rebinding() {
         let ed = editor_with("scratch");
         let original = ed.buffer().clone();
-        let backing = Backing::file(ed.resolve_path("same.txt"), crate::DiskState::Unknown);
+        let backing = Backing::File {
+            path: ed.resolve_path("same.txt"),
+            disk: crate::DiskState::Unknown,
+        };
         let (ed, owner) = ed.add_buffer("owner", Doc::from_bytes(b"file"), backing.clone());
         let (ed, duplicate) = ed.add_buffer("other", Doc::default(), backing.clone());
         assert_eq!(duplicate, owner);

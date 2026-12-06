@@ -46,7 +46,7 @@ fn make_file_session(
     let disk = neonemacs::shell::file::disk_state(file_path);
     let ed = ed.with_current_buffer(|b| {
         b.set_name("note.txt")
-            .set_backing(Backing::file(fp, disk))
+            .set_backing(Backing::File { path: fp, disk })
             .with_text(Doc::from_bytes(b"init"))
     });
     let id = ed.buffer().id();

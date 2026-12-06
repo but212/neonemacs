@@ -14,7 +14,7 @@ pub mod startup;
 pub mod terminal;
 
 use crate::core::effect::{Effect, Effects, Event, WriteRequest};
-use crate::core::{BufferRevision, DiskState, Editor, ShellSpec, step};
+use crate::core::{BufferRevision, DiskCheckpoint, Editor, ShellSpec, step};
 use mlua::Lua;
 use std::cell::RefCell;
 use std::env;
@@ -343,7 +343,7 @@ fn perform(
 fn save_requested_doc(
     ed: &Editor,
     request: &WriteRequest,
-) -> Result<(DiskState, BufferRevision), String> {
+) -> Result<(DiskCheckpoint, BufferRevision), String> {
     let buf = ed
         .buffers()
         .find_by_id(request.id())
@@ -492,7 +492,7 @@ mod tests {
             write,
             Some(Event::Written {
                 request: reply,
-                result: Ok((DiskState::Known { size: 2, .. }, written)),
+                result: Ok((DiskCheckpoint { size: 2, .. }, written)),
             }) if written == revision && reply == request
         ));
         let read = perform(Effect::ReadFile {
@@ -603,7 +603,10 @@ mod tests {
         let (ed, owner) = ed.add_buffer(
             "saved.txt",
             crate::core::Doc::from_bytes(b"keep"),
-            crate::core::Backing::file(path, file::disk_state(&destination)),
+            crate::core::Backing::File {
+                path,
+                disk: file::disk_state(&destination),
+            },
         );
         let ed = perform_all(ed, None, effects, &RecoveryPolicy::Disabled);
         assert_eq!(std::fs::read(&destination).unwrap(), b"keep");
@@ -624,10 +627,10 @@ mod tests {
         let (ed, request) =
             request_save_as(ed, FilePath::resolve("", destination.to_str().unwrap()));
         let rebound = ed.clone().with_current_buffer(|b| {
-            b.set_backing(crate::core::Backing::file(
-                request.path().clone(),
-                DiskState::Unknown,
-            ))
+            b.set_backing(crate::core::Backing::File {
+                path: request.path().clone(),
+                disk: crate::core::DiskState::Unknown,
+            })
         });
         for ed in [ed.kill_buffer_id(id), rebound] {
             let before = ed.buffer().clone();

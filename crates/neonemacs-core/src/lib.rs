@@ -35,7 +35,7 @@ pub use editor::{
     CANCEL_MESSAGE, Confirm, Editor, LastCommand, MatchKind, Mode, Prefix, Prompt, Purpose, Window,
 };
 pub use eol::{Eol, EolStreamDecoder, encode_doc_eol};
-pub use file::{Backing, DiskState, FilePath, ReadOutcome};
+pub use file::{Backing, DiskCheckpoint, DiskState, FilePath, ReadOutcome};
 pub use keymap::{AliasTarget, Code, Key, KeySeq, parse_key, parse_key_seq, parse_single_char};
 pub use syntax::{
     LexState, SyntaxDef, SyntaxRegistry, TokenKind, highlight_line, highlight_line_with_state,

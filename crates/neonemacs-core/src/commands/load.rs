@@ -99,9 +99,17 @@ pub fn file_read(
         return (if show { switch_to(ed, id) } else { ed }, None);
     }
     let (doc, disk, eol) = match result {
-        Ok(ReadOutcome::Loaded { doc, disk, eol }) => (doc, disk, eol.unwrap_or(default_eol)),
+        Ok(ReadOutcome::Loaded {
+            doc,
+            checkpoint,
+            eol,
+        }) => (
+            doc,
+            checkpoint.map_or(DiskState::Unknown, DiskState::Known),
+            eol.unwrap_or(default_eol),
+        ),
         Ok(ReadOutcome::Missing) if matches!(target, ReadTarget::Open { .. }) => {
-            (Doc::default(), DiskState::Unknown, default_eol)
+            (Doc::default(), DiskState::Missing, default_eol)
         }
         Ok(ReadOutcome::Missing) => {
             let ed = ed.set_message(format!("Revert failed: {} does not exist", path.as_str()));
@@ -126,7 +134,10 @@ pub fn file_read(
             let (mut ed, id) = ed.add_buffer_with_eol(
                 path.buffer_name(),
                 doc,
-                Backing::file(path.clone(), disk),
+                Backing::File {
+                    path: path.clone(),
+                    disk,
+                },
                 eol,
             );
             if let Some(n) = line {
@@ -141,7 +152,7 @@ pub fn file_read(
         ReadTarget::Revert(id) => {
             let ed = ed
                 .replace_buffer_text(id, |b| {
-                    b.replace_from_disk(doc, Backing::file(path, disk), eol)
+                    b.replace_from_disk(doc, Backing::File { path, disk }, eol)
                 })
                 .set_message("Reverted");
             (ed, None)
@@ -210,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_missing_path_uses_the_default_eol_and_unknown_disk_state() {
+    fn opening_a_missing_path_uses_the_default_eol_and_records_absence() {
         let ed = Editor::new(
             Config::default()
                 .set(Setting::DefaultEol, Value::Str("crlf".into()))
@@ -230,7 +241,10 @@ mod tests {
         assert_eq!(ed.buffer().text().total_bytes(), 0);
         assert_eq!(
             ed.buffer().backing(),
-            &Backing::file(path.clone(), DiskState::Unknown)
+            &Backing::File {
+                path: path.clone(),
+                disk: DiskState::Missing
+            }
         );
         assert_eq!(
             fx,
@@ -239,6 +253,50 @@ mod tests {
                 path
             }]
         );
+    }
+
+    #[test]
+    fn saving_to_a_missing_path_requires_a_confirmed_missing_baseline() {
+        use crate::effect::{StatOutcome, StatTarget};
+
+        let path = FilePath::resolve("", "new.txt");
+        for (read, should_write) in [
+            (ReadOutcome::from_bytes(None, b"old"), false),
+            (ReadOutcome::Missing, true),
+        ] {
+            let (ed, _) = apply_read(
+                Editor::default(),
+                ReadTarget::Open {
+                    line: None,
+                    show: true,
+                },
+                path.clone(),
+                Ok(read),
+            );
+            let id = ed.buffer().id();
+            let (ed, effects) = step(
+                ed,
+                Event::Disk {
+                    target: StatTarget::Save(id),
+                    path: path.clone(),
+                    outcome: StatOutcome::Missing,
+                },
+            );
+            if should_write {
+                assert!(
+                    matches!(effects.as_slice(), [Effect::WriteFile(request)] if request.path() == &path)
+                );
+            } else {
+                assert!(effects.is_empty());
+                assert!(matches!(
+                    ed.mode(),
+                    Mode::Confirm {
+                        kind: Confirm::SaveExternal { .. },
+                        ..
+                    }
+                ));
+            }
+        }
     }
 
     #[test]
@@ -255,7 +313,7 @@ mod tests {
             (b"a\r\nb\r\n", Eol::Crlf, b"a\nb\n", b"a\r\nb\r\n"),
         ];
         for &(raw, expected_eol, expected_doc, expected_saved) in cases {
-            let read = ReadOutcome::from_bytes(DiskState::Unknown, raw);
+            let read = ReadOutcome::from_bytes(None, raw);
             let target = ReadTarget::Open {
                 line: None,
                 show: false,
@@ -278,7 +336,7 @@ mod tests {
     fn revert_picks_up_line_endings_from_disk() {
         let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf);
         let id = ed.window().buffer;
-        let read = ReadOutcome::from_bytes(DiskState::Unknown, b"a\r\nb\r\n");
+        let read = ReadOutcome::from_bytes(None, b"a\r\nb\r\n");
         let (ed, _) = apply_read(
             ed,
             ReadTarget::Revert(id),
@@ -300,7 +358,7 @@ mod tests {
             ed,
             ReadTarget::Revert(id),
             path,
-            Ok(ReadOutcome::from_bytes(DiskState::Unknown, b"new\n")),
+            Ok(ReadOutcome::from_bytes(None, b"new\n")),
         );
         assert!(fx.is_empty());
         assert_eq!(ed.buffer(), &new_buffer);
@@ -310,7 +368,7 @@ mod tests {
     fn revert_reply_for_a_different_path_does_not_replace_the_buffer() {
         let ed = file_buffer(Editor::default(), b"current\n", Eol::Lf);
         let before = ed.buffer().clone();
-        let read = ReadOutcome::from_bytes(DiskState::Unknown, b"old\r\n");
+        let read = ReadOutcome::from_bytes(None, b"old\r\n");
         let (ed, fx) = apply_read(
             ed,
             ReadTarget::Revert(before.id()),
@@ -364,7 +422,7 @@ mod tests {
     fn successful_revert_reloads_text() {
         let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf);
         let id = ed.window().buffer;
-        let read = ReadOutcome::from_bytes(DiskState::Unknown, b"x\n");
+        let read = ReadOutcome::from_bytes(None, b"x\n");
         let (ed, fx) = apply_read(
             ed,
             ReadTarget::Revert(id),
@@ -381,10 +439,10 @@ mod tests {
         let ed = ed.with_current_buffer(|b| {
             b.with_text(Doc::from_bytes(b"abc"))
                 .set_name("a.txt")
-                .set_backing(Backing::file(
-                    FilePath::resolve("/w", "a.txt"),
-                    DiskState::Unknown,
-                ))
+                .set_backing(Backing::File {
+                    path: FilePath::resolve("/w", "a.txt"),
+                    disk: DiskState::Unknown,
+                })
                 .mark_clean()
         });
         let count = ed.buffers().len();
@@ -399,7 +457,7 @@ mod tests {
 
         for result in [
             Err("read failed".to_owned()),
-            Ok(ReadOutcome::from_bytes(DiskState::Unknown, b"late")),
+            Ok(ReadOutcome::from_bytes(None, b"late")),
         ] {
             let (ed, fx) = apply_read(
                 ed.clone(),
@@ -474,14 +532,16 @@ mod tests {
     #[test]
     fn open_emits_probe_recovery_and_confirm_handles_yes_no_cancel() {
         use crate::effect::{RecoveredFile, RecoveryCleanup};
+        use crate::file::DiskCheckpoint;
         use crate::keymap::{Code, Key};
         use core::time::Duration;
 
-        let disk = DiskState::Known {
+        let checkpoint = DiskCheckpoint {
             mtime: Duration::from_secs(10),
             size: 4,
         };
-        let read = ReadOutcome::from_bytes(disk, b"disk");
+        let disk = DiskState::Known(checkpoint);
+        let read = ReadOutcome::from_bytes(Some(checkpoint), b"disk");
         let (ed, fx) = apply_read(
             Editor::default(),
             ReadTarget::Open {
