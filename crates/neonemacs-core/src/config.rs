@@ -286,34 +286,28 @@ impl Config {
             Setting::IsearchWrap => next.isearch_wrap = expect_bool(name, value)?,
             Setting::EchoPrefix => next.echo_prefix = expect_bool(name, value)?,
             Setting::FillColumn => {
-                next.fill_column =
-                    bounded(name, expect_int(name, &value)?, 1, i64::from(u16::MAX))?;
+                next.fill_column = bounded_int(name, value, 1, i64::from(u16::MAX))?;
             }
             Setting::TabWidth => {
                 // Keep the historical cap where wider tabs can overflow usize display columns.
                 let max = if usize::BITS >= 64 { u8::MAX } else { 16 };
-                let width: u8 = bounded(name, expect_int(name, &value)?, 1, i64::from(max))?;
+                let width: u8 = bounded_int(name, value, 1, i64::from(max))?;
                 next.metrics.tab = NonZeroU8::new(width).expect("validated tab width is non-zero");
             }
             Setting::MaxFileSize => {
-                next.max_file_size = bounded(name, expect_int(name, &value)?, 1, i64::MAX)?;
+                next.max_file_size = bounded_int(name, value, 1, i64::MAX)?;
             }
             Setting::UndoLimit => {
-                next.undo_limit = bounded(name, expect_int(name, &value)?, 0, i64::MAX)?;
+                next.undo_limit = bounded_int(name, value, 0, i64::MAX)?;
             }
             Setting::KillRingMax => {
-                next.kill_ring_max = bounded(name, expect_int(name, &value)?, 1, i64::MAX)?;
+                next.kill_ring_max = bounded_int(name, value, 1, i64::MAX)?;
             }
             Setting::AmalgamatingUndoLimit => {
-                next.amalgamating_undo_limit =
-                    bounded(name, expect_int(name, &value)?, 1, i64::MAX)?;
+                next.amalgamating_undo_limit = bounded_int(name, value, 1, i64::MAX)?;
             }
             Setting::AmbiguousWidth => {
-                next.metrics.cjk = match expect_int(name, &value)? {
-                    1 => false,
-                    2 => true,
-                    _ => return Err(format!("{name} must be between 1 and 2")),
-                };
+                next.metrics.cjk = bounded_int::<u8>(name, value, 1, 2)? == 2;
             }
             Setting::ShellFileName => {
                 next.shell.program = non_empty(name, expect_str(name, value)?)?;
@@ -341,13 +335,6 @@ fn expect_bool(name: &str, value: Value) -> Result<bool, String> {
     }
 }
 
-fn expect_int(name: &str, value: &Value) -> Result<i64, String> {
-    match value {
-        Value::Int(n) => Ok(*n),
-        _ => Err(format!("{name} takes an integer")),
-    }
-}
-
 fn expect_str(name: &str, value: Value) -> Result<String, String> {
     match value {
         Value::Str(s) => Ok(s),
@@ -362,7 +349,10 @@ fn non_empty(name: &str, s: String) -> Result<String, String> {
     Ok(s)
 }
 
-fn bounded<T: TryFrom<i64>>(name: &str, n: i64, min: i64, max: i64) -> Result<T, String> {
+fn bounded_int<T: TryFrom<i64>>(name: &str, value: Value, min: i64, max: i64) -> Result<T, String> {
+    let Value::Int(n) = value else {
+        return Err(format!("{name} takes an integer"));
+    };
     if !(min..=max).contains(&n) {
         return Err(format!("{name} must be between {min} and {max}"));
     }
