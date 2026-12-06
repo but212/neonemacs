@@ -522,6 +522,30 @@ mod tests {
     }
 
     #[test]
+    fn lossy_lf_save_shows_the_retry_command_in_a_narrow_terminal() {
+        use crate::core::{Config, Doc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = FilePath::resolve("", dir.path().join("f.txt").to_str().unwrap());
+        let ed = Editor::new(Config::default())
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"\r\n")));
+        let (ed, request) = request_save_as(ed, path);
+        let ed = perform_all(
+            ed,
+            None,
+            vec![Effect::WriteFile(request)],
+            &RecoveryPolicy::Disabled,
+        );
+        let frame = render::frame(&ed, 60, 6);
+        let echo: String = frame
+            .row(5)
+            .iter()
+            .map(|cell| cell.glyph.as_str())
+            .collect();
+        assert!(echo.contains("M-x toggle-eol"), "echo: {echo:?}");
+    }
+
+    #[test]
     fn lua_effect_binds_the_editor_api() {
         let lua = lua::new_state().unwrap();
         let (ed, result) = run_source(

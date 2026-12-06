@@ -111,7 +111,8 @@ fn read_streamed(file: &mut File, n: u64) -> io::Result<(Doc, Option<Eol>)> {
 /// Symlinks are followed; permissions are kept (A2).
 ///
 /// # Errors
-/// Returns `io::Error` if canonicalization or atomic file writing fails.
+/// Returns `io::Error` if canonicalization or atomic file writing fails, or if
+/// LF encoding would cause reopening the file to drop a literal CR from the document.
 pub fn save_doc(path: &Path, eol: Eol, doc: &Doc) -> io::Result<DiskState> {
     save_doc_checked(path, eol, doc, |_| Ok(()))
 }
@@ -124,7 +125,26 @@ pub(crate) fn save_doc_checked(
     validate: impl Fn(SaveDestination<'_>) -> io::Result<()>,
 ) -> io::Result<DiskState> {
     let meta = persist_checked(path, validate, |w| {
-        encode_doc_eol(doc, eol, |chunk| w.write_all(chunk))
+        if eol == Eol::Crlf {
+            return encode_doc_eol(doc, eol, |chunk| w.write_all(chunk));
+        }
+
+        // LF writes the document verbatim, but reopening would consume any CR before LF.
+        let mut trailing_cr = false;
+        encode_doc_eol(doc, eol, |chunk| {
+            if let Some(&last) = chunk.last() {
+                if (trailing_cr && chunk[0] == b'\n')
+                    || chunk.windows(2).any(|pair| pair == b"\r\n")
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "LF loses CR; M-x toggle-eol (exit view-mode)",
+                    ));
+                }
+                trailing_cr = last == b'\r';
+            }
+            w.write_all(chunk)
+        })
     })?;
     Ok(meta.map_or(DiskState::Unknown, |meta| {
         disk_checkpoint(meta.modified().map(|mtime| mtime.into_std()), meta.len())
@@ -153,7 +173,7 @@ mod tests {
     fn roundtrip_exact() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.txt");
-        let bytes = [b'a', 0xE9, 0xC0, 0xAF, 0xE4, 0xB8, b'\n'];
+        let bytes = [b'\r', b'a', 0xE9, 0xC0, 0xAF, 0xE4, 0xB8, b'\n', b'\r'];
         fs::write(&path, bytes).unwrap();
 
         let ReadOutcome::Loaded { doc, eol, .. } = read_raw(&path, 1 << 20).unwrap() else {
@@ -162,6 +182,49 @@ mod tests {
         assert_eq!(doc, Doc::from_bytes(&bytes));
         save_doc(&path, eol.unwrap_or(Eol::Lf), &doc).unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn lossy_lf_save_leaves_original_file_for_crlf_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.txt");
+        let bytes = b"\r\r\n\n";
+        fs::write(&path, bytes).unwrap();
+        let ReadOutcome::Loaded { doc, eol, .. } = read_raw(&path, 64).unwrap() else {
+            panic!("expected loaded file");
+        };
+        assert_eq!(eol, Some(Eol::Lf));
+        assert_eq!(doc, Doc::from_bytes(b"\r\n\n"));
+        let err = save_doc(&path, Eol::Lf, &doc).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        save_doc(&path, Eol::Crlf, &doc).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"\r\r\n\r\n");
+        let ReadOutcome::Loaded { doc: reopened, .. } = read_raw(&path, 64).unwrap() else {
+            panic!("expected loaded file");
+        };
+        assert_eq!(reopened, doc);
+    }
+
+    #[test]
+    fn lossy_lf_save_across_slices_does_not_create_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.txt");
+        let split = crate::core::MAX_SLICE_BYTES;
+        let mut bytes = vec![b'a'; split - 1];
+        bytes.extend_from_slice(b"\r\n");
+        let doc = Doc::from_bytes(&bytes);
+        let first = doc
+            .try_for_each_slice(0..bytes.len(), |chunk| {
+                core::ops::ControlFlow::Break(chunk.len())
+            })
+            .unwrap();
+        assert_eq!(first, core::ops::ControlFlow::Break(split));
+
+        let err = save_doc(&path, Eol::Lf, &doc).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!path.exists());
     }
 
     #[test]
