@@ -556,10 +556,7 @@ fn highlight_aligned_into(
 ) -> LexState {
     if let Some(prefix) = syntax.heading_prefix() {
         tokens.clear();
-        tokens.resize(
-            range.len(),
-            heading_style(doc, range, prefix.as_bytes()),
-        );
+        tokens.resize(range.len(), heading_style(doc, range, prefix.as_bytes()));
         return LexState::Normal;
     }
     let len = range.len();
@@ -1511,8 +1508,12 @@ mod tests {
             .expect("valid insert")
             .0;
 
-        let expected_long =
-            def.highlight_line_within_budget(&doc_multi, 0..long_line.len(), LexState::Normal, 4096);
+        let expected_long = def.highlight_line_within_budget(
+            &doc_multi,
+            0..long_line.len(),
+            LexState::Normal,
+            4096,
+        );
         let mut scratch = HighlightScratch::new();
         scratch = def.highlight_line_with_scratch(
             &doc_multi,
@@ -1526,8 +1527,12 @@ mod tests {
         assert!(cap_after_long >= long_line.len());
 
         let doc_short = Doc::from_bytes(short_line.as_bytes());
-        let expected_short =
-            def.highlight_line_within_budget(&doc_short, 0..short_line.len(), LexState::Normal, 4096);
+        let expected_short = def.highlight_line_within_budget(
+            &doc_short,
+            0..short_line.len(),
+            LexState::Normal,
+            4096,
+        );
         scratch = def.highlight_line_with_scratch(
             &doc_short,
             0..short_line.len(),

@@ -102,7 +102,12 @@ impl FilePath {
         if has_root {
             out.push('/');
         }
-        out.push_str(&segments.join("/"));
+        for (index, segment) in segments.into_iter().enumerate() {
+            if index != 0 {
+                out.push('/');
+            }
+            out.push_str(segment);
+        }
         Self(out)
     }
 

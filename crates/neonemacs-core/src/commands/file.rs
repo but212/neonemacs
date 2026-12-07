@@ -4,7 +4,7 @@
 use crate::commands::load::revert_now;
 use crate::editor::{Buffer, BufferId, Confirm, Editor};
 use crate::effect::{Effect, Effects, RecoveredFile, StatOutcome, StatTarget, WriteRequest};
-use crate::file::{DiskCheckpoint, DiskState, FilePath};
+use crate::file::{DiskState, FilePath};
 use crate::undo::Edit;
 use alloc::format;
 use alloc::string::String;
@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 /// Saves the current buffer. A file-backed buffer asks the shell for its disk state first
-/// (`StatDisk`); `disk_checked` then applies the external-change check (I-04).
+/// (`StatDisk`); `disk_inspected` then applies the external-change check (I-04).
 pub fn save_buffer(ed: Editor) -> (Editor, Option<Effect>) {
     let id = ed.window().buffer;
     match ed.buffer_by_id(id).backing().resolved_path().cloned() {
@@ -48,6 +48,11 @@ pub fn save_buffers_kill_emacs(ed: Editor) -> Editor {
 }
 
 /// Applies the inspection of a save destination (I-04).
+///
+/// An own-file save asks unless the inspection matches the recorded checkpoint or absence.
+/// A save-as to another path asks if that file exists. A failed inspection never writes.
+/// A regular save is canceled if the buffer no longer visits the checked path.
+#[must_use]
 pub(crate) fn disk_inspected(
     ed: Editor,
     target: StatTarget,
@@ -55,13 +60,14 @@ pub(crate) fn disk_inspected(
     outcome: StatOutcome,
     fx: Effects,
 ) -> (Editor, Effects) {
-    let checkpoint = match outcome {
-        StatOutcome::Missing => None,
-        StatOutcome::Present(checkpoint) => Some(checkpoint),
+    let id = target.id();
+    let Some(buffer) = ed.buffers().find_by_id(id) else {
+        return (ed, fx);
+    };
+    let inspected = match outcome {
+        StatOutcome::Missing => DiskState::Missing,
+        StatOutcome::Present(checkpoint) => DiskState::Known(checkpoint),
         StatOutcome::Failed(error) => {
-            if ed.buffers().find_by_id(target.id()).is_none() {
-                return (ed, fx);
-            }
             return (
                 ed.set_message(format!(
                     "Cannot check {} before saving: {error}",
@@ -71,34 +77,13 @@ pub(crate) fn disk_inspected(
             );
         }
     };
-    disk_checked(ed, target, path, checkpoint, fx)
-}
-
-/// Applies the disk state the shell found for `path` (I-04).
-///
-/// - A save asks unless the inspection matches a known checkpoint or recorded absence.
-/// - A `write-file` to another path asks when a file exists there.
-///
-/// A regular save is canceled if the buffer no longer visits the checked path.
-#[must_use]
-fn disk_checked(
-    ed: Editor,
-    target: StatTarget,
-    path: FilePath,
-    checkpoint: Option<DiskCheckpoint>,
-    fx: Effects,
-) -> (Editor, Effects) {
-    let id = target.id();
-    let Some(buffer) = ed.buffers().find_by_id(id) else {
-        return (ed, fx);
-    };
     let source = buffer.backing().resolved_path();
     let own = source == Some(&path);
     if matches!(target, StatTarget::SaveAs(_)) && !own {
         if let Some(message) = destination_conflict(&ed, id, &path) {
             return (ed.set_message(message), fx);
         }
-        if checkpoint.is_some() {
+        if matches!(inspected, DiskState::Known(_)) {
             let message = format!("File {} exists; overwrite? (y or n)", path.as_str());
             let ed = ed.confirm(Confirm::OverwriteFile { id, path }, message);
             return (ed, fx);
@@ -112,7 +97,7 @@ fn disk_checked(
             fx,
         );
     }
-    if buffer.backing().disk() == checkpoint.map_or(DiskState::Missing, DiskState::Known) {
+    if buffer.backing().disk() == inspected {
         ed.begin_write(WriteRequest::save(id, path), fx)
     } else {
         let ed = ed.confirm(
@@ -239,7 +224,7 @@ mod tests {
     use super::*;
     use crate::effect::ReadTarget;
     use crate::eol::Eol;
-    use crate::file::{Backing, ReadOutcome};
+    use crate::file::{Backing, DiskCheckpoint, ReadOutcome};
     use crate::test_support::{file_buffer, saved_bytes};
     use crate::{Doc, Event, Mode, step};
 
@@ -400,11 +385,11 @@ mod tests {
             .with_current_buffer(Buffer::mark_modified);
         let writer = ed.buffer().clone();
         let path = FilePath::resolve("", "g.txt");
-        let (ed, effects) = disk_checked(
+        let (ed, effects) = disk_inspected(
             ed,
             StatTarget::SaveAs(writer.id()),
             path.clone(),
-            None,
+            StatOutcome::Missing,
             Vec::new(),
         );
         let [Effect::WriteFile(request)] = effects.as_slice() else {
@@ -439,7 +424,7 @@ mod tests {
         let [Effect::StatDisk { target, path }] = fx.as_slice() else {
             panic!("expected StatDisk, got {fx:?}");
         };
-        let (ed, fx) = disk_checked(ed, *target, path.clone(), None, Vec::new());
+        let (ed, fx) = disk_inspected(ed, *target, path.clone(), StatOutcome::Missing, Vec::new());
         let [Effect::WriteFile(request)] = fx.as_slice() else {
             panic!("expected WriteFile, got {fx:?}");
         };
@@ -463,7 +448,13 @@ mod tests {
         let [Effect::StatDisk { target, path }] = fx.as_slice() else {
             panic!("expected StatDisk, got {fx:?}");
         };
-        let (ed, fx) = disk_checked(stat_ed, *target, path.clone(), None, Vec::new());
+        let (ed, fx) = disk_inspected(
+            stat_ed,
+            *target,
+            path.clone(),
+            StatOutcome::Missing,
+            Vec::new(),
+        );
         let [Effect::WriteFile(request)] = fx.as_slice() else {
             panic!("expected WriteFile, got {fx:?}");
         };
@@ -507,7 +498,13 @@ mod tests {
         let (ed, target, path) = stat_for_write(ed, "other.txt");
         assert_eq!(target, StatTarget::SaveAs(id));
 
-        let (ed, fx) = disk_checked(ed, target, path, Some(checkpoint(9)), Vec::new());
+        let (ed, fx) = disk_inspected(
+            ed,
+            target,
+            path,
+            StatOutcome::Present(checkpoint(9)),
+            Vec::new(),
+        );
         assert_eq!(fx, [] as [Effect; 0]);
         assert!(matches!(
             ed.mode(),
@@ -523,7 +520,7 @@ mod tests {
     fn write_file_to_missing_path_writes() {
         let ed = file_buffer(Editor::default(), b"abc", Eol::Lf);
         let (ed, target, path) = stat_for_write(ed, "other.txt");
-        let (_, fx) = disk_checked(ed, target, path, None, Vec::new());
+        let (_, fx) = disk_inspected(ed, target, path, StatOutcome::Missing, Vec::new());
         assert!(
             matches!(fx.as_slice(), [Effect::WriteFile(request)] if request.path().as_str() == "other.txt")
         );
@@ -594,7 +591,13 @@ mod tests {
                 disk: known(9),
             })
         });
-        let (ed, fx) = disk_checked(ed, target, path, Some(checkpoint(9)), Vec::new());
+        let (ed, fx) = disk_inspected(
+            ed,
+            target,
+            path,
+            StatOutcome::Present(checkpoint(9)),
+            Vec::new(),
+        );
         assert!(fx.is_empty());
         assert_eq!(ed.mode(), &Mode::normal());
     }
@@ -603,7 +606,13 @@ mod tests {
     fn confirming_old_binding_cannot_write_to_new_binding() {
         let ed = file_buffer(Editor::default(), b"abc", Eol::Lf);
         let (ed, target, path) = stat_for_write(ed, "f.txt");
-        let (ed, fx) = disk_checked(ed, target, path, Some(checkpoint(9)), Vec::new());
+        let (ed, fx) = disk_inspected(
+            ed,
+            target,
+            path,
+            StatOutcome::Present(checkpoint(9)),
+            Vec::new(),
+        );
         assert!(fx.is_empty());
         assert!(matches!(ed.mode(), Mode::Confirm { .. }));
         let ed = ed.with_current_buffer(|b| {
@@ -622,11 +631,23 @@ mod tests {
         let ed = opened_missing_file();
         let id = ed.buffer().id();
         let path = FilePath::resolve("", "f.txt");
-        let (ed, fx) = disk_checked(ed, StatTarget::Save(id), path.clone(), None, Vec::new());
+        let (ed, fx) = disk_inspected(
+            ed,
+            StatTarget::Save(id),
+            path.clone(),
+            StatOutcome::Missing,
+            Vec::new(),
+        );
         let [Effect::WriteFile(request)] = fx.as_slice() else {
             panic!("expected an initial write");
         };
-        let (ed, fx) = disk_checked(ed, StatTarget::SaveAs(id), path.clone(), None, Vec::new());
+        let (ed, fx) = disk_inspected(
+            ed,
+            StatTarget::SaveAs(id),
+            path.clone(),
+            StatOutcome::Missing,
+            Vec::new(),
+        );
         assert!(fx.is_empty());
 
         let (ed, _) = step(
@@ -636,7 +657,13 @@ mod tests {
                 result: Err("write failed".into()),
             },
         );
-        let (ed, fx) = disk_checked(ed, StatTarget::Save(id), path, None, Vec::new());
+        let (ed, fx) = disk_inspected(
+            ed,
+            StatTarget::Save(id),
+            path,
+            StatOutcome::Missing,
+            Vec::new(),
+        );
         let [Effect::WriteFile(retry)] = fx.as_slice() else {
             panic!("expected a retry after the failed write");
         };
@@ -659,15 +686,21 @@ mod tests {
         let old_path = FilePath::resolve("", "f.txt");
         let new_path = FilePath::resolve("", "other.txt");
         let revision = ed.buffer().write_revision();
-        let (ed, fx) = disk_checked(ed, StatTarget::Save(id), old_path, None, Vec::new());
+        let (ed, fx) = disk_inspected(
+            ed,
+            StatTarget::Save(id),
+            old_path,
+            StatOutcome::Missing,
+            Vec::new(),
+        );
         let [Effect::WriteFile(old_request)] = fx.as_slice() else {
             panic!("expected own-file write");
         };
-        let (ed, fx) = disk_checked(
+        let (ed, fx) = disk_inspected(
             ed,
             StatTarget::SaveAs(id),
             new_path.clone(),
-            None,
+            StatOutcome::Missing,
             Vec::new(),
         );
         let [Effect::WriteFile(new_request)] = fx.as_slice() else {
@@ -700,9 +733,23 @@ mod tests {
         };
         let ed = ed.kill_buffer_id(target.id());
         let new_buffer = ed.buffer().clone();
-        let (ed, fx) = disk_checked(ed, target, path, Some(checkpoint(3)), Vec::new());
-        assert!(fx.is_empty());
-        assert_eq!(ed.buffer(), &new_buffer);
+        for outcome in [
+            StatOutcome::Missing,
+            StatOutcome::Present(checkpoint(3)),
+            StatOutcome::Failed("permission denied".into()),
+        ] {
+            let (next, fx) = step(
+                ed.clone(),
+                Event::Disk {
+                    target,
+                    path: path.clone(),
+                    outcome,
+                },
+            );
+            assert!(fx.is_empty());
+            assert_eq!(next.buffer(), &new_buffer);
+            assert_eq!(next.message(), ed.message());
+        }
     }
 
     #[test]
@@ -824,18 +871,24 @@ mod tests {
         let (ed, target, path) = stat_for_write(ed, "f.txt");
 
         // Unchanged on disk: written without asking.
-        let (same, fx) = disk_checked(
+        let (same, fx) = disk_inspected(
             ed.clone(),
             target,
             path.clone(),
-            Some(checkpoint(3)),
+            StatOutcome::Present(checkpoint(3)),
             Vec::new(),
         );
         assert!(matches!(fx.as_slice(), [Effect::WriteFile(_)]));
         assert!(matches!(same.mode(), Mode::Normal { .. }));
 
         // Changed on disk: the external-change question, not the overwrite one.
-        let (changed, fx) = disk_checked(ed, target, path, Some(checkpoint(4)), Vec::new());
+        let (changed, fx) = disk_inspected(
+            ed,
+            target,
+            path,
+            StatOutcome::Present(checkpoint(4)),
+            Vec::new(),
+        );
         assert_eq!(fx, [] as [Effect; 0]);
         assert!(matches!(
             changed.mode(),
@@ -870,11 +923,11 @@ mod tests {
     fn save_of_missing_opened_file_asks_when_created_externally_and_writes_when_missing() {
         let ed = opened_missing_file();
         let id = ed.window().buffer;
-        let (asked, fx) = disk_checked(
+        let (asked, fx) = disk_inspected(
             ed.clone(),
             StatTarget::Save(id),
             FilePath::resolve("", "f.txt"),
-            Some(checkpoint(5)),
+            StatOutcome::Present(checkpoint(5)),
             Vec::new(),
         );
         assert_eq!(fx, [] as [Effect; 0]);
@@ -886,11 +939,11 @@ mod tests {
             }
         ));
 
-        let (_, fx) = disk_checked(
+        let (_, fx) = disk_inspected(
             ed,
             StatTarget::Save(id),
             FilePath::resolve("", "f.txt"),
-            None,
+            StatOutcome::Missing,
             Vec::new(),
         );
         assert!(matches!(fx.as_slice(), [Effect::WriteFile(_)]));

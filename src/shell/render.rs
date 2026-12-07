@@ -343,14 +343,7 @@ pub fn render_windows_with_scratch(
         if status_row < rows && area.x < cols {
             let max_w = area.w.min(cols - area.x);
             let start = status_row * cols + area.x;
-            write_status_text_into(
-                buf,
-                w.point,
-                point_col,
-                area.w,
-                m,
-                &mut scratch.status_buf,
-            );
+            write_status_text_into(buf, w.point, point_col, area.w, m, &mut scratch.status_buf);
             fit_into(grid, start, max_w, &scratch.status_buf, '-', m);
         }
         if i == ed.windows().selected() {
@@ -705,7 +698,10 @@ fn write_status_text_into(
     let eol = buf.eol().label();
 
     out.clear();
-    let _ = write!(out, "-{mark}-  {name}{view}  {eol}  {line}:{col}  {percent}%");
+    let _ = write!(
+        out,
+        "-{mark}-  {name}{view}  {eol}  {line}:{col}  {percent}%"
+    );
     // The modeline uses fixed-width control glyphs, not document tab stops.
     if out.chars().map(|c| m.char(c)).sum::<usize>() <= width {
         return;
