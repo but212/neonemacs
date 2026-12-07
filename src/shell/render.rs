@@ -2,13 +2,11 @@
 //! `scroll` lives in `neonemacs_core::render`; this module assembles styled cells into a
 //! reusable flat grid (`render_windows_into`).
 
-#[cfg(test)]
-use crate::core::render::windows_with_areas;
-use crate::core::render::{HUGE_FILE_SYNTAX_BYTES, Rect};
+use crate::core::render::Rect;
 use crate::core::width::{Metrics, column, pos_and_column, unit_width};
 use crate::core::{
-    Buffer, Doc, Editor, LexState, Mode, Prefix, SyntaxDef, TokenKind, Unit, Window,
-    highlight_line, highlight_line_with_state, line_at, unit_char,
+    Buffer, Doc, Editor, LexState, Mode, Prefix, SyntaxDef, TokenKind, Unit, Window, line_at,
+    unit_char,
 };
 
 /// Inline-first UTF-8 cell glyph storage (avoids heap allocation for ASCII/single chars,
@@ -240,7 +238,7 @@ pub(crate) fn frame(ed: &Editor, cols: usize, rows: usize) -> Frame {
         ed,
         cols,
         rows,
-        windows_with_areas(ed, cols, rows),
+        crate::core::render::windows_with_areas(ed, cols, rows),
         &mut cells,
     );
     Frame {
@@ -346,7 +344,7 @@ fn window_cells_into(
     point_col: usize,
 ) -> (usize, usize) {
     let text = buf.text();
-    let height = area.h.saturating_sub(1);
+    let height = area.text_height();
     let total = text.total_bytes();
     let total_lines = text.total_lines();
     let point = window.point.min(total);
@@ -367,13 +365,17 @@ fn window_cells_into(
         if target_row < grid_rows && area.x < grid_cols {
             let max_w = area.w.min(grid_cols - area.x);
             let row_start = target_row * grid_cols + area.x;
-            let start_state = syntax
-                .and_then(|def| buf.syntax_start_state(def, line))
-                .unwrap_or(LexState::Normal);
+            let line_syntax = syntax.and_then(|def| {
+                let state = if def.has_multiline_state() {
+                    buf.syntax_start_state(def, line)?
+                } else {
+                    LexState::Normal
+                };
+                Some((def, state))
+            });
             line_cells_into(
                 &mut grid[row_start..row_start + max_w],
-                syntax,
-                start_state,
+                line_syntax,
                 text,
                 start..end,
                 window.left_col,
@@ -388,6 +390,7 @@ fn window_cells_into(
 
 const SYNTAX_PREFIX_BUDGET: usize = 4096;
 const LINE_SCAN_BYTES: usize = 64 * 1024;
+const LINE_HIGHLIGHT_WORK_BUDGET: usize = 256 * 1024;
 const CELL_GLYPH_BYTES: usize = 8 * 1024;
 
 /// Attaches a zero-width mark to the last base glyph, skipping wide-glyph continuation cells.
@@ -402,11 +405,10 @@ fn append_combining_mark(cells: &mut [Cell], mark: char) {
 
 /// Writes cells of one line from `left` across `width` columns into `cells`.
 /// A line cut at the right edge or by the viewport scan limit shows `$` in the last column (A5).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 fn line_cells_into(
     cells: &mut [Cell],
-    syntax: Option<&SyntaxDef>,
-    start_state: LexState,
+    syntax: Option<(&SyntaxDef, LexState)>,
     text: &Doc,
     line: std::ops::Range<usize>,
     left: usize,
@@ -416,31 +418,20 @@ fn line_cells_into(
     let (start, end) = (line.start, line.end);
     let width = cells.len();
     let right = left + width;
-    let huge_file = text.total_bytes() >= HUGE_FILE_SYNTAX_BYTES;
     let long_line = end - start > SYNTAX_PREFIX_BUDGET;
-    let (mut pos, mut col) = if left > 0 && (huge_file || long_line) {
+    let (mut pos, mut col) = if left > 0 && long_line {
         pos_and_column(text, start, left - 1, metrics)
     } else {
         (start, 0)
     };
 
-    let heading_style = syntax.and_then(|def| {
-        let prefix = def.heading_prefix()?;
-        Some(if prefix.is_empty() {
-            TokenKind::Keyword
-        } else {
-            let probe_end = start.saturating_add(prefix.len()).min(end);
-            highlight_line(syntax, text, start..probe_end)
-                .first()
-                .copied()
-                .unwrap_or(TokenKind::Normal)
-        })
+    let heading_style = syntax.and_then(|(def, _)| {
+        def.heading_style_within_budget(text, start..end, LINE_HIGHLIGHT_WORK_BUDGET)
     });
-    let token_kinds = if let Some(def) = syntax
+    let token_kinds = if let Some((def, start_state)) = syntax
         && heading_style.is_none()
-        && (!huge_file || pos - start <= SYNTAX_PREFIX_BUDGET)
     {
-        let scan_end = if huge_file || long_line {
+        let scan_end = if long_line {
             let limit = text.floor_boundary(start.saturating_add(LINE_SCAN_BYTES).min(end));
             let (mut cap_end, mut scan_col) = (pos, col);
             while cap_end < limit && scan_col < right {
@@ -455,7 +446,12 @@ fn line_cells_into(
             Some(end)
         };
         scan_end.map_or_else(Vec::new, |end| {
-            highlight_line_with_state(syntax, text, start..end, start_state).0
+            def.highlight_line_within_budget(
+                text,
+                start..end,
+                start_state,
+                LINE_HIGHLIGHT_WORK_BUDGET,
+            )
         })
     } else {
         Vec::new()
@@ -658,12 +654,13 @@ mod tests {
     use crate::core::width::bytes_width;
     use crate::core::{
         Backing, Code, Config, DocBuilder, Eol, Key, MAX_SLICE_BYTES, Replace, Setting, Value,
-        parse_key, step,
+        highlight_line, parse_key, step,
     };
     use crate::shell::{RecoveryPolicy, lua, perform_all};
     use std::num::NonZeroU8;
 
     const M8: Metrics = Metrics::new(NonZeroU8::new(8).unwrap(), false);
+    const OLD_SYNTAX_THRESHOLD: usize = 100 << 20;
 
     fn set_mark(ed: Editor) -> Editor {
         let point = ed.window().point;
@@ -741,7 +738,6 @@ mod tests {
         line_cells_into(
             &mut cells,
             None,
-            LexState::Normal,
             &text,
             0..text.total_bytes(),
             left,
@@ -1099,8 +1095,7 @@ mod tests {
             let mut cells = vec![Cell::space(); 20];
             line_cells_into(
                 &mut cells,
-                Some(&def),
-                LexState::Normal,
+                Some((&def, LexState::Normal)),
                 &text,
                 0..text.total_bytes(),
                 left,
@@ -1143,12 +1138,11 @@ mod tests {
                 .unwrap();
         }
         let (text, _) = marks.replace(0, 0, b"a").unwrap();
-        assert!(text.total_bytes() >= HUGE_FILE_SYNTAX_BYTES);
+        assert!(text.total_bytes() >= OLD_SYNTAX_THRESHOLD);
         let mut cells = vec![Cell::space(); 20];
         line_cells_into(
             &mut cells,
-            Some(&def),
-            LexState::Normal,
+            Some((&def, LexState::Normal)),
             &text,
             0..text.total_bytes(),
             0,
@@ -1192,8 +1186,7 @@ mod tests {
                     let mut cells = vec![Cell::space(); 20];
                     line_cells_into(
                         &mut cells,
-                        Some(syntax),
-                        LexState::Normal,
+                        Some((syntax, LexState::Normal)),
                         &text,
                         0..text.total_bytes(),
                         left,
@@ -1235,8 +1228,7 @@ mod tests {
                 let mut cells = vec![Cell::space(); width];
                 line_cells_into(
                     &mut cells,
-                    Some(&def),
-                    LexState::Normal,
+                    Some((&def, LexState::Normal)),
                     &text,
                     0..input.len(),
                     0,
@@ -1272,8 +1264,7 @@ mod tests {
             let mut cells = vec![Cell::space(); 20];
             line_cells_into(
                 &mut cells,
-                Some(&def),
-                LexState::Normal,
+                Some((&def, LexState::Normal)),
                 &text,
                 0..text.total_bytes(),
                 0,
@@ -1285,6 +1276,38 @@ mod tests {
                 expected
             );
             assert!(cells[..19].iter().all(|c| c.style == expected));
+        }
+    }
+
+    #[test]
+    fn heading_prefix_at_the_work_limit_is_styled_but_a_longer_one_is_not() {
+        for (len, style) in [
+            (LINE_HIGHLIGHT_WORK_BUDGET, TokenKind::Keyword),
+            (LINE_HIGHLIGHT_WORK_BUDGET + 1, TokenKind::Normal),
+        ] {
+            let prefix = "#".repeat(len);
+            let doc = Doc::from_bytes(prefix.as_bytes());
+            let def = SyntaxDef::new(
+                "t",
+                vec!["t".to_owned()],
+                vec![],
+                None,
+                vec![],
+                vec![],
+                false,
+            )
+            .with_heading_prefix(Some(prefix));
+            let mut cells = vec![Cell::space(); 4];
+            line_cells_into(
+                &mut cells,
+                Some((&def, LexState::Normal)),
+                &doc,
+                0..len,
+                0,
+                M8,
+                &[],
+            );
+            assert_eq!((cells[0].glyph.as_str(), cells[0].style), ("#", style));
         }
     }
 
@@ -1306,8 +1329,7 @@ mod tests {
             let mut cells = vec![Cell::space(); 20];
             line_cells_into(
                 &mut cells,
-                Some(&def),
-                LexState::Normal,
+                Some((&def, LexState::Normal)),
                 &text,
                 0..text.total_bytes(),
                 0,
@@ -1341,8 +1363,7 @@ mod tests {
         let mut cells = vec![Cell::space(); 10];
         line_cells_into(
             &mut cells,
-            Some(&heading_def),
-            LexState::Normal,
+            Some((&heading_def, LexState::Normal)),
             &heading,
             0..heading.total_bytes(),
             4500,
@@ -1356,8 +1377,7 @@ mod tests {
         let mut cells = vec![Cell::space(); 10];
         line_cells_into(
             &mut cells,
-            Some(&heading_def),
-            LexState::Normal,
+            Some((&heading_def, LexState::Normal)),
             &non_heading,
             0..non_heading.total_bytes(),
             4500,
@@ -1379,8 +1399,7 @@ mod tests {
         let mut cells = vec![Cell::space(); 10];
         line_cells_into(
             &mut cells,
-            Some(&rust_def),
-            LexState::Normal,
+            Some((&rust_def, LexState::Normal)),
             &comment,
             0..comment.total_bytes(),
             4505,
@@ -1403,7 +1422,7 @@ mod tests {
                 .unwrap()
                 .0;
         }
-        assert!(huge.total_bytes() >= HUGE_FILE_SYNTAX_BYTES);
+        assert!(huge.total_bytes() >= OLD_SYNTAX_THRESHOLD);
         if prefix.is_empty() {
             huge
         } else {
@@ -1430,8 +1449,94 @@ mod tests {
         assert_eq!(&rows[..3], ["xxxxxxx$", "        ", "last    "]);
     }
 
+    fn multiline_viewport_editor(doc: Doc, first_visible: usize) -> Editor {
+        let def = SyntaxDef::new(
+            "demo",
+            vec!["demo".to_owned()],
+            vec![],
+            Some("//".to_owned()),
+            vec!["let".to_owned()],
+            vec![],
+            false,
+        )
+        .with_block_comment("/*", "*/", false)
+        .unwrap();
+        Editor::default()
+            .with_syntax_registry(|reg| reg.register(def))
+            .with_current_buffer(|b| b.set_name("test.demo").with_text(doc))
+            .move_point(first_visible)
+    }
+
     #[test]
-    fn huge_file_preserves_comment_context_or_omits_highlighting() {
+    fn crossing_the_old_file_size_threshold_preserves_multiline_styles() {
+        let prefix = b"/*\nlet x = 1;\n";
+        let huge = huge_doc_with_prefix(prefix);
+        let below = huge.slice(0..OLD_SYNTAX_THRESHOLD - 1).unwrap();
+        let at = huge.slice(0..OLD_SYNTAX_THRESHOLD).unwrap();
+        let small_view = drawn(multiline_viewport_editor(below, 3), 20, 3);
+        let large_view = drawn(multiline_viewport_editor(at, 3), 20, 3);
+        assert_eq!(small_view.row(0)[0].style, TokenKind::Comment);
+        assert_eq!(large_view.row(0), small_view.row(0));
+    }
+
+    #[test]
+    fn long_preceding_line_resumes_without_guessing_its_state() {
+        for (prefix, style) in [("// ", TokenKind::Keyword), ("/*", TokenKind::Comment)] {
+            let preceding = format!("{prefix}{}\n", "x".repeat(512 * 1024));
+            let doc = Doc::from_bytes(format!("{preceding}let x = 1;").as_bytes());
+            let (mut ed, _) =
+                scroll_with_areas(multiline_viewport_editor(doc, preceding.len()), 20, 3);
+            let view = frame(&ed, 20, 3);
+            assert_eq!(view.row(0)[0].glyph, "l");
+            if style == TokenKind::Comment {
+                assert_eq!(view.row(0)[0].style, TokenKind::Normal);
+            }
+            for _ in 0..6 {
+                (ed, _) = scroll_with_areas(ed, 20, 3);
+            }
+            assert_eq!(frame(&ed, 20, 3).row(0)[0].style, style);
+        }
+    }
+
+    #[test]
+    fn visible_line_omits_tokens_when_delimiter_work_exceeds_budget() {
+        let left = SYNTAX_PREFIX_BUDGET + 2048;
+        let line = format!("{}let x = 1;", "!".repeat(left));
+        for (open, style) in [
+            ("/*".to_owned(), TokenKind::Keyword),
+            (format!("{}?", "!".repeat(1024)), TokenKind::Normal),
+        ] {
+            let def = SyntaxDef::new(
+                "demo",
+                vec!["demo".to_owned()],
+                vec![],
+                None,
+                vec!["let".to_owned()],
+                vec![],
+                false,
+            )
+            .with_block_comment(open, "*/", false)
+            .unwrap();
+            let ed = Editor::default()
+                .with_syntax_registry(|reg| reg.register(def))
+                .with_current_buffer(|b| {
+                    b.set_name("test.demo")
+                        .with_text(Doc::from_bytes(line.as_bytes()))
+                })
+                .move_point(left)
+                .with_window(|w| Window {
+                    left_col: left,
+                    ..w
+                });
+            let view = drawn(ed, 20, 3);
+            assert_eq!(view.row(0)[0].glyph, "l");
+            assert_eq!(view.cursor, (0, 0));
+            assert_eq!(view.row(0)[0].style, style);
+        }
+    }
+
+    #[test]
+    fn comment_preview_uses_the_same_line_budget_in_a_large_document() {
         let rust_def = SyntaxDef::new(
             "rust",
             vec!["rs".to_owned()],
@@ -1441,38 +1546,30 @@ mod tests {
             vec![],
             false,
         );
-        let line = b"// let x = 1;\n";
-        let huge = huge_doc_with_prefix(line);
-        let m = M8;
-        let mut cells = vec![Cell::space(); 10];
-        line_cells_into(
-            &mut cells,
-            Some(&rust_def),
-            LexState::Normal,
-            &huge,
-            0..line.len() - 1,
-            3,
-            m,
-            &[],
-        );
-        assert_eq!(cells[0].style, TokenKind::Comment);
-
-        let padding = " ".repeat(SYNTAX_PREFIX_BUDGET + 1);
-        let line = format!("// {padding}let x = 1;\n");
-        let huge = huge_doc_with_prefix(line.as_bytes());
-        let mut cells = vec![Cell::space(); 10];
-        line_cells_into(
-            &mut cells,
-            Some(&rust_def),
-            LexState::Normal,
-            &huge,
-            0..line.len() - 1,
-            3 + padding.len(),
-            m,
-            &[],
-        );
-        assert_eq!(cells[0].glyph, "l");
-        assert_eq!(cells[0].style, TokenKind::Normal);
+        for (padding, style) in [
+            (0, TokenKind::Comment),
+            (SYNTAX_PREFIX_BUDGET + 2, TokenKind::Comment),
+            (LINE_SCAN_BYTES, TokenKind::Normal),
+        ] {
+            let line = format!("// {}let x = 1;\n", " ".repeat(padding));
+            for doc in [
+                Doc::from_bytes(line.as_bytes()),
+                huge_doc_with_prefix(line.as_bytes()),
+            ] {
+                let mut cells = vec![Cell::space(); 10];
+                line_cells_into(
+                    &mut cells,
+                    Some((&rust_def, LexState::Normal)),
+                    &doc,
+                    0..line.len() - 1,
+                    3 + padding,
+                    M8,
+                    &[],
+                );
+                assert_eq!(cells[0].glyph, "l");
+                assert_eq!(cells[0].style, style);
+            }
+        }
     }
 
     #[test]
@@ -1494,8 +1591,7 @@ mod tests {
         let mut cells = vec![Cell::space(); 10];
         line_cells_into(
             &mut cells,
-            Some(&heading_def),
-            LexState::Normal,
+            Some((&heading_def, LexState::Normal)),
             &non_heading,
             0..non_heading_line.len() - 1,
             4,
@@ -1509,8 +1605,7 @@ mod tests {
         let mut cells = vec![Cell::space(); 10];
         line_cells_into(
             &mut cells,
-            Some(&heading_def),
-            LexState::Normal,
+            Some((&heading_def, LexState::Normal)),
             &heading,
             0..heading_line.len() - 1,
             2,
@@ -1536,8 +1631,7 @@ mod tests {
         let mut cells = vec![Cell::space(); 80];
         line_cells_into(
             &mut cells,
-            Some(&rust_def),
-            LexState::Normal,
+            Some((&rust_def, LexState::Normal)),
             &huge,
             0..huge.total_bytes(),
             0,
@@ -1638,7 +1732,6 @@ mod tests {
         line_cells_into(
             &mut full,
             None,
-            LexState::Normal,
             &text,
             0..text.total_bytes(),
             0,
@@ -1658,7 +1751,6 @@ mod tests {
         line_cells_into(
             &mut clipped,
             None,
-            LexState::Normal,
             &text,
             0..text.total_bytes(),
             4,
@@ -1681,7 +1773,6 @@ mod tests {
         line_cells_into(
             &mut clipped_both,
             None,
-            LexState::Normal,
             &text,
             0..text.total_bytes(),
             2,

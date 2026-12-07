@@ -598,11 +598,19 @@ impl WeaveTree {
 
     #[must_use]
     pub fn byte_at(&self, offset: usize) -> Option<u8> {
+        let (start, bytes) = self.byte_slice_at(offset)?;
+        Some(bytes[offset - start])
+    }
+
+    /// Borrows the storage slice containing a raw byte offset, with its document start.
+    /// Returns `None` at or beyond EOF. The offset need not be a unit boundary.
+    #[must_use]
+    pub fn byte_slice_at(&self, offset: usize) -> Option<(usize, &[u8])> {
         if offset >= self.total_bytes() {
             return None;
         }
-        let (slice, slice_start) = self.locate_slice(offset);
-        Some(slice[offset - slice_start])
+        let (bytes, start) = self.locate_slice(offset);
+        Some((start, bytes))
     }
 
     #[must_use]

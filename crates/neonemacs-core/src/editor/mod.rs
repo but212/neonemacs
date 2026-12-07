@@ -4,7 +4,7 @@
 //! flag (I-06), records undo (§7), and moves every anchor to a boundary (I-01).
 //! Every transition takes the editor by value and returns the new one.
 
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -93,6 +93,8 @@ struct PendingRecovery {
 pub struct Editor {
     buffers: BufferPool,
     windows: WindowManager,
+    // Last buffer to get first use of the shared syntax budget.
+    syntax_warm_cursor: Option<BufferId>,
     kill_ring: KillRing,
     mode: Mode,
     /// Kind of the command that just ran. The running command sets it.
@@ -127,6 +129,7 @@ impl Editor {
         Self {
             buffers: BufferPool::new(config.default_eol()),
             windows: WindowManager::new(initial_window),
+            syntax_warm_cursor: None,
             kill_ring: KillRing::new(),
             mode: Mode::normal(),
             last: LastCommand::Other,
@@ -695,16 +698,53 @@ impl Editor {
         self.snap_window_anchors(id, true)
     }
 
-    /// Warms the syntax cache without changing text or revisiting window anchors.
-    pub(crate) fn ensure_syntax_cache(
+    /// Warms visible buffers under a shared budget, rotating which buffer starts each pass.
+    pub(crate) fn warm_syntax_caches(
         mut self,
-        id: BufferId,
-        def: &SyntaxDef,
-        through: usize,
+        requests: BTreeMap<BufferId, (SyntaxDef, Vec<core::ops::Range<usize>>)>,
+        mut budget: usize,
     ) -> Self {
-        self.buffers = self
-            .buffers
-            .update_trusted(id, |b| b.ensure_syntax_cache(def, through));
+        // Requests arrive in BufferId order; the pending subset only needs ordered iteration.
+        let mut pending_requests = Vec::new();
+        for (id, (def, mut ranges)) in requests {
+            ranges.sort_unstable_by_key(|range| range.start);
+            ranges.dedup_by(|right, left| {
+                if right.start > left.end {
+                    return false;
+                }
+                left.end = left.end.max(right.end);
+                true
+            });
+            let mut missing = None;
+            self.buffers = self.buffers.update_trusted(id, |buf| {
+                let (buf, first_missing) = buf.prepare_syntax_viewport(&def, &ranges);
+                missing = first_missing;
+                buf
+            });
+            if let Some(missing) = missing {
+                pending_requests.push((id, def, ranges, missing));
+            }
+        }
+        let start = self.syntax_warm_cursor.map_or(0, |cursor| {
+            pending_requests.partition_point(|(id, ..)| *id <= cursor)
+        });
+        let (before, after) = pending_requests.split_at(start);
+        let mut pending = after.iter().chain(before);
+        let Some(first) = pending.next() else {
+            return self;
+        };
+        // Remember the first request, not the last: residual work must not reset the rotation.
+        self.syntax_warm_cursor = Some(first.0);
+        for (id, def, ranges, missing) in core::iter::once(first).chain(pending) {
+            if budget == 0 {
+                break;
+            }
+            self.buffers = self.buffers.update_trusted(*id, |buf| {
+                let (buf, left) = buf.extend_syntax_viewport(def, ranges, missing.clone(), budget);
+                budget = left;
+                buf
+            });
+        }
         self
     }
 

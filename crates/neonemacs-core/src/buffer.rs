@@ -2,13 +2,16 @@
 //! Enforces I-08: at least one buffer exists at all times.
 
 use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use weave_tree::DocError;
+use core::ops::{ControlFlow, Range};
+use weave_tree::{DocError, MAX_SLICE_BYTES};
 
 use crate::eol::Eol;
 use crate::file::{Backing, DiskCheckpoint, DiskState};
+use crate::syntax::line_state::LineStateScan;
 use crate::syntax::{LexState, SyntaxDef, highlight_line_with_state};
 use crate::undo::{Edit, RecordedEdit, UndoLog};
 use crate::{Doc, Replace, line_at};
@@ -65,10 +68,157 @@ impl Mark {
     }
 }
 
+// Preserve a small contiguous prefix for cheap nearby seeks and the slice accessor.
+const RENDER_SYNTAX_PREFIX_LINES: usize = 4096;
+const SYNTAX_LINE_OVERHEAD: usize = 64;
+const SYNTAX_LINE_LOOKAHEAD: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyntaxFrontier {
+    next_line: usize,
+    state: LexState,
+    // A checkpoint can survive pruning even when there is no budget to seek to it yet.
+    position: Option<SyntaxLinePosition>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyntaxLinePosition {
+    start: usize,
+    pending: Option<(usize, LineStateScan)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SyntaxCache {
     syntax: SyntaxDef,
     line_ends: Vec<LexState>,
+    visible_ends: BTreeMap<usize, LexState>,
+    frontier: Option<SyntaxFrontier>,
+}
+
+impl SyntaxCache {
+    fn new(syntax: &SyntaxDef) -> Self {
+        Self {
+            syntax: syntax.clone(),
+            line_ends: Vec::new(),
+            visible_ends: BTreeMap::new(),
+            frontier: None,
+        }
+    }
+
+    fn select_frontier_before(&mut self, first_missing: usize) {
+        let prefix = self.line_ends.len();
+        let (next_line, state) = self
+            .visible_ends
+            .range(prefix..first_missing)
+            .next_back()
+            .map_or_else(
+                || (prefix, self.line_ends.last().copied().unwrap_or_default()),
+                |(&line, &state)| (line + 1, state),
+            );
+        if !self
+            .frontier
+            .is_some_and(|f| (next_line..=first_missing).contains(&f.next_line))
+        {
+            self.frontier = Some(SyntaxFrontier::checkpoint(next_line, state));
+        }
+    }
+}
+
+fn seek_syntax_line(text: &Doc, line: usize, remaining: &mut usize) -> Option<usize> {
+    if line != 0 {
+        // Tree summaries skip earlier slices; finding the newline can scan one whole slice.
+        *remaining = remaining.checked_sub(MAX_SLICE_BYTES)?;
+    }
+    Some(text.line_to_offset(line).expect("requested line exists"))
+}
+
+fn next_syntax_line(text: &Doc, line: usize, start: usize, remaining: &mut usize) -> Option<usize> {
+    // The per-line charge covers finding the newline itself, even for an empty line.
+    let lookahead = (remaining.checked_sub(SYNTAX_LINE_OVERHEAD)? + 1).min(SYNTAX_LINE_LOOKAHEAD);
+    let limit = text.floor_boundary(start.saturating_add(lookahead));
+    let mut offset = start;
+    let found = text
+        .try_for_each_slice(start..limit, |chunk| {
+            if let Some(newline) = memchr::memchr(b'\n', chunk) {
+                return ControlFlow::Break(offset + newline);
+            }
+            offset += chunk.len();
+            ControlFlow::Continue(())
+        })
+        .expect("probe is aligned to unit boundaries");
+    if let ControlFlow::Break(newline) = found {
+        *remaining -= newline - start;
+        return Some(newline + 1);
+    }
+    *remaining -= limit - start;
+    // Skip long lines with the index rather than walking their full byte ranges.
+    if *remaining < MAX_SLICE_BYTES + SYNTAX_LINE_OVERHEAD {
+        return None;
+    }
+    seek_syntax_line(text, line + 1, remaining)
+}
+
+impl SyntaxFrontier {
+    const fn checkpoint(next_line: usize, state: LexState) -> Self {
+        Self {
+            next_line,
+            state,
+            position: None,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        text: &Doc,
+        syntax: &SyntaxDef,
+        remaining: &mut usize,
+    ) -> Option<LexState> {
+        let position = match &mut self.position {
+            Some(position) => position,
+            None => self.position.insert(SyntaxLinePosition {
+                start: seek_syntax_line(text, self.next_line, remaining)?,
+                pending: None,
+            }),
+        };
+        let start = position.start;
+        let (next, state) = if let Some((next, scan)) = &mut position.pending {
+            (
+                *next,
+                scan.advance(text, syntax, start, *next - 1, remaining)?,
+            )
+        } else {
+            let next = next_syntax_line(text, self.next_line, start, remaining)?;
+            let range = start..next - 1;
+            let cost = syntax
+                .tokenization_cost(range.len())
+                .max(SYNTAX_LINE_OVERHEAD);
+            let state = if cost <= *remaining {
+                *remaining -= cost;
+                highlight_line_with_state(Some(syntax), text, range, self.state).1
+            } else {
+                *remaining -= SYNTAX_LINE_OVERHEAD;
+                position
+                    .pending
+                    .insert((next, LineStateScan::new(start, self.state)))
+                    .1
+                    .advance(text, syntax, start, next - 1, remaining)?
+            };
+            (next, state)
+        };
+        *position = SyntaxLinePosition {
+            start: next,
+            pending: None,
+        };
+        self.next_line += 1;
+        self.state = state;
+        Some(state)
+    }
+}
+
+fn covers_line(ranges: &[Range<usize>], line: usize) -> bool {
+    ranges
+        .get(ranges.partition_point(|range| range.end <= line))
+        .is_some_and(|range| range.start <= line)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,11 +410,19 @@ impl Buffer {
     pub fn syntax_start_state(&self, syntax: &SyntaxDef, line: usize) -> Option<LexState> {
         match line.checked_sub(1) {
             None => Some(LexState::Normal),
-            Some(previous) => self.syntax_line_ends(syntax).get(previous).copied(),
+            Some(previous) => {
+                let cache = self.syntax_cache.as_ref().filter(|c| &c.syntax == syntax)?;
+                cache
+                    .line_ends
+                    .get(previous)
+                    .or_else(|| cache.visible_ends.get(&previous))
+                    .copied()
+            }
         }
     }
 
-    /// Cached end-of-line states for this definition, starting at line zero.
+    /// The contiguous cached prefix for this definition, starting at line zero.
+    /// Use `syntax_start_state` to also query states retained for the viewport.
     #[must_use]
     pub fn syntax_line_ends(&self, syntax: &SyntaxDef) -> &[LexState] {
         self.syntax_cache
@@ -273,45 +431,104 @@ impl Buffer {
             .map_or(&[], |cache| cache.line_ends.as_slice())
     }
 
-    #[must_use]
-    pub fn ensure_syntax_cache(mut self, syntax: &SyntaxDef, through_line: usize) -> Self {
-        let total_lines = self.text.total_lines();
-        let target = through_line.min(total_lines);
+    fn discard_mismatched_syntax(&mut self, syntax: &SyntaxDef) {
         if self
             .syntax_cache
             .as_ref()
-            .is_some_and(|cache| &cache.syntax != syntax)
+            .is_some_and(|c| &c.syntax != syntax)
         {
             self.syntax_cache = None;
         }
+    }
+
+    /// Explicitly fills the contiguous prefix, without the renderer's storage or work limits.
+    #[must_use]
+    pub fn ensure_syntax_cache(mut self, syntax: &SyntaxDef, through_line: usize) -> Self {
+        self.discard_mismatched_syntax(syntax);
+        let total_lines = self.text.total_lines();
+        let target = through_line.min(total_lines);
         if target == 0 {
             return self;
         }
-        let cache = self.syntax_cache.get_or_insert_with(|| SyntaxCache {
-            syntax: syntax.clone(),
-            line_ends: Vec::new(),
-        });
+        let cache = self
+            .syntax_cache
+            .get_or_insert_with(|| SyntaxCache::new(syntax));
         let start_line = cache.line_ends.len();
         if start_line >= target {
             return self;
         }
-        let mut state = cache.line_ends.last().copied().unwrap_or(LexState::Normal);
+        let mut state = cache.line_ends.last().copied().unwrap_or_default();
         let total = self.text.total_bytes();
         let mut start = self.text.line_to_offset(start_line).unwrap_or(total);
         for line in start_line..target {
-            let next = if line + 1 < total_lines {
-                self.text.line_to_offset(line + 1).ok()
-            } else {
-                None
-            };
-            let end = next.map_or(total, |offset| offset.saturating_sub(1));
-            let (_, next_state) =
-                highlight_line_with_state(Some(syntax), &self.text, start..end, state);
-            cache.line_ends.push(next_state);
-            state = next_state;
+            let next = self.text.line_to_offset(line + 1).ok();
+            let end = next.map_or(total, |offset| offset - 1);
+            state = highlight_line_with_state(Some(syntax), &self.text, start..end, state).1;
+            cache.line_ends.push(state);
             start = next.unwrap_or(total);
         }
+        cache.visible_ends.retain(|&line, _| line >= target);
         self
+    }
+
+    /// Select a checkpoint before pruning sparse entries, and scan only through the last miss.
+    pub(crate) fn prepare_syntax_viewport(
+        mut self,
+        syntax: &SyntaxDef,
+        ranges: &[Range<usize>],
+    ) -> (Self, Option<Range<usize>>) {
+        self.discard_mismatched_syntax(syntax);
+        let missing = if let Some(cache) = &mut self.syntax_cache {
+            let prefix = cache.line_ends.len();
+            let mut misses = ranges.iter().flat_map(|range| {
+                (range.start.max(prefix)..range.end)
+                    .filter(|line| !cache.visible_ends.contains_key(line))
+            });
+            let missing = misses
+                .next()
+                .map(|first| first..misses.next_back().unwrap_or(first) + 1);
+            if let Some(missing) = &missing {
+                cache.select_frontier_before(missing.start);
+            }
+            cache
+                .visible_ends
+                .retain(|&line, _| covers_line(ranges, line));
+            missing
+        } else {
+            ranges
+                .first()
+                .zip(ranges.last())
+                .map(|(first, last)| first.start..last.end)
+        };
+        (self, missing)
+    }
+
+    pub(crate) fn extend_syntax_viewport(
+        mut self,
+        syntax: &SyntaxDef,
+        ranges: &[Range<usize>],
+        missing: Range<usize>,
+        mut budget: usize,
+    ) -> (Self, usize) {
+        let cache = self
+            .syntax_cache
+            .get_or_insert_with(|| SyntaxCache::new(syntax));
+        let mut frontier = cache
+            .frontier
+            .unwrap_or_else(|| SyntaxFrontier::checkpoint(0, LexState::Normal));
+        while frontier.next_line < missing.end {
+            let line = frontier.next_line;
+            let Some(state) = frontier.advance(&self.text, syntax, &mut budget) else {
+                break;
+            };
+            if line == cache.line_ends.len() && line < RENDER_SYNTAX_PREFIX_LINES {
+                cache.line_ends.push(state);
+            } else if covers_line(ranges, line) {
+                cache.visible_ends.insert(line, state);
+            }
+        }
+        cache.frontier = Some(frontier);
+        (self, budget)
     }
 
     #[must_use]
@@ -435,6 +652,22 @@ impl Buffer {
         if let (Some(off), Some(cache)) = (edit_offset, &mut self.syntax_cache) {
             let line = line_at(&self.text, off.min(self.text.total_bytes()));
             cache.line_ends.truncate(line);
+            if cache
+                .visible_ends
+                .last_key_value()
+                .is_some_and(|(&last, _)| last >= line)
+            {
+                cache.visible_ends.retain(|&end_line, _| end_line < line);
+            }
+            if let Some(frontier) = &mut cache.frontier {
+                if line < frontier.next_line {
+                    cache.frontier = None;
+                } else if line == frontier.next_line
+                    && let Some(position) = &mut frontier.position
+                {
+                    position.pending = None;
+                }
+            }
         }
         let clean_epoch = (!self.modified).then_some(self.epoch);
         self.modified = true;
@@ -670,6 +903,161 @@ mod tests {
         assert!(b.syntax_line_ends(&plain).is_empty());
         let b = b.ensure_syntax_cache(&plain, 1);
         assert_eq!(b.syntax_line_ends(&plain), &[LexState::Normal]);
+    }
+
+    #[test]
+    fn syntax_warming_budgets_forward_probes_and_indexed_seeks() {
+        let syntax = SyntaxDef::new(
+            "test",
+            [String::from("test")].into(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+        )
+        .with_raw_strings(true);
+        for (mut bytes, line, budget, expected) in [
+            (
+                alloc::vec![b'\n'; MAX_SLICE_BYTES],
+                4096,
+                4096 * SYNTAX_LINE_OVERHEAD,
+                (Some(LexState::Normal), 0),
+            ),
+            (
+                alloc::vec![b'x'; SYNTAX_LINE_LOOKAHEAD],
+                1,
+                4096,
+                (None, 4096 - SYNTAX_LINE_LOOKAHEAD),
+            ),
+        ] {
+            bytes.push(b'\n');
+            let b = Buffer::new(
+                BufferId(0),
+                "notes.test",
+                Doc::from_bytes(&bytes),
+                Backing::None,
+            );
+            let range = 0..line;
+            let ranges = core::slice::from_ref(&range);
+            let (b, missing) = b.prepare_syntax_viewport(&syntax, ranges);
+            let (b, remaining) =
+                b.extend_syntax_viewport(&syntax, ranges, missing.unwrap(), budget);
+            assert_eq!((b.syntax_start_state(&syntax, line), remaining), expected);
+            if expected.0.is_none() {
+                let (b, missing) = b.prepare_syntax_viewport(&syntax, ranges);
+                let (b, remaining) = b.extend_syntax_viewport(
+                    &syntax,
+                    ranges,
+                    missing.unwrap(),
+                    MAX_SLICE_BYTES + budget,
+                );
+                assert_eq!(b.syntax_start_state(&syntax, line), Some(LexState::Normal));
+                assert_eq!(remaining, budget - 2 * SYNTAX_LINE_LOOKAHEAD);
+            }
+        }
+    }
+
+    #[test]
+    fn syntax_checkpoint_survives_a_pass_with_no_budget() {
+        let syntax = SyntaxDef::new(
+            "test",
+            [String::from("test")].into(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+        )
+        .with_block_comment("/*", "*/", false)
+        .unwrap();
+        let near = RENDER_SYNTAX_PREFIX_LINES + 10;
+        let far = near + 10;
+        let b = Buffer::new(
+            BufferId(0),
+            "notes.test",
+            Doc::from_bytes(&alloc::vec![b'\n'; far + 1]),
+            Backing::None,
+        )
+        .ensure_syntax_cache(&syntax, RENDER_SYNTAX_PREFIX_LINES);
+        let ranges = [near..near + 1, far..far + 1];
+        let (b, missing) = b.prepare_syntax_viewport(&syntax, &ranges);
+        let (b, _) =
+            b.extend_syntax_viewport(&syntax, &ranges, missing.unwrap(), MAX_SLICE_BYTES + 2048);
+        assert_eq!(
+            b.syntax_start_state(&syntax, near + 1),
+            Some(LexState::Normal)
+        );
+        assert_eq!(
+            b.syntax_start_state(&syntax, far + 1),
+            Some(LexState::Normal)
+        );
+
+        let ranges = [near + 1..near + 2, far..far + 1];
+        let (b, _) = b.prepare_syntax_viewport(&syntax, &ranges);
+        // The scheduler skipped warming this buffer; the old viewport entries are gone.
+        assert_eq!(b.syntax_start_state(&syntax, near + 1), None);
+        let (b, missing) = b.prepare_syntax_viewport(&syntax, &ranges);
+        let (b, _) = b.extend_syntax_viewport(
+            &syntax,
+            &ranges,
+            missing.unwrap(),
+            MAX_SLICE_BYTES + SYNTAX_LINE_OVERHEAD,
+        );
+        assert_eq!(
+            b.syntax_start_state(&syntax, near + 2),
+            Some(LexState::Normal)
+        );
+    }
+
+    #[test]
+    fn syntax_warming_does_not_spend_budget_past_the_last_missing_end() {
+        let syntax = SyntaxDef::new(
+            "test",
+            [String::from("test")].into(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+        )
+        .with_block_comment("/*", "*/", false)
+        .unwrap();
+        let near = RENDER_SYNTAX_PREFIX_LINES;
+        let far = near + 8;
+        let b = Buffer::new(
+            BufferId(0),
+            "notes.test",
+            Doc::from_bytes(&alloc::vec![b'\n'; far + 1]),
+            Backing::None,
+        )
+        .ensure_syntax_cache(&syntax, near);
+        let distant = far..far + 1;
+        let (b, missing) = b.prepare_syntax_viewport(&syntax, core::slice::from_ref(&distant));
+        let (b, _) = b.extend_syntax_viewport(
+            &syntax,
+            core::slice::from_ref(&distant),
+            missing.unwrap(),
+            MAX_SLICE_BYTES + 1024,
+        );
+        assert_eq!(
+            b.syntax_start_state(&syntax, far + 1),
+            Some(LexState::Normal)
+        );
+
+        let viewports = [near..near + 1, distant];
+        let (b, missing) = b.prepare_syntax_viewport(&syntax, &viewports);
+        let (b, left) =
+            b.extend_syntax_viewport(&syntax, &viewports, missing.unwrap(), MAX_SLICE_BYTES + 128);
+        assert_eq!(
+            b.syntax_start_state(&syntax, near + 1),
+            Some(LexState::Normal)
+        );
+        assert_eq!(
+            b.syntax_start_state(&syntax, far + 1),
+            Some(LexState::Normal)
+        );
+        assert!(left > 0, "the next buffer should still have some budget");
     }
 
     #[test]

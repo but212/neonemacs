@@ -211,6 +211,8 @@ impl WeaveTree {
 
     /// 원시 바이트·총량·경계 질의
     pub fn byte_at(&self, offset: usize) -> Option<u8>;
+    /// 원시 오프셋을 포함하는 저장 슬라이스의 시작 위치와 빌린 바이트; EOF 이상은 None.
+    pub fn byte_slice_at(&self, offset: usize) -> Option<(usize, &[u8])>;
     pub fn total_bytes(&self) -> usize;
     pub fn is_boundary(&self, offset: usize) -> bool;
 }

@@ -7,6 +7,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
+pub(crate) mod line_state;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TokenKind {
     #[default]
@@ -58,6 +60,7 @@ struct SyntaxData {
     block_comment: Option<BlockComment>,
     keywords: Vec<String>,
     types: Vec<String>,
+    max_word_bytes: usize,
     case_insensitive: bool,
     /// A line starting with this prefix is a heading, drawn whole as a keyword. A definition with
     /// a heading prefix does no other highlighting (I-49).
@@ -100,6 +103,12 @@ impl SyntaxDef {
         keywords.dedup();
         types.sort_unstable();
         types.dedup();
+        let max_word_bytes = keywords
+            .iter()
+            .chain(&types)
+            .map(String::len)
+            .max()
+            .unwrap_or(0);
 
         Self {
             data: Arc::new(SyntaxData {
@@ -110,6 +119,7 @@ impl SyntaxDef {
                 block_comment: None,
                 keywords,
                 types,
+                max_word_bytes,
                 case_insensitive,
                 heading_prefix: None,
             }),
@@ -128,9 +138,92 @@ impl SyntaxDef {
         self.data.line_comment.as_deref()
     }
 
-    pub(crate) fn has_multiline_state(&self) -> bool {
+    /// Whether a line's highlighting can depend on preceding lines.
+    #[must_use]
+    pub fn has_multiline_state(&self) -> bool {
         self.data.heading_prefix.is_none()
             && (self.data.block_comment.is_some() || self.raw_strings)
+    }
+
+    /// Charge the non-resumable lexer for input bytes, delimiter probes, and word lookups.
+    pub(crate) fn tokenization_cost(&self, len: usize) -> usize {
+        if self.heading_prefix().is_some() {
+            return len;
+        }
+        // A delimiter longer than the line fails the length check without comparing bytes.
+        let fitting_len = |d| if d <= len { d } else { 0 };
+        // A fitting delimiter can only be compared where enough bytes remain.
+        let probe_work = |d: usize| d.saturating_mul((len - d).saturating_add(1));
+        let line_comment = fitting_len(self.line_comment().map_or(0, str::len));
+        let comparisons =
+            self.data
+                .block_comment
+                .as_ref()
+                .map_or(probe_work(line_comment), |rule| {
+                    let open = fitting_len(rule.open.len());
+                    let close = fitting_len(rule.close.len());
+                    let by_delimiter = probe_work(open)
+                        .saturating_add(probe_work(close))
+                        .saturating_add(probe_work(line_comment));
+                    // At each position only the normal or the inside-block probes can run.
+                    let normal = open.saturating_add(line_comment);
+                    let inside = close.saturating_add(if rule.nested { open } else { 0 });
+                    by_delimiter.min(len.saturating_mul(normal.max(inside)))
+                });
+        // Binary search uses at most ceil(log2(count)) + 1 comparisons for a nonempty list.
+        // Each comparison examines at most the identifier's bytes, and identifiers don't overlap.
+        let search_steps = |count: usize| {
+            let depth = usize::BITS - count.saturating_sub(1).leading_zeros();
+            depth as usize + usize::from(count != 0)
+        };
+        let word_work = len.saturating_mul(
+            search_steps(self.data.keywords.len()) + search_steps(self.data.types.len()),
+        );
+        len.saturating_add(comparisons).saturating_add(word_work)
+    }
+
+    /// Tokenizes a line preview only when its input and configured comparisons fit the budget.
+    /// An empty result lets the renderer draw the text without syntax styling.
+    #[must_use]
+    pub fn highlight_line_within_budget(
+        &self,
+        text: &Doc,
+        range: Range<usize>,
+        start_state: LexState,
+        budget: usize,
+    ) -> Vec<TokenKind> {
+        highlight_line_impl(Some(self), text, range, start_state, Some(budget)).0
+    }
+
+    /// Returns the uniform style for a heading-only definition, or `None` for other definitions.
+    /// A prefix probe that exceeds the budget produces `Normal` without scanning the line.
+    #[must_use]
+    pub fn heading_style_within_budget(
+        &self,
+        text: &Doc,
+        line: Range<usize>,
+        budget: usize,
+    ) -> Option<TokenKind> {
+        let prefix = self.heading_prefix()?.as_bytes();
+        if prefix.is_empty() {
+            return Some(TokenKind::Keyword);
+        }
+        let total = text.total_bytes();
+        let start = line.start.min(total);
+        let end = line
+            .start
+            .saturating_add(prefix.len())
+            .min(line.end)
+            .min(total);
+        if start >= end {
+            return Some(TokenKind::Normal);
+        }
+        let range = text.floor_boundary(start)..text.ceil_boundary(end);
+        Some(if range.len() <= budget {
+            heading_style(text, range, prefix)
+        } else {
+            TokenKind::Normal
+        })
     }
 
     /// Extends a visible line prefix to finish a keyword or disambiguate an opener.
@@ -143,15 +236,12 @@ impl SyntaxDef {
         limit: usize,
         line_end: usize,
     ) -> Option<usize> {
-        let max_word = self
-            .data
-            .keywords
-            .iter()
-            .chain(&self.data.types)
-            .map(String::len)
-            .max()
-            .unwrap_or(0);
-        let word_limit = visible_end.saturating_add(max_word).min(limit);
+        if visible_end >= limit {
+            return (line_end <= limit).then_some(line_end);
+        }
+        let word_limit = visible_end
+            .saturating_add(self.data.max_word_bytes)
+            .min(limit);
         let mut end = visible_end;
         while end < word_limit && text.byte_at(end).is_some_and(is_ident_byte) {
             end += 1;
@@ -334,6 +424,16 @@ pub fn highlight_line_with_state(
     range: Range<usize>,
     start_state: LexState,
 ) -> (Vec<TokenKind>, LexState) {
+    highlight_line_impl(syntax, doc, range, start_state, None)
+}
+
+fn highlight_line_impl(
+    syntax: Option<&SyntaxDef>,
+    doc: &Doc,
+    range: Range<usize>,
+    start_state: LexState,
+    budget: Option<usize>,
+) -> (Vec<TokenKind>, LexState) {
     let total = doc.total_bytes();
     let start = range.start.min(total);
     let end = range.end.min(total);
@@ -346,9 +446,11 @@ pub fn highlight_line_with_state(
     };
 
     let aligned_start = doc.floor_boundary(start);
-    let aligned_end = doc.ceil_boundary(end);
-    let (mut tokens, end_state) =
-        highlight_aligned(syntax, doc, aligned_start..aligned_end, start_state);
+    let aligned = aligned_start..doc.ceil_boundary(end);
+    if budget.is_some_and(|limit| syntax.tokenization_cost(aligned.len()) > limit) {
+        return (Vec::new(), start_state);
+    }
+    let (mut tokens, end_state) = highlight_aligned(syntax, doc, aligned, start_state);
     if start != aligned_start {
         let skip = start - aligned_start;
         tokens.copy_within(skip..skip + len, 0);
@@ -365,7 +467,7 @@ fn highlight_aligned(
 ) -> (Vec<TokenKind>, LexState) {
     if let Some(prefix) = syntax.heading_prefix() {
         return (
-            highlight_heading(doc, range, prefix.as_bytes()),
+            vec![heading_style(doc, range.clone(), prefix.as_bytes()); range.len()],
             LexState::Normal,
         );
     }
@@ -620,37 +722,11 @@ impl<'a> LineLexer<'a> {
 
     fn char_literal_end(&self) -> Option<usize> {
         let rest = &self.bytes[self.pos + 1..];
-        let &first = rest.first()?;
-        if first == b'\\' {
-            let &esc = rest.get(1)?;
-            return match esc {
-                b'x' => {
-                    let hex_ok =
-                        rest.get(2)?.is_ascii_hexdigit() && rest.get(3)?.is_ascii_hexdigit();
-                    (hex_ok && rest.get(4) == Some(&b'\'')).then_some(self.pos + 6)
-                }
-                b'u' if rest.get(2) == Some(&b'{') => {
-                    let mut k = 3;
-                    while k < rest.len() && (rest[k].is_ascii_hexdigit() || rest[k] == b'_') {
-                        k += 1;
-                    }
-                    (rest.get(k) == Some(&b'}') && rest.get(k + 1) == Some(&b'\''))
-                        .then_some(self.pos + 1 + k + 2)
-                }
-                _ => (rest.get(2) == Some(&b'\'')).then_some(self.pos + 4),
-            };
+        if let Some(hex) = rest.strip_prefix(b"\\u{") {
+            let k = hex.iter().take_while(|b| is_escape_hex(**b)).count();
+            return hex[k..].starts_with(b"}'").then_some(self.pos + k + 6);
         }
-        if first == b'\'' {
-            return None;
-        }
-        let prefix = &rest[..rest.len().min(4)];
-        let valid = match core::str::from_utf8(prefix) {
-            Ok(s) => s,
-            Err(e) => core::str::from_utf8(&prefix[..e.valid_up_to()]).ok()?,
-        };
-        let ch = valid.chars().next()?;
-        let ch_len = ch.len_utf8();
-        (rest.get(ch_len) == Some(&b'\'')).then_some(self.pos + 1 + ch_len + 1)
+        short_char_literal_len(rest).map(|len| self.pos + len)
     }
 
     fn consume_number(mut self) -> (Self, bool) {
@@ -698,11 +774,10 @@ impl<'a> LineLexer<'a> {
     }
 }
 
-fn highlight_heading(doc: &Doc, range: Range<usize>, prefix: &[u8]) -> Vec<TokenKind> {
-    let len = range.end - range.start;
+fn heading_style(doc: &Doc, range: Range<usize>, prefix: &[u8]) -> TokenKind {
     let mut matched = 0usize;
     let mut is_heading = prefix.is_empty();
-    if !is_heading && len >= prefix.len() {
+    if !is_heading && range.len() >= prefix.len() {
         let _ = doc.try_for_each_slice(range, |chunk| {
             let need = prefix.len() - matched;
             let take = chunk.len().min(need);
@@ -717,12 +792,39 @@ fn highlight_heading(doc: &Doc, range: Range<usize>, prefix: &[u8]) -> Vec<Token
             ControlFlow::Continue(())
         });
     }
-    let kind = if is_heading {
+    if is_heading {
         TokenKind::Keyword
     } else {
         TokenKind::Normal
+    }
+}
+
+const fn is_escape_hex(b: u8) -> bool {
+    b.is_ascii_hexdigit() || b == b'_'
+}
+
+// Length including both quotes, given the bytes following the opening quote.
+fn short_char_literal_len(rest: &[u8]) -> Option<usize> {
+    let &first = rest.first()?;
+    if first == b'\\' {
+        return match rest.get(1)? {
+            b'x' => {
+                let hex_ok = rest.get(2)?.is_ascii_hexdigit() && rest.get(3)?.is_ascii_hexdigit();
+                (hex_ok && rest.get(4) == Some(&b'\'')).then_some(6)
+            }
+            _ => (rest.get(2) == Some(&b'\'')).then_some(4),
+        };
+    }
+    if first == b'\'' {
+        return None;
+    }
+    let prefix = &rest[..rest.len().min(4)];
+    let valid = match core::str::from_utf8(prefix) {
+        Ok(s) => s,
+        Err(e) => core::str::from_utf8(&prefix[..e.valid_up_to()]).ok()?,
     };
-    vec![kind; len]
+    let ch_len = valid.chars().next()?.len_utf8();
+    (rest.get(ch_len) == Some(&b'\'')).then_some(ch_len + 2)
 }
 
 const fn is_ident_start_byte(b: u8) -> bool {
@@ -936,6 +1038,105 @@ mod tests {
                 highlight_line(Some(&def), &doc, range.clone()),
                 all[range.start..range.end.min(doc.total_bytes())]
             );
+        }
+    }
+
+    #[test]
+    fn budget_charges_complete_utf8_units_but_returns_only_requested_bytes() {
+        let def = heading_def("notes", Some("가"));
+        let doc = Doc::from_bytes("가".as_bytes());
+        assert!(
+            def.highlight_line_within_budget(&doc, 1..2, LexState::Normal, 2)
+                .is_empty()
+        );
+        assert_eq!(
+            def.highlight_line_within_budget(&doc, 1..2, LexState::Normal, 3),
+            [TokenKind::Keyword]
+        );
+    }
+
+    #[test]
+    fn preview_stops_at_the_scan_limit_unless_it_is_the_line_end() {
+        let def = SyntaxDef::new(
+            "preview-limit",
+            vec!["test".into()],
+            vec![],
+            None,
+            vec!["let".into()],
+            vec![],
+            false,
+        );
+        let text = Doc::from_bytes(b"let example");
+        let end = text.total_bytes();
+        assert_eq!(def.highlight_preview_end(&text, 4, 4, end), None);
+        assert_eq!(def.highlight_preview_end(&text, 5, 4, end), None);
+        assert_eq!(def.highlight_preview_end(&text, end, end, end), Some(end));
+    }
+
+    #[test]
+    fn preview_finishes_a_word_from_either_dictionary() {
+        let text = Doc::from_bytes(b"LongWord rest");
+        for (keywords, types) in [
+            (vec!["let".into()], vec!["LongWord".into()]),
+            (vec!["LongWord".into()], vec!["let".into()]),
+        ] {
+            let def = SyntaxDef::new(
+                "test",
+                vec!["test".into()],
+                vec![],
+                None,
+                keywords,
+                types,
+                false,
+            );
+            assert_eq!(
+                def.highlight_preview_end(&text, 2, 10, text.total_bytes()),
+                Some(8)
+            );
+        }
+    }
+
+    #[test]
+    fn delimiters_that_fit_at_most_once_do_not_suppress_keywords() {
+        let mut line = [b' '; 512];
+        line[..3].copy_from_slice(b"let");
+        let doc = Doc::from_bytes(&line);
+        let syntax = |line_comment| {
+            SyntaxDef::new(
+                "demo",
+                vec!["demo".into()],
+                vec![],
+                line_comment,
+                vec!["let".into()],
+                vec![],
+                false,
+            )
+        };
+        for len in [line.len(), line.len() + 1] {
+            let long = "#".repeat(len);
+            for (kind, def) in [
+                ("line comment", syntax(Some(long.clone()))),
+                (
+                    "block opener",
+                    syntax(None)
+                        .with_block_comment(long.as_str(), "*/", true)
+                        .unwrap(),
+                ),
+                (
+                    "block closer",
+                    syntax(None)
+                        .with_block_comment("/*", long.as_str(), false)
+                        .unwrap(),
+                ),
+            ] {
+                let preview = def.highlight_line_within_budget(
+                    &doc,
+                    0..line.len(),
+                    LexState::Normal,
+                    256 * 1024,
+                );
+                assert_eq!(preview.first(), Some(&TokenKind::Keyword), "{kind}, {len}");
+            }
         }
     }
 

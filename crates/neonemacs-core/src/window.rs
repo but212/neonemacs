@@ -18,7 +18,7 @@ pub struct Window {
     pub point: usize,
     pub top: usize,
     pub left_col: usize,
-    /// Body rows at the last layout. 0 until the first render.
+    /// Text rows at the last layout, excluding the modeline. Initially 0.
     pub height: u32,
 }
 
