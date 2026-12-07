@@ -225,7 +225,7 @@ mod tests {
     use crate::effect::ReadTarget;
     use crate::eol::Eol;
     use crate::file::{Backing, DiskCheckpoint, ReadOutcome};
-    use crate::test_support::{file_buffer, saved_bytes};
+    use crate::test_support::{encoded_bytes, file_buffer};
     use crate::{Doc, Event, Mode, step};
 
     fn checkpoint(size: u64) -> DiskCheckpoint {
@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn toggle_eol_flips_mode_and_saves_bytes() {
+    fn toggle_eol_flips_mode_and_changes_encoding() {
         for (initial, expected_eol, expected_bytes) in [
             (Eol::Lf, Eol::Crlf, &b"a\r\nb\r\n"[..]),
             (Eol::Crlf, Eol::Lf, &b"a\nb\n"[..]),
@@ -325,16 +325,16 @@ mod tests {
             let ed = toggle_eol(ed);
             assert_eq!(ed.buffer().eol(), expected_eol);
             assert!(ed.buffer().modified());
-            assert_eq!(saved_bytes(&ed, id), expected_bytes);
+            assert_eq!(encoded_bytes(&ed, id), expected_bytes);
         }
     }
 
     #[test]
-    fn toggle_twice_saves_original_bytes() {
+    fn toggling_twice_restores_original_encoding() {
         let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf);
         let id = ed.window().buffer;
         let ed = toggle_eol(toggle_eol(ed));
-        assert_eq!(saved_bytes(&ed, id), b"a\nb\n");
+        assert_eq!(encoded_bytes(&ed, id), b"a\nb\n");
     }
 
     #[test]

@@ -109,8 +109,8 @@ pub fn file_buffer(mut ed: Editor, bytes: &[u8], eol: Eol) -> Editor {
     })
 }
 
-/// The bytes that saving buffer `id` would write.
-pub fn saved_bytes(ed: &Editor, id: BufferId) -> Vec<u8> {
+/// Encodes buffer `id` without the shell's save validation or file I/O.
+pub fn encoded_bytes(ed: &Editor, id: BufferId) -> Vec<u8> {
     let buf = ed.buffer_by_id(id);
     assert!(buf.file_path().is_some());
     let doc = buf.text();

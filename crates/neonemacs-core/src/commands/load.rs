@@ -192,7 +192,7 @@ mod tests {
     use super::*;
     use crate::config::{Config, Setting, Value};
     use crate::eol::Eol;
-    use crate::test_support::{file_buffer, saved_bytes, typ};
+    use crate::test_support::{encoded_bytes, file_buffer, typ};
     use crate::{Event, Mode, step};
 
     fn apply_read(
@@ -300,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn opened_files_normalize_eol_and_save_expected_bytes() {
+    fn opened_files_normalize_eol_and_encode_with_the_detected_mode() {
         type Case<'a> = (&'a [u8], Eol, &'a [u8], &'a [u8]);
         let cases: &[Case<'_>] = &[
             (
@@ -312,7 +312,7 @@ mod tests {
             (b"a\r\nb\n", Eol::Lf, b"a\nb\n", b"a\nb\n"),
             (b"a\r\nb\r\n", Eol::Crlf, b"a\nb\n", b"a\r\nb\r\n"),
         ];
-        for &(raw, expected_eol, expected_doc, expected_saved) in cases {
+        for &(raw, expected_eol, expected_doc, expected_encoded) in cases {
             let read = ReadOutcome::from_bytes(None, raw);
             let target = ReadTarget::Open {
                 line: None,
@@ -328,7 +328,7 @@ mod tests {
             assert_eq!(ed.buffer_by_id(id).eol(), expected_eol);
             assert_eq!(*ed.buffer_by_id(id).text(), Doc::from_bytes(expected_doc));
             assert!(!ed.buffer_by_id(id).modified());
-            assert_eq!(saved_bytes(&ed, id), expected_saved);
+            assert_eq!(encoded_bytes(&ed, id), expected_encoded);
         }
     }
 
@@ -344,7 +344,7 @@ mod tests {
             Ok(read),
         );
         assert_eq!(ed.buffer().eol(), Eol::Crlf);
-        assert_eq!(saved_bytes(&ed, id), b"a\r\nb\r\n");
+        assert_eq!(encoded_bytes(&ed, id), b"a\r\nb\r\n");
     }
 
     #[test]

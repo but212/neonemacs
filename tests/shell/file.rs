@@ -6,7 +6,7 @@ use neonemacs::core::Config;
 use neonemacs::core::effect::{Effect, Event, StatTarget, WriteRequest};
 use neonemacs::core::request_open;
 use neonemacs::core::step;
-use neonemacs::core::{Backing, FilePath, Setting, Value};
+use neonemacs::core::{Backing, Eol, FilePath, Setting, Value};
 use neonemacs::core::{Code, Confirm, Editor, Key, Mode, Prefix, Window};
 use neonemacs::shell::{RecoveryPolicy, file, perform_all};
 use std::fs;
@@ -99,6 +99,28 @@ fn own_save_is_not_external() {
         }
     );
     assert_eq!(fs::read(&path).unwrap(), b"deabc");
+}
+
+#[test]
+fn toggle_eol_allows_a_lossless_retry_after_a_rejected_lf_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f.txt");
+    fs::write(&path, b"a\nb\n").unwrap();
+    let ed = visit(Editor::default(), &path).insert_at(1, b"\r");
+    assert_eq!(ed.buffer().eol(), Eol::Lf);
+
+    let ed = keys(ed, "C-x C-s");
+    assert_eq!(fs::read(&path).unwrap(), b"a\nb\n");
+    assert!(ed.buffer().modified());
+
+    let ed = keys(typ(keys(ed, "M-x"), "toggle-eol"), "RET C-x C-s");
+    assert_eq!(fs::read(&path).unwrap(), b"a\r\r\nb\r\n");
+    assert!(!ed.buffer().modified());
+
+    let reopened = visit(Editor::default(), &path);
+    assert_eq!(reopened.buffer().eol(), Eol::Crlf);
+    assert_eq!(reopened.buffer().text(), ed.buffer().text());
+    assert_eq!(text(&reopened), "a\r\nb\n");
 }
 
 #[test]

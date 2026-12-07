@@ -2,182 +2,18 @@
 //! `scroll` lives in `neonemacs_core::render`; this module assembles styled cells into a
 //! reusable flat grid (`render_windows_into`).
 
+mod cell;
+mod row;
+
 use crate::core::render::Rect;
-use crate::core::width::{Metrics, column, pos_and_column, unit_width};
+use crate::core::width::{Metrics, column};
 use crate::core::{
-    Buffer, Doc, Editor, HighlightScratch, LexState, Mode, Prefix, SyntaxDef, TokenKind, Unit,
-    Window, line_at, unit_char,
+    Buffer, Editor, HighlightScratch, LexState, Mode, Prefix, SyntaxDef, Window, line_at,
 };
+pub use cell::{Cell, CellGlyph};
+use cell::{append_combining_mark, glyph};
+use row::line_cells_with_scratch;
 use std::fmt::Write as _;
-
-/// Inline-first UTF-8 cell glyph storage (avoids heap allocation for ASCII/single chars,
-/// falling back to `String` only when combining marks exceed 4 UTF-8 bytes).
-#[derive(Debug, Clone)]
-pub struct CellGlyph(CellGlyphInner);
-
-#[derive(Debug, Clone)]
-enum CellGlyphInner {
-    Inline { len: u8, buf: [u8; 4] },
-    Heap(String),
-}
-
-impl CellGlyph {
-    pub const SPACE: Self = Self(CellGlyphInner::Inline {
-        len: 1,
-        buf: [b' ', 0, 0, 0],
-    });
-    pub const EMPTY: Self = Self(CellGlyphInner::Inline {
-        len: 0,
-        buf: [0; 4],
-    });
-
-    /// Creates a `CellGlyph` from an ASCII byte.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `b` is not ASCII.
-    #[must_use]
-    pub const fn from_ascii(b: u8) -> Self {
-        assert!(b.is_ascii(), "CellGlyph::from_ascii requires ASCII byte");
-        Self(CellGlyphInner::Inline {
-            len: 1,
-            buf: [b, 0, 0, 0],
-        })
-    }
-
-    #[must_use]
-    #[allow(clippy::cast_possible_truncation)] // `char::encode_utf8` yields at most 4 bytes.
-    pub const fn from_char(c: char) -> Self {
-        let mut buf = [0u8; 4];
-        let len = c.encode_utf8(&mut buf).len();
-        Self(CellGlyphInner::Inline {
-            len: len as u8,
-            buf,
-        })
-    }
-
-    /// Returns the glyph as a UTF-8 string slice.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if internal inline UTF-8 invariants are violated.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        match &self.0 {
-            CellGlyphInner::Inline { len, buf } => {
-                std::str::from_utf8(&buf[..usize::from(*len)]).expect("inline glyph is valid UTF-8")
-            }
-            CellGlyphInner::Heap(s) => s.as_str(),
-        }
-    }
-
-    /// Appends a character to this glyph.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if internal inline UTF-8 invariants are violated.
-    #[must_use]
-    pub fn push(self, c: char) -> Self {
-        let char_len = c.len_utf8();
-        match self.0 {
-            CellGlyphInner::Inline { len, mut buf } => {
-                let cur = usize::from(len);
-                if cur + char_len <= 4 {
-                    c.encode_utf8(&mut buf[cur..]);
-                    Self(CellGlyphInner::Inline {
-                        len: u8::try_from(cur + char_len).expect("inline len <= 4"),
-                        buf,
-                    })
-                } else {
-                    let mut s = String::with_capacity(cur + char_len);
-                    s.push_str(
-                        std::str::from_utf8(&buf[..cur]).expect("inline glyph is valid UTF-8"),
-                    );
-                    s.push(c);
-                    Self(CellGlyphInner::Heap(s))
-                }
-            }
-            CellGlyphInner::Heap(mut s) => {
-                s.push(c);
-                Self(CellGlyphInner::Heap(s))
-            }
-        }
-    }
-}
-
-impl std::ops::Deref for CellGlyph {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl PartialEq for CellGlyph {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl Eq for CellGlyph {}
-
-impl PartialEq<str> for CellGlyph {
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-
-impl PartialEq<&str> for CellGlyph {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl PartialEq<String> for CellGlyph {
-    fn eq(&self, other: &String) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl From<&str> for CellGlyph {
-    fn from(s: &str) -> Self {
-        if s.len() <= 4 {
-            let mut buf = [0u8; 4];
-            buf[..s.len()].copy_from_slice(s.as_bytes());
-            Self(CellGlyphInner::Inline {
-                len: u8::try_from(s.len()).expect("inline len <= 4"),
-                buf,
-            })
-        } else {
-            Self(CellGlyphInner::Heap(String::from(s)))
-        }
-    }
-}
-
-/// A single terminal cell containing display glyph and syntax style (I-22).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cell {
-    pub glyph: CellGlyph,
-    pub style: TokenKind,
-    /// Drawn in reverse video: the active region or the current search match (I-47).
-    pub reverse: bool,
-}
-
-impl Cell {
-    #[must_use]
-    pub const fn plain(glyph: CellGlyph) -> Self {
-        Self {
-            glyph,
-            style: TokenKind::Normal,
-            reverse: false,
-        }
-    }
-
-    #[must_use]
-    pub const fn space() -> Self {
-        Self::plain(CellGlyph::SPACE)
-    }
-}
 
 /// Byte ranges drawn in reverse video in the selected window: the active region, and the current
 /// search or query-replace match.
@@ -439,244 +275,7 @@ fn window_cells_into(
     cursor
 }
 
-const SYNTAX_PREFIX_BUDGET: usize = 4096;
 const LINE_SCAN_BYTES: usize = 64 * 1024;
-const LINE_HIGHLIGHT_WORK_BUDGET: usize = 256 * 1024;
-const CELL_GLYPH_BYTES: usize = 8 * 1024;
-
-/// Attaches a zero-width mark to the last base glyph, skipping wide-glyph continuation cells.
-fn append_combining_mark(cells: &mut [Cell], mark: char) {
-    if let Some(cell) = cells.iter_mut().rfind(|cell| !cell.glyph.is_empty())
-        && cell.glyph.len() + mark.len_utf8() <= CELL_GLYPH_BYTES
-    {
-        let base = std::mem::replace(&mut cell.glyph, CellGlyph::EMPTY);
-        cell.glyph = base.push(mark);
-    }
-}
-
-#[cfg(test)]
-fn line_cells_into(
-    cells: &mut [Cell],
-    syntax: Option<(&SyntaxDef, LexState)>,
-    text: &Doc,
-    line: std::ops::Range<usize>,
-    left: usize,
-    metrics: Metrics,
-    marks: &[Option<(usize, usize)>],
-) {
-    let mut scratch = HighlightScratch::new();
-    line_cells_with_scratch(
-        cells,
-        syntax,
-        text,
-        line,
-        left,
-        metrics,
-        marks,
-        &mut scratch,
-    );
-}
-
-/// Writes cells of one line from `left` across `width` columns into `cells`.
-/// A line cut at the right edge or by the viewport scan limit shows `$` in the last column (A5).
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-fn line_cells_with_scratch(
-    cells: &mut [Cell],
-    syntax: Option<(&SyntaxDef, LexState)>,
-    text: &Doc,
-    line: std::ops::Range<usize>,
-    left: usize,
-    metrics: Metrics,
-    marks: &[Option<(usize, usize)>],
-    highlight: &mut HighlightScratch,
-) {
-    let (start, end) = (line.start, line.end);
-    let width = cells.len();
-    let right = left + width;
-    let long_line = end - start > SYNTAX_PREFIX_BUDGET;
-    let (mut pos, mut col) = if left > 0 && long_line {
-        pos_and_column(text, start, left - 1, metrics)
-    } else {
-        (start, 0)
-    };
-
-    let heading_style = syntax.and_then(|(def, _)| {
-        def.heading_style_within_budget(text, start..end, LINE_HIGHLIGHT_WORK_BUDGET)
-    });
-    let has_tokens = if let Some((def, start_state)) = syntax
-        && heading_style.is_none()
-    {
-        let scan_end = if long_line {
-            let limit = text.floor_boundary(start.saturating_add(LINE_SCAN_BYTES).min(end));
-            let (mut cap_end, mut scan_col) = (pos, col);
-            while cap_end < limit && scan_col < right {
-                let Some((unit, len)) = text.decode_at(cap_end) else {
-                    break;
-                };
-                scan_col += unit_width(unit, scan_col, metrics);
-                cap_end += len;
-            }
-            def.highlight_preview_end(text, cap_end, limit, end)
-        } else {
-            Some(end)
-        };
-        if let Some(end) = scan_end {
-            let scratch = std::mem::take(highlight);
-            *highlight = def.highlight_line_with_scratch(
-                text,
-                start..end,
-                start_state,
-                LINE_HIGHLIGHT_WORK_BUDGET,
-                scratch,
-            );
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    let token_kinds = if has_tokens { highlight.tokens() } else { &[] };
-
-    let draw_end = text.floor_boundary(pos.saturating_add(LINE_SCAN_BYTES).min(end));
-    let mut base_visible = false;
-    while pos < draw_end {
-        let Some((unit, len)) = text.decode_at(pos) else {
-            break;
-        };
-        let width_of_unit = unit_width(unit, col, metrics);
-        if col == right && width_of_unit > 0 {
-            break;
-        }
-        if col + width_of_unit <= left {
-            base_visible = false;
-            col += width_of_unit;
-            pos += len;
-            continue;
-        }
-        let style = heading_style.unwrap_or_else(|| {
-            token_kinds
-                .get(pos - start)
-                .copied()
-                .unwrap_or(TokenKind::Normal)
-        });
-        let reverse = marks
-            .iter()
-            .flatten()
-            .any(|&(from, to)| from <= pos && pos < to);
-        if width_of_unit == 0 {
-            if base_visible {
-                append_combining_mark(&mut cells[..col - left], unit_char(unit));
-            }
-        } else if unit == Unit::Char('\t') {
-            base_visible = col >= left;
-            let tab_end = col + width_of_unit;
-            cells[col.max(left) - left..tab_end.min(right) - left].fill(Cell {
-                glyph: CellGlyph::SPACE,
-                style,
-                reverse,
-            });
-            if tab_end > right {
-                break;
-            }
-        } else if col + width_of_unit > right {
-            break;
-        } else {
-            base_visible = col >= left;
-            let (pieces, piece_count) = glyph(unit_char(unit), width_of_unit);
-            for (offset, piece) in pieces.into_iter().take(piece_count).enumerate() {
-                let cell_col = col + offset;
-                if cell_col >= left && cell_col < right {
-                    let glyph = if !base_visible && piece.is_empty() {
-                        CellGlyph::SPACE
-                    } else {
-                        piece
-                    };
-                    cells[cell_col - left] = Cell {
-                        glyph,
-                        style,
-                        reverse,
-                    };
-                }
-            }
-        }
-        col += width_of_unit;
-        pos += len;
-    }
-    if pos < end && width > 0 {
-        let marker = width - 1;
-        if cells[marker].glyph.is_empty() {
-            let base = cells[..marker]
-                .iter()
-                .rposition(|cell| !cell.glyph.is_empty())
-                .unwrap_or(0);
-            for cell in &mut cells[base..marker] {
-                cell.glyph = CellGlyph::SPACE;
-            }
-        }
-        cells[marker] = Cell::plain(CellGlyph::from_ascii(b'$'));
-    }
-}
-
-/// Up to 3 cells for one character without heap allocation: control characters as `^X`,
-/// C1 as `\HH`, tabs as spaces, and wide characters followed by `CellGlyph::EMPTY`.
-fn glyph(c: char, w: usize) -> ([CellGlyph; 3], usize) {
-    if c == '\t' {
-        return ([CellGlyph::SPACE, CellGlyph::SPACE, CellGlyph::SPACE], w);
-    }
-    if let Ok(b) = u8::try_from(c)
-        && b < 0x20
-    {
-        return (
-            [
-                CellGlyph::from_ascii(b'^'),
-                CellGlyph::from_ascii(b + 64),
-                CellGlyph::EMPTY,
-            ],
-            2,
-        );
-    }
-    let code = c as u32;
-    if code == 0x7F {
-        return (
-            [
-                CellGlyph::from_ascii(b'^'),
-                CellGlyph::from_ascii(b'?'),
-                CellGlyph::EMPTY,
-            ],
-            2,
-        );
-    }
-    if (0x80..=0x9F).contains(&code) {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        let b = code as usize;
-        return (
-            [
-                CellGlyph::from_ascii(b'\\'),
-                CellGlyph::from_ascii(HEX[b >> 4]),
-                CellGlyph::from_ascii(HEX[b & 0xF]),
-            ],
-            3,
-        );
-    }
-    (
-        [CellGlyph::from_char(c), CellGlyph::EMPTY, CellGlyph::EMPTY],
-        w.min(3),
-    )
-}
-
-#[cfg(test)]
-fn status_text_with_col(
-    buf: &Buffer,
-    point: usize,
-    display_col: usize,
-    width: usize,
-    m: Metrics,
-) -> String {
-    let mut out = String::new();
-    write_status_text_into(buf, point, display_col, width, m, &mut out);
-    out
-}
 
 fn write_status_text_into(
     buf: &Buffer,
@@ -750,20 +349,67 @@ fn fit_into(grid: &mut [Cell], start: usize, width: usize, s: &str, fill: char, 
 }
 
 #[cfg(test)]
+mod test_support {
+    use crate::core::{Doc, Replace};
+
+    pub(super) const OLD_SYNTAX_THRESHOLD: usize = 100 << 20;
+
+    pub(super) fn huge_doc_with_prefix(prefix: &[u8]) -> Doc {
+        let mut huge = Doc::from_bytes(&vec![b'x'; 16 * 1024]);
+        for _ in 0..13 {
+            let dup = huge.clone();
+            huge = huge
+                .apply(Replace {
+                    offset: 0,
+                    delete_len: 0,
+                    insert: dup,
+                })
+                .unwrap()
+                .0;
+        }
+        assert!(huge.total_bytes() >= OLD_SYNTAX_THRESHOLD);
+        if prefix.is_empty() {
+            huge
+        } else {
+            huge.apply(Replace {
+                offset: 0,
+                delete_len: 0,
+                insert: Doc::from_bytes(prefix),
+            })
+            .unwrap()
+            .0
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::row::SYNTAX_PREFIX_BUDGET;
+    use super::test_support::{OLD_SYNTAX_THRESHOLD, huge_doc_with_prefix};
     use super::*;
     use crate::core::effect::Event;
     use crate::core::render::scroll_with_areas;
     use crate::core::width::bytes_width;
     use crate::core::{
-        Backing, Code, Config, DocBuilder, Eol, Key, MAX_SLICE_BYTES, Replace, Setting, Value,
-        highlight_line, parse_key, step,
+        Backing, Code, Config, Doc, DocBuilder, Eol, Key, MAX_SLICE_BYTES, Setting, TokenKind,
+        Value, parse_key, step,
     };
     use crate::shell::{RecoveryPolicy, lua, perform_all};
     use std::num::NonZeroU8;
 
     const M8: Metrics = Metrics::new(NonZeroU8::new(8).unwrap(), false);
-    const OLD_SYNTAX_THRESHOLD: usize = 100 << 20;
+
+    fn status_text_with_col(
+        buf: &Buffer,
+        point: usize,
+        display_col: usize,
+        width: usize,
+        m: Metrics,
+    ) -> String {
+        let mut out = String::new();
+        write_status_text_into(buf, point, display_col, width, m, &mut out);
+        out
+    }
 
     fn set_mark(ed: Editor) -> Editor {
         let point = ed.window().point;
@@ -835,24 +481,6 @@ mod tests {
         assert!(f.cells.iter().all(|c| !c.reverse));
     }
 
-    fn cells_of(s: &str, left: usize, width: usize) -> Vec<String> {
-        let text = Doc::from_bytes(s.as_bytes());
-        let mut cells = vec![Cell::space(); width];
-        line_cells_into(
-            &mut cells,
-            None,
-            &text,
-            0..text.total_bytes(),
-            left,
-            M8,
-            &[],
-        );
-        cells
-            .into_iter()
-            .map(|c| c.glyph.as_str().to_owned())
-            .collect()
-    }
-
     #[test]
     fn viewport_streams_lines_across_slices_through_the_last_line() {
         let doc = DocBuilder::new()
@@ -873,12 +501,6 @@ mod tests {
             ["abcdef  ", "        ", "last    ", "        "]
         );
         assert_eq!(f.cursor, (2, 2));
-    }
-
-    #[test]
-    fn combining_mark_joins_previous_cell_or_drops_at_left_edge() {
-        assert_eq!(cells_of("e\u{301}x", 0, 4), ["e\u{301}", "x", " ", " "]);
-        assert_eq!(cells_of("e\u{301}x", 1, 3), ["x", " ", " "]);
     }
 
     #[test]
@@ -1181,365 +803,6 @@ mod tests {
     }
 
     #[test]
-    fn long_line_highlighting_covers_visible_tokens_after_combining_marks() {
-        let m = M8;
-        let def = SyntaxDef::new(
-            "t",
-            vec!["t".to_owned()],
-            vec![],
-            None,
-            vec!["let".to_owned()],
-            vec![],
-            false,
-        );
-        for left in [0, 4500] {
-            let input = format!("{}a{} let", "x".repeat(left), "\u{0301}".repeat(3000));
-            let text = Doc::from_bytes(input.as_bytes());
-            let mut cells = vec![Cell::space(); 20];
-            line_cells_into(
-                &mut cells,
-                Some((&def, LexState::Normal)),
-                &text,
-                0..text.total_bytes(),
-                left,
-                m,
-                &[],
-            );
-            assert_eq!(cells[0].glyph, format!("a{}", "\u{0301}".repeat(3000)));
-            assert_eq!(
-                highlight_line(Some(&def), &text, 0..input.len())[input.len() - 3],
-                TokenKind::Keyword
-            );
-            assert!(
-                cells[2..5].iter().all(|c| c.style == TokenKind::Keyword),
-                "left={left}"
-            );
-        }
-    }
-
-    #[test]
-    fn huge_combining_line_bounds_lexer_input_and_cell_glyphs() {
-        let m = M8;
-        let def = SyntaxDef::new(
-            "t",
-            vec!["t".to_owned()],
-            vec![],
-            None,
-            vec!["a".to_owned()],
-            vec![],
-            false,
-        );
-        let mut marks = Doc::from_bytes("\u{0301}".repeat(8192).as_bytes());
-        for _ in 0..13 {
-            let insert = marks.clone();
-            (marks, _) = marks
-                .apply(Replace {
-                    offset: 0,
-                    delete_len: 0,
-                    insert,
-                })
-                .unwrap();
-        }
-        let (text, _) = marks.replace(0, 0, b"a").unwrap();
-        assert!(text.total_bytes() >= OLD_SYNTAX_THRESHOLD);
-        let mut cells = vec![Cell::space(); 20];
-        line_cells_into(
-            &mut cells,
-            Some((&def, LexState::Normal)),
-            &text,
-            0..text.total_bytes(),
-            0,
-            m,
-            &[],
-        );
-        assert!(cells[0].glyph.starts_with("a\u{0301}"));
-        assert!(cells[0].glyph.len() <= CELL_GLYPH_BYTES);
-        assert_eq!(cells[0].style, TokenKind::Normal);
-        assert_eq!(cells[19].glyph, "$");
-    }
-
-    #[test]
-    fn long_line_highlighting_preserves_comment_prefixes_crossing_right_edge() {
-        let m = M8;
-        for prefix in ["///", "<!--", "※※"] {
-            let def = SyntaxDef::new(
-                "t",
-                vec!["t".to_owned()],
-                vec![],
-                Some(prefix.to_owned()),
-                vec![],
-                vec![],
-                false,
-            );
-            let block = SyntaxDef::new(
-                "t",
-                vec!["t".to_owned()],
-                vec![],
-                None,
-                vec![],
-                vec![],
-                false,
-            )
-            .with_block_comment(prefix, "-->", false)
-            .unwrap();
-            for left in [0, 4500] {
-                let input = format!("{}{prefix}{}", " ".repeat(left + 18), "x".repeat(5000));
-                let text = Doc::from_bytes(input.as_bytes());
-                for (kind, syntax) in [("line", &def), ("block", &block)] {
-                    let mut cells = vec![Cell::space(); 20];
-                    line_cells_into(
-                        &mut cells,
-                        Some((syntax, LexState::Normal)),
-                        &text,
-                        0..text.total_bytes(),
-                        left,
-                        m,
-                        &[],
-                    );
-                    assert_eq!(
-                        cells[18].style,
-                        TokenKind::Comment,
-                        "prefix={prefix}, left={left}, kind={kind}"
-                    );
-                    assert_eq!(cells[19].glyph, "$");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn long_line_highlighting_preserves_raw_string_openers_crossing_right_edge() {
-        let def = SyntaxDef::new(
-            "t",
-            vec!["t".to_owned()],
-            vec![],
-            None,
-            vec![],
-            vec![],
-            false,
-        )
-        .with_raw_strings(true);
-        for count in [1, usize::from(u8::MAX)] {
-            let hashes = "#".repeat(count);
-            let input = format!(
-                "{}r{hashes}\"{}\"{hashes}",
-                " ".repeat(18),
-                "x".repeat(5000)
-            );
-            let text = Doc::from_bytes(input.as_bytes());
-            for width in [20, 300] {
-                let mut cells = vec![Cell::space(); width];
-                line_cells_into(
-                    &mut cells,
-                    Some((&def, LexState::Normal)),
-                    &text,
-                    0..input.len(),
-                    0,
-                    M8,
-                    &[],
-                );
-                assert_eq!(
-                    cells[18].style,
-                    TokenKind::String,
-                    "hashes={count}, width={width}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn long_line_highlighting_checks_full_heading_prefix_beyond_right_edge() {
-        let m = M8;
-        let prefix = format!("{}###", " ".repeat(18));
-        let def = SyntaxDef::new(
-            "t",
-            vec!["t".to_owned()],
-            vec![],
-            None,
-            vec![],
-            vec![],
-            false,
-        )
-        .with_heading_prefix(Some(prefix));
-        for (ending, expected) in [("###", TokenKind::Keyword), ("##!", TokenKind::Normal)] {
-            let input = format!("{}{ending}{}", " ".repeat(18), "x".repeat(5000));
-            let text = Doc::from_bytes(input.as_bytes());
-            let mut cells = vec![Cell::space(); 20];
-            line_cells_into(
-                &mut cells,
-                Some((&def, LexState::Normal)),
-                &text,
-                0..text.total_bytes(),
-                0,
-                m,
-                &[],
-            );
-            assert_eq!(
-                highlight_line(Some(&def), &text, 0..input.len())[18],
-                expected
-            );
-            assert!(cells[..19].iter().all(|c| c.style == expected));
-        }
-    }
-
-    #[test]
-    fn heading_prefix_at_the_work_limit_is_styled_but_a_longer_one_is_not() {
-        for (len, style) in [
-            (LINE_HIGHLIGHT_WORK_BUDGET, TokenKind::Keyword),
-            (LINE_HIGHLIGHT_WORK_BUDGET + 1, TokenKind::Normal),
-        ] {
-            let prefix = "#".repeat(len);
-            let doc = Doc::from_bytes(prefix.as_bytes());
-            let def = SyntaxDef::new(
-                "t",
-                vec!["t".to_owned()],
-                vec![],
-                None,
-                vec![],
-                vec![],
-                false,
-            )
-            .with_heading_prefix(Some(prefix));
-            let mut cells = vec![Cell::space(); 4];
-            line_cells_into(
-                &mut cells,
-                Some((&def, LexState::Normal)),
-                &doc,
-                0..len,
-                0,
-                M8,
-                &[],
-            );
-            assert_eq!((cells[0].glyph.as_str(), cells[0].style), ("#", style));
-        }
-    }
-
-    #[test]
-    fn long_line_highlighting_finishes_the_visible_token() {
-        let m = M8;
-        let keyword = "a".repeat(5000);
-        let def = SyntaxDef::new(
-            "t",
-            vec!["t".to_owned()],
-            vec![],
-            None,
-            vec![keyword.clone()],
-            vec![],
-            false,
-        );
-        for suffix in ["", "b"] {
-            let text = Doc::from_bytes(format!("{keyword}{suffix}").as_bytes());
-            let mut cells = vec![Cell::space(); 20];
-            line_cells_into(
-                &mut cells,
-                Some((&def, LexState::Normal)),
-                &text,
-                0..text.total_bytes(),
-                0,
-                m,
-                &[],
-            );
-            let expected = if suffix.is_empty() {
-                TokenKind::Keyword
-            } else {
-                TokenKind::Normal
-            };
-            assert!(cells[..19].iter().all(|c| c.style == expected));
-        }
-    }
-
-    #[test]
-    fn scrolled_long_line_preserves_heading_and_line_comment_highlighting() {
-        let m = M8;
-
-        let heading_def = SyntaxDef::new(
-            "notes",
-            vec!["md".to_owned()],
-            vec![],
-            None,
-            vec!["let".to_owned()],
-            vec![],
-            false,
-        )
-        .with_heading_prefix(Some("#".to_owned()));
-        let heading = Doc::from_bytes(format!("# {}", "a".repeat(5000)).as_bytes());
-        let mut cells = vec![Cell::space(); 10];
-        line_cells_into(
-            &mut cells,
-            Some((&heading_def, LexState::Normal)),
-            &heading,
-            0..heading.total_bytes(),
-            4500,
-            m,
-            &[],
-        );
-        assert!(cells[..9].iter().all(|c| c.style == TokenKind::Keyword));
-
-        let non_heading =
-            Doc::from_bytes(format!("{}#{}", "a".repeat(2500), "b".repeat(3000)).as_bytes());
-        let mut cells = vec![Cell::space(); 10];
-        line_cells_into(
-            &mut cells,
-            Some((&heading_def, LexState::Normal)),
-            &non_heading,
-            0..non_heading.total_bytes(),
-            4500,
-            m,
-            &[],
-        );
-        assert!(cells.iter().all(|c| c.style == TokenKind::Normal));
-
-        let rust_def = SyntaxDef::new(
-            "rust",
-            vec!["rs".to_owned()],
-            vec![],
-            Some("//".to_owned()),
-            vec!["let".to_owned()],
-            vec![],
-            false,
-        );
-        let comment = Doc::from_bytes(format!("// {} let x = 1;", "a".repeat(4500)).as_bytes());
-        let mut cells = vec![Cell::space(); 10];
-        line_cells_into(
-            &mut cells,
-            Some((&rust_def, LexState::Normal)),
-            &comment,
-            0..comment.total_bytes(),
-            4505,
-            m,
-            &[],
-        );
-        assert!(cells[..9].iter().all(|c| c.style == TokenKind::Comment));
-    }
-
-    fn huge_doc_with_prefix(prefix: &[u8]) -> Doc {
-        let mut huge = Doc::from_bytes(&vec![b'x'; 16 * 1024]);
-        for _ in 0..13 {
-            let dup = huge.clone();
-            huge = huge
-                .apply(Replace {
-                    offset: 0,
-                    delete_len: 0,
-                    insert: dup,
-                })
-                .unwrap()
-                .0;
-        }
-        assert!(huge.total_bytes() >= OLD_SYNTAX_THRESHOLD);
-        if prefix.is_empty() {
-            huge
-        } else {
-            huge.apply(Replace {
-                offset: 0,
-                delete_len: 0,
-                insert: Doc::from_bytes(prefix),
-            })
-            .unwrap()
-            .0
-        }
-    }
-
-    #[test]
     fn viewport_draws_lines_after_a_large_terminated_line() {
         let doc = huge_doc_with_prefix(b"");
         let doc = doc
@@ -1639,129 +902,6 @@ mod tests {
     }
 
     #[test]
-    fn comment_preview_uses_the_same_line_budget_in_a_large_document() {
-        let rust_def = SyntaxDef::new(
-            "rust",
-            vec!["rs".to_owned()],
-            vec![],
-            Some("//".to_owned()),
-            vec!["let".to_owned()],
-            vec![],
-            false,
-        );
-        for (padding, style) in [
-            (0, TokenKind::Comment),
-            (SYNTAX_PREFIX_BUDGET + 2, TokenKind::Comment),
-            (LINE_SCAN_BYTES, TokenKind::Normal),
-        ] {
-            let line = format!("// {}let x = 1;\n", " ".repeat(padding));
-            for doc in [
-                Doc::from_bytes(line.as_bytes()),
-                huge_doc_with_prefix(line.as_bytes()),
-            ] {
-                let mut cells = vec![Cell::space(); 10];
-                line_cells_into(
-                    &mut cells,
-                    Some((&rust_def, LexState::Normal)),
-                    &doc,
-                    0..line.len() - 1,
-                    3 + padding,
-                    M8,
-                    &[],
-                );
-                assert_eq!(cells[0].glyph, "l");
-                assert_eq!(cells[0].style, style);
-            }
-        }
-    }
-
-    #[test]
-    fn huge_file_heading_prefix_checks_line_start_when_scrolled() {
-        let m = M8;
-        let heading_def = SyntaxDef::new(
-            "notes",
-            vec!["md".to_owned()],
-            vec![],
-            None,
-            vec![],
-            vec![],
-            false,
-        )
-        .with_heading_prefix(Some("#".to_owned()));
-
-        let non_heading_line = b"abc#def\n";
-        let non_heading = huge_doc_with_prefix(non_heading_line);
-        let mut cells = vec![Cell::space(); 10];
-        line_cells_into(
-            &mut cells,
-            Some((&heading_def, LexState::Normal)),
-            &non_heading,
-            0..non_heading_line.len() - 1,
-            4,
-            m,
-            &[],
-        );
-        assert!(cells.iter().all(|c| c.style == TokenKind::Normal));
-
-        let heading_line = b"# heading\n";
-        let heading = huge_doc_with_prefix(heading_line);
-        let mut cells = vec![Cell::space(); 10];
-        line_cells_into(
-            &mut cells,
-            Some((&heading_def, LexState::Normal)),
-            &heading,
-            0..heading_line.len() - 1,
-            2,
-            m,
-            &[],
-        );
-        assert!(cells[..7].iter().all(|c| c.style == TokenKind::Keyword));
-    }
-
-    #[test]
-    fn huge_file_single_line_identifier_stays_viewport_bounded() {
-        let m = M8;
-        let rust_def = SyntaxDef::new(
-            "rust",
-            vec!["rs".to_owned()],
-            vec![],
-            Some("//".to_owned()),
-            vec!["let".to_owned()],
-            vec!["usize".to_owned()],
-            false,
-        );
-        let huge = huge_doc_with_prefix(b"");
-        let mut cells = vec![Cell::space(); 80];
-        line_cells_into(
-            &mut cells,
-            Some((&rust_def, LexState::Normal)),
-            &huge,
-            0..huge.total_bytes(),
-            0,
-            m,
-            &[],
-        );
-        assert_eq!(cells.len(), 80);
-        assert!(
-            cells[..79]
-                .iter()
-                .all(|c| c.glyph == "x" && c.style == TokenKind::Normal)
-        );
-        assert_eq!(cells[79].glyph, "$");
-    }
-
-    #[test]
-    fn cell_glyph_from_ascii_accepts_ascii() {
-        assert_eq!(CellGlyph::from_ascii(b'A').as_str(), "A");
-    }
-
-    #[test]
-    #[should_panic(expected = "CellGlyph::from_ascii requires ASCII byte")]
-    fn cell_glyph_from_ascii_rejects_non_ascii() {
-        let _ = CellGlyph::from_ascii(0x80);
-    }
-
-    #[test]
     fn fit_into_escapes_ansi_osc52_del_and_tab_in_echo_and_buffer_names() {
         for (payload, expected) in [
             ("\x1b[31mred\x1b[0m", "^[[31mred^[[0m"),
@@ -1807,110 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_character_viewport_clipping_at_both_edges() {
-        let right_clipped = cells_of("a가b", 0, 3);
-        assert_eq!(right_clipped, ["a", " ", "$"]);
-        assert_eq!(bytes_width(right_clipped.concat().as_bytes(), M8), 3);
-
-        let left_clipped = cells_of("가b", 1, 3);
-        assert_eq!(left_clipped, [" ", "b", " "]);
-        assert_eq!(bytes_width(left_clipped.concat().as_bytes(), M8), 3);
-    }
-
-    #[test]
-    fn three_column_glyph_is_cleared_completely_when_clipped() {
-        let right = cells_of("\u{17D8}x", 0, 3);
-        assert_eq!(right, [" ", " ", "$"]);
-        assert_eq!(bytes_width(right.concat().as_bytes(), M8), 3);
-
-        let left = cells_of("\u{17D8}x", 1, 3);
-        assert_eq!(left, [" ", " ", "x"]);
-        assert_eq!(bytes_width(left.concat().as_bytes(), M8), 3);
-    }
-
-    #[test]
-    fn tab_expands_into_cells_and_preserves_reverse_when_partially_clipped() {
-        let text = Doc::from_bytes(b"\tx");
-        let mut full = vec![Cell::space(); 10];
-        line_cells_into(
-            &mut full,
-            None,
-            &text,
-            0..text.total_bytes(),
-            0,
-            M8,
-            &[Some((0, 2))],
-        );
-        assert_eq!(
-            full.iter().map(|c| c.glyph.as_str()).collect::<Vec<&str>>(),
-            [" ", " ", " ", " ", " ", " ", " ", " ", "x", " "]
-        );
-        assert_eq!(
-            full.iter().map(|c| c.reverse).collect::<Vec<bool>>(),
-            [true, true, true, true, true, true, true, true, true, false]
-        );
-
-        let mut clipped = vec![Cell::space(); 6];
-        line_cells_into(
-            &mut clipped,
-            None,
-            &text,
-            0..text.total_bytes(),
-            4,
-            M8,
-            &[Some((0, 2))],
-        );
-        assert_eq!(
-            clipped
-                .iter()
-                .map(|c| c.glyph.as_str())
-                .collect::<Vec<&str>>(),
-            [" ", " ", " ", " ", "x", " "]
-        );
-        assert_eq!(
-            clipped.iter().map(|c| c.reverse).collect::<Vec<bool>>(),
-            [true, true, true, true, true, false]
-        );
-
-        let mut clipped_both = vec![Cell::space(); 3];
-        line_cells_into(
-            &mut clipped_both,
-            None,
-            &text,
-            0..text.total_bytes(),
-            2,
-            M8,
-            &[Some((0, 2))],
-        );
-        assert_eq!(
-            clipped_both
-                .iter()
-                .map(|c| c.glyph.as_str())
-                .collect::<Vec<&str>>(),
-            [" ", " ", "$"]
-        );
-        assert_eq!(
-            clipped_both
-                .iter()
-                .map(|c| c.reverse)
-                .collect::<Vec<bool>>(),
-            [true, true, false]
-        );
-    }
-
-    #[test]
-    fn combining_marks_and_jamo_attach_to_wide_base_or_drop_when_clipped() {
-        assert_eq!(cells_of("가\u{0301}", 0, 3), ["가\u{0301}", "", " "]);
-        assert_eq!(cells_of("a가\u{0301}", 0, 3), ["a", "가\u{0301}", ""]);
-        assert_eq!(cells_of("a가\u{0301}x", 0, 3), ["a", " ", "$"]);
-        assert_eq!(cells_of("가\u{0301}x", 1, 3), [" ", "x", " "]);
-
-        assert_eq!(
-            cells_of("\u{1112}\u{1161}\u{11AB}", 0, 3),
-            ["\u{1112}\u{1161}\u{11AB}", "", " "]
-        );
-        assert_eq!(cells_of("\u{1112}\u{1161}\u{11AB}x", 1, 3), [" ", "x", " "]);
-
+    fn echo_combining_mark_attaches_to_the_wide_base() {
         let ed = Editor::new(Config::default()).set_message("가\u{0301}x");
         let f = frame(&ed, 6, 3);
         assert_eq!(f.row(2)[0].glyph, "가\u{0301}");
@@ -1919,7 +956,7 @@ mod tests {
     }
 
     #[test]
-    fn render_windows_with_scratch_matches_render_windows_into_and_trims_to_cap() {
+    fn render_windows_reuses_buffers_without_leaving_cells_from_the_previous_frame() {
         use crate::core::SyntaxDef;
         use crate::core::render::scroll_with_areas;
 
@@ -1948,8 +985,24 @@ mod tests {
 
         assert_eq!(actual_cursor, expected_cursor);
         assert_eq!(actual_grid, expected_grid);
+        assert_eq!(actual_grid[40 + 4].style, TokenKind::Keyword);
 
-        // Oversized status buffer is trimmed down to LINE_SCAN_BYTES on trim_to_cap.
+        // The second frame has only one text line; rows below it must not retain old cells.
+        let ed = ed
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"x")))
+            .move_point(1);
+        let (ed, windows) = scroll_with_areas(ed, 40, 6);
+        let cursor =
+            render_windows_with_scratch(&ed, 40, 6, windows, &mut actual_grid, &mut scratch);
+        assert_eq!(cursor, (1, 0));
+        assert_eq!(actual_grid.len(), 40 * 6);
+        assert_eq!(actual_grid[0], Cell::plain(CellGlyph::from_ascii(b'x')));
+        assert!(actual_grid[1..40 * 4].iter().all(|c| *c == Cell::space()));
+    }
+
+    #[test]
+    fn render_scratch_trims_oversized_status_buffer() {
+        let mut scratch = RenderScratch::new();
         scratch.status_buf.reserve(LINE_SCAN_BYTES * 2);
         assert!(scratch.status_buf.capacity() > LINE_SCAN_BYTES);
         scratch.trim_to_cap();
