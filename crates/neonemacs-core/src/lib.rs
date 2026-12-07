@@ -40,7 +40,8 @@ pub use keymap::{
     AliasTarget, BindableKeySeq, Code, Key, KeySeq, parse_key, parse_key_seq, parse_single_char,
 };
 pub use syntax::{
-    LexState, SyntaxDef, SyntaxRegistry, TokenKind, highlight_line, highlight_line_with_state,
+    HighlightScratch, LexState, SyntaxDef, SyntaxRegistry, TokenKind, highlight_line,
+    highlight_line_with_state,
 };
 pub use undo::Edit;
 pub(crate) use weave_tree::CHUNK_CAP;

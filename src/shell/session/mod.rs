@@ -9,7 +9,7 @@ use crate::core::effect::{Event as CoreEvent, InitLoad};
 use crate::core::step;
 use crate::core::{BufferId, Doc, Editor, Eol, Mode};
 use crate::shell::recovery::{RecoverySnapshot, RecoveryWorker};
-use crate::shell::render::Cell;
+use crate::shell::render::{Cell, RenderScratch};
 use crate::shell::startup::{InitSource, configure, init_source};
 use crate::shell::terminal::{TerminalGuard, from_terminal};
 use crate::shell::{
@@ -108,6 +108,7 @@ pub struct ShellSession {
     active_shell: Option<ActiveShell>,
     curr_cells: Vec<Cell>,
     prev_cells: Vec<Cell>,
+    render_scratch: RenderScratch,
     screen_size: (usize, usize),
     #[cfg(unix)]
     pending_suspend: bool,
@@ -150,6 +151,7 @@ impl ShellSession {
             active_shell: None,
             curr_cells: Vec::new(),
             prev_cells: Vec::new(),
+            render_scratch: RenderScratch::new(),
             screen_size: (0, 0),
             #[cfg(unix)]
             pending_suspend: false,

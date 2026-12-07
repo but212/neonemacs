@@ -3,7 +3,6 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
@@ -18,6 +17,45 @@ pub enum TokenKind {
     String,
     Comment,
     Number,
+}
+
+/// Reusable scratch buffers for single-line syntax highlighting (`I-18` value-passing).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HighlightScratch {
+    tokens: Vec<TokenKind>,
+    multi_buf: Vec<u8>,
+}
+
+impl HighlightScratch {
+    /// Creates an empty `HighlightScratch` with no heap allocations.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            tokens: Vec::new(),
+            multi_buf: Vec::new(),
+        }
+    }
+
+    /// Returns the highlighted token kinds from the last `highlight_line_with_scratch` call.
+    #[must_use]
+    pub fn tokens(&self) -> &[TokenKind] {
+        &self.tokens
+    }
+
+    /// Clears both buffers and shrinks any capacity exceeding `max_bytes`.
+    #[must_use]
+    pub fn trim_to(mut self, max_bytes: usize) -> Self {
+        self.tokens.clear();
+        self.multi_buf.clear();
+        let max_tokens = max_bytes / core::mem::size_of::<TokenKind>().max(1);
+        if self.tokens.capacity() > max_tokens {
+            self.tokens.shrink_to(max_tokens);
+        }
+        if self.multi_buf.capacity() > max_bytes {
+            self.multi_buf.shrink_to(max_bytes);
+        }
+        self
+    }
 }
 
 /// Line-boundary lexer state for multi-line constructs (I-51).
@@ -193,6 +231,28 @@ impl SyntaxDef {
         budget: usize,
     ) -> Vec<TokenKind> {
         highlight_line_impl(Some(self), text, range, start_state, Some(budget)).0
+    }
+
+    /// Tokenizes a line preview into `scratch`, reusing its internal buffers across calls.
+    #[must_use]
+    pub fn highlight_line_with_scratch(
+        &self,
+        text: &Doc,
+        range: Range<usize>,
+        start_state: LexState,
+        budget: usize,
+        mut scratch: HighlightScratch,
+    ) -> HighlightScratch {
+        let _ = highlight_line_into_buf(
+            Some(self),
+            text,
+            range,
+            start_state,
+            Some(budget),
+            &mut scratch.tokens,
+            &mut scratch.multi_buf,
+        );
+        scratch
     }
 
     /// Returns the uniform style for a heading-only definition, or `None` for other definitions.
@@ -434,50 +494,84 @@ fn highlight_line_impl(
     start_state: LexState,
     budget: Option<usize>,
 ) -> (Vec<TokenKind>, LexState) {
+    let mut tokens = Vec::new();
+    let mut multi_buf = Vec::new();
+    let end_state = highlight_line_into_buf(
+        syntax,
+        doc,
+        range,
+        start_state,
+        budget,
+        &mut tokens,
+        &mut multi_buf,
+    );
+    (tokens, end_state)
+}
+
+fn highlight_line_into_buf(
+    syntax: Option<&SyntaxDef>,
+    doc: &Doc,
+    range: Range<usize>,
+    start_state: LexState,
+    budget: Option<usize>,
+    tokens: &mut Vec<TokenKind>,
+    multi_buf: &mut Vec<u8>,
+) -> LexState {
     let total = doc.total_bytes();
     let start = range.start.min(total);
     let end = range.end.min(total);
     if start >= end {
-        return (Vec::new(), start_state);
+        tokens.clear();
+        return start_state;
     }
     let len = end - start;
     let Some(syntax) = syntax else {
-        return (vec![TokenKind::Normal; len], LexState::Normal);
+        tokens.clear();
+        tokens.resize(len, TokenKind::Normal);
+        return LexState::Normal;
     };
 
     let aligned_start = doc.floor_boundary(start);
     let aligned = aligned_start..doc.ceil_boundary(end);
     if budget.is_some_and(|limit| syntax.tokenization_cost(aligned.len()) > limit) {
-        return (Vec::new(), start_state);
+        tokens.clear();
+        return start_state;
     }
-    let (mut tokens, end_state) = highlight_aligned(syntax, doc, aligned, start_state);
+    let end_state = highlight_aligned_into(syntax, doc, aligned, start_state, tokens, multi_buf);
     if start != aligned_start {
         let skip = start - aligned_start;
         tokens.copy_within(skip..skip + len, 0);
     }
     tokens.truncate(len);
-    (tokens, end_state)
+    end_state
 }
 
-fn highlight_aligned(
+fn highlight_aligned_into(
     syntax: &SyntaxDef,
     doc: &Doc,
     range: Range<usize>,
     start_state: LexState,
-) -> (Vec<TokenKind>, LexState) {
+    tokens: &mut Vec<TokenKind>,
+    multi_buf: &mut Vec<u8>,
+) -> LexState {
     if let Some(prefix) = syntax.heading_prefix() {
-        return (
-            vec![heading_style(doc, range.clone(), prefix.as_bytes()); range.len()],
-            LexState::Normal,
+        tokens.clear();
+        tokens.resize(
+            range.len(),
+            heading_style(doc, range, prefix.as_bytes()),
         );
+        return LexState::Normal;
     }
     let len = range.len();
 
-    let mut single_slice_tokens: Option<(Vec<TokenKind>, LexState)> = None;
-    let mut multi_buf: Vec<u8> = Vec::new();
+    let mut single_slice_state: Option<LexState> = None;
+    multi_buf.clear();
     let _ = doc.try_for_each_slice(range, |chunk| {
         if multi_buf.is_empty() && chunk.len() == len {
-            single_slice_tokens = Some(LineLexer::new(syntax, chunk, start_state).tokenize());
+            let buf = core::mem::take(tokens);
+            let (out, state) = LineLexer::new_with_buf(syntax, chunk, start_state, buf).tokenize();
+            *tokens = out;
+            single_slice_state = Some(state);
             return ControlFlow::Break(());
         }
         if multi_buf.is_empty() {
@@ -487,8 +581,12 @@ fn highlight_aligned(
         ControlFlow::Continue(())
     });
 
-    single_slice_tokens
-        .unwrap_or_else(|| LineLexer::new(syntax, &multi_buf, start_state).tokenize())
+    single_slice_state.unwrap_or_else(|| {
+        let buf = core::mem::take(tokens);
+        let (out, state) = LineLexer::new_with_buf(syntax, multi_buf, start_state, buf).tokenize();
+        *tokens = out;
+        state
+    })
 }
 
 /// Pure state-transition single-line lexer (I-51).
@@ -502,8 +600,14 @@ struct LineLexer<'a> {
 }
 
 impl<'a> LineLexer<'a> {
-    fn new(syntax: &'a SyntaxDef, bytes: &'a [u8], state: LexState) -> Self {
-        let n = bytes.len();
+    fn new_with_buf(
+        syntax: &'a SyntaxDef,
+        bytes: &'a [u8],
+        state: LexState,
+        mut out: Vec<TokenKind>,
+    ) -> Self {
+        out.clear();
+        out.resize(bytes.len(), TokenKind::Normal);
         let comment_bytes = syntax
             .line_comment()
             .filter(|p| !p.is_empty())
@@ -511,7 +615,7 @@ impl<'a> LineLexer<'a> {
         Self {
             bytes,
             syntax,
-            out: vec![TokenKind::Normal; n],
+            out,
             pos: 0,
             state,
             comment_bytes,
@@ -838,6 +942,7 @@ const fn is_ident_byte(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
+    use alloc::vec;
 
     use super::*;
     use alloc::borrow::ToOwned;
@@ -1380,5 +1485,73 @@ mod tests {
         );
         assert_eq!(state, LexState::Normal);
         assert_eq!(tokens[0], TokenKind::Keyword);
+    }
+
+    #[test]
+    fn highlight_line_with_scratch_matches_within_budget_and_reuses_capacity() {
+        let def = SyntaxDef::new(
+            "rust",
+            vec!["rs".to_string()],
+            Vec::new(),
+            Some("//".to_string()),
+            vec!["let".to_string(), "fn".to_string()],
+            vec!["usize".to_string()],
+            false,
+        );
+        let long_line = "let x: usize = 42; // trailing comment";
+        let short_line = "fn main() {}";
+        // Build a multi-slice Doc to exercise multi_buf reuse as well.
+        let half = long_line.len() / 2;
+        let doc_multi = Doc::from_bytes(&long_line.as_bytes()[..half])
+            .apply(crate::Replace {
+                offset: half,
+                delete_len: 0,
+                insert: Doc::from_bytes(&long_line.as_bytes()[half..]),
+            })
+            .expect("valid insert")
+            .0;
+
+        let expected_long =
+            def.highlight_line_within_budget(&doc_multi, 0..long_line.len(), LexState::Normal, 4096);
+        let mut scratch = HighlightScratch::new();
+        scratch = def.highlight_line_with_scratch(
+            &doc_multi,
+            0..long_line.len(),
+            LexState::Normal,
+            4096,
+            scratch,
+        );
+        assert_eq!(scratch.tokens(), expected_long.as_slice());
+        let cap_after_long = scratch.tokens.capacity();
+        assert!(cap_after_long >= long_line.len());
+
+        let doc_short = Doc::from_bytes(short_line.as_bytes());
+        let expected_short =
+            def.highlight_line_within_budget(&doc_short, 0..short_line.len(), LexState::Normal, 4096);
+        scratch = def.highlight_line_with_scratch(
+            &doc_short,
+            0..short_line.len(),
+            LexState::Normal,
+            4096,
+            scratch,
+        );
+        assert_eq!(scratch.tokens(), expected_short.as_slice());
+        assert_eq!(scratch.tokens.capacity(), cap_after_long);
+
+        // Over-budget clears tokens without losing capacity.
+        scratch = def.highlight_line_with_scratch(
+            &doc_multi,
+            0..long_line.len(),
+            LexState::Normal,
+            1,
+            scratch,
+        );
+        assert!(scratch.tokens().is_empty());
+
+        // trim_to shrinks oversized buffers down to cap.
+        scratch = scratch.trim_to(8);
+        assert!(scratch.tokens().is_empty());
+        assert!(scratch.tokens.capacity() <= 8);
+        assert!(scratch.multi_buf.capacity() <= 8);
     }
 }

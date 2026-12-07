@@ -5,9 +5,10 @@
 use crate::core::render::Rect;
 use crate::core::width::{Metrics, column, pos_and_column, unit_width};
 use crate::core::{
-    Buffer, Doc, Editor, LexState, Mode, Prefix, SyntaxDef, TokenKind, Unit, Window, line_at,
-    unit_char,
+    Buffer, Doc, Editor, HighlightScratch, LexState, Mode, Prefix, SyntaxDef, TokenKind, Unit,
+    Window, line_at, unit_char,
 };
+use std::fmt::Write as _;
 
 /// Inline-first UTF-8 cell glyph storage (avoids heap allocation for ASCII/single chars,
 /// falling back to `String` only when combining marks exceed 4 UTF-8 bytes).
@@ -248,6 +249,35 @@ pub(crate) fn frame(ed: &Editor, cols: usize, rows: usize) -> Frame {
     }
 }
 
+/// Reusable per-frame scratch buffers for terminal cell-grid assembly.
+#[derive(Debug, Default)]
+pub struct RenderScratch {
+    highlight: HighlightScratch,
+    status_buf: String,
+}
+
+impl RenderScratch {
+    /// Creates an empty `RenderScratch` with no heap allocations.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            highlight: HighlightScratch::new(),
+            status_buf: String::new(),
+        }
+    }
+
+    /// Clears scratch buffers and shrinks capacity exceeding `LINE_SCAN_BYTES` (64 KiB)
+    /// so long-running sessions keep bounded RSS.
+    pub fn trim_to_cap(&mut self) {
+        self.status_buf.clear();
+        if self.status_buf.capacity() > LINE_SCAN_BYTES {
+            self.status_buf.shrink_to(LINE_SCAN_BYTES);
+        }
+        let highlight = std::mem::take(&mut self.highlight);
+        self.highlight = highlight.trim_to(LINE_SCAN_BYTES);
+    }
+}
+
 /// Renders `windows` into `grid` in-place (`grid.len() == cols * rows`), returning the cursor `(x, y)`.
 /// Reuses `grid`'s allocation when `cols * rows` is unchanged.
 pub fn render_windows_into(
@@ -256,6 +286,19 @@ pub fn render_windows_into(
     rows: usize,
     windows: Vec<(Window, Rect)>,
     grid: &mut Vec<Cell>,
+) -> (usize, usize) {
+    let mut scratch = RenderScratch::new();
+    render_windows_with_scratch(ed, cols, rows, windows, grid, &mut scratch)
+}
+
+/// Renders `windows` into `grid` in-place while reusing `scratch` across lines and frames.
+pub fn render_windows_with_scratch(
+    ed: &Editor,
+    cols: usize,
+    rows: usize,
+    windows: Vec<(Window, Rect)>,
+    grid: &mut Vec<Cell>,
+    scratch: &mut RenderScratch,
 ) -> (usize, usize) {
     let len = cols * rows;
     if grid.len() == len {
@@ -283,20 +326,32 @@ pub fn render_windows_into(
         };
         let point = w.point.min(buf.text().total_bytes());
         let point_col = column(buf.text(), point, m);
-        let (row, col) =
-            window_cells_into(grid, cols, rows, syntax, buf, &w, area, m, marks, point_col);
+        let (row, col) = window_cells_into(
+            grid,
+            cols,
+            rows,
+            syntax,
+            buf,
+            &w,
+            area,
+            m,
+            marks,
+            point_col,
+            &mut scratch.highlight,
+        );
         let status_row = area.y + area.h.saturating_sub(1);
         if status_row < rows && area.x < cols {
             let max_w = area.w.min(cols - area.x);
             let start = status_row * cols + area.x;
-            fit_into(
-                grid,
-                start,
-                max_w,
-                &status_text_with_col(buf, w.point, point_col, area.w, m),
-                '-',
+            write_status_text_into(
+                buf,
+                w.point,
+                point_col,
+                area.w,
                 m,
+                &mut scratch.status_buf,
             );
+            fit_into(grid, start, max_w, &scratch.status_buf, '-', m);
         }
         if i == ed.windows().selected() {
             cursor = (area.x + col, area.y + row);
@@ -326,6 +381,7 @@ pub fn render_windows_into(
         fit_into(grid, start, cols, message, ' ', m);
     }
 
+    scratch.trim_to_cap();
     cursor
 }
 
@@ -342,6 +398,7 @@ fn window_cells_into(
     metrics: Metrics,
     marks: &[Option<(usize, usize)>],
     point_col: usize,
+    highlight: &mut HighlightScratch,
 ) -> (usize, usize) {
     let text = buf.text();
     let height = area.text_height();
@@ -373,7 +430,7 @@ fn window_cells_into(
                 };
                 Some((def, state))
             });
-            line_cells_into(
+            line_cells_with_scratch(
                 &mut grid[row_start..row_start + max_w],
                 line_syntax,
                 text,
@@ -381,6 +438,7 @@ fn window_cells_into(
                 window.left_col,
                 metrics,
                 marks,
+                highlight,
             );
         }
         start = next.unwrap_or(total);
@@ -403,9 +461,7 @@ fn append_combining_mark(cells: &mut [Cell], mark: char) {
     }
 }
 
-/// Writes cells of one line from `left` across `width` columns into `cells`.
-/// A line cut at the right edge or by the viewport scan limit shows `$` in the last column (A5).
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 fn line_cells_into(
     cells: &mut [Cell],
     syntax: Option<(&SyntaxDef, LexState)>,
@@ -414,6 +470,32 @@ fn line_cells_into(
     left: usize,
     metrics: Metrics,
     marks: &[Option<(usize, usize)>],
+) {
+    let mut scratch = HighlightScratch::new();
+    line_cells_with_scratch(
+        cells,
+        syntax,
+        text,
+        line,
+        left,
+        metrics,
+        marks,
+        &mut scratch,
+    );
+}
+
+/// Writes cells of one line from `left` across `width` columns into `cells`.
+/// A line cut at the right edge or by the viewport scan limit shows `$` in the last column (A5).
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn line_cells_with_scratch(
+    cells: &mut [Cell],
+    syntax: Option<(&SyntaxDef, LexState)>,
+    text: &Doc,
+    line: std::ops::Range<usize>,
+    left: usize,
+    metrics: Metrics,
+    marks: &[Option<(usize, usize)>],
+    highlight: &mut HighlightScratch,
 ) {
     let (start, end) = (line.start, line.end);
     let width = cells.len();
@@ -428,7 +510,7 @@ fn line_cells_into(
     let heading_style = syntax.and_then(|(def, _)| {
         def.heading_style_within_budget(text, start..end, LINE_HIGHLIGHT_WORK_BUDGET)
     });
-    let token_kinds = if let Some((def, start_state)) = syntax
+    let has_tokens = if let Some((def, start_state)) = syntax
         && heading_style.is_none()
     {
         let scan_end = if long_line {
@@ -445,17 +527,23 @@ fn line_cells_into(
         } else {
             Some(end)
         };
-        scan_end.map_or_else(Vec::new, |end| {
-            def.highlight_line_within_budget(
+        if let Some(end) = scan_end {
+            let scratch = std::mem::take(highlight);
+            *highlight = def.highlight_line_with_scratch(
                 text,
                 start..end,
                 start_state,
                 LINE_HIGHLIGHT_WORK_BUDGET,
-            )
-        })
+                scratch,
+            );
+            true
+        } else {
+            false
+        }
     } else {
-        Vec::new()
+        false
     };
+    let token_kinds = if has_tokens { highlight.tokens() } else { &[] };
 
     let draw_end = text.floor_boundary(pos.saturating_add(LINE_SCAN_BYTES).min(end));
     let mut base_visible = false;
@@ -584,6 +672,7 @@ fn glyph(c: char, w: usize) -> ([CellGlyph; 3], usize) {
     )
 }
 
+#[cfg(test)]
 fn status_text_with_col(
     buf: &Buffer,
     point: usize,
@@ -591,6 +680,19 @@ fn status_text_with_col(
     width: usize,
     m: Metrics,
 ) -> String {
+    let mut out = String::new();
+    write_status_text_into(buf, point, display_col, width, m, &mut out);
+    out
+}
+
+fn write_status_text_into(
+    buf: &Buffer,
+    point: usize,
+    display_col: usize,
+    width: usize,
+    m: Metrics,
+    out: &mut String,
+) {
     let mark = if buf.modified() { "**" } else { "--" };
     let view = if buf.view_only() { " (view)" } else { "" };
     let percent = (point as u128 * 100)
@@ -599,17 +701,22 @@ fn status_text_with_col(
     let text = buf.text();
     let line = line_at(text, point) + 1;
     let col = display_col + 1;
-    let head = format!("-{mark}-  {}{view}", buf.name());
+    let name = buf.name();
     let eol = buf.eol().label();
-    let pos = format!("{line}:{col}");
-    [
-        format!("{head}  {eol}  {pos}  {percent}%"),
-        format!("{head}  {pos}  {percent}%"),
-    ]
-    .into_iter()
+
+    out.clear();
+    let _ = write!(out, "-{mark}-  {name}{view}  {eol}  {line}:{col}  {percent}%");
     // The modeline uses fixed-width control glyphs, not document tab stops.
-    .find(|s| s.chars().map(|c| m.char(c)).sum::<usize>() <= width)
-    .unwrap_or_else(|| format!("{head}  {pos}"))
+    if out.chars().map(|c| m.char(c)).sum::<usize>() <= width {
+        return;
+    }
+    out.clear();
+    let _ = write!(out, "-{mark}-  {name}{view}  {line}:{col}  {percent}%");
+    if out.chars().map(|c| m.char(c)).sum::<usize>() <= width {
+        return;
+    }
+    out.clear();
+    let _ = write!(out, "-{mark}-  {name}{view}  {line}:{col}");
 }
 
 /// Drops leading characters until at least `cells` display columns are gone. Returns the rest and the columns dropped.
@@ -1813,5 +1920,44 @@ mod tests {
         assert_eq!(f.row(2)[0].glyph, "가\u{0301}");
         assert_eq!(f.row(2)[1].glyph, "");
         assert_eq!(f.row(2)[2].glyph, "x");
+    }
+
+    #[test]
+    fn render_windows_with_scratch_matches_render_windows_into_and_trims_to_cap() {
+        use crate::core::SyntaxDef;
+        use crate::core::render::scroll_with_areas;
+
+        let def = SyntaxDef::new(
+            "rust",
+            vec![],
+            vec!["*scratch*".into()],
+            Some("//".into()),
+            vec!["let".into(), "fn".into()],
+            vec!["usize".into()],
+            false,
+        );
+        let code = "fn main() {\n    let x: usize = 1; // ok\n}\n";
+        let ed = Editor::new(Config::default())
+            .with_syntax_registry(|reg| reg.register(def))
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(code.as_bytes())));
+        let (ed, windows) = scroll_with_areas(ed, 40, 6);
+
+        let mut expected_grid = Vec::new();
+        let expected_cursor = render_windows_into(&ed, 40, 6, windows.clone(), &mut expected_grid);
+
+        let mut scratch = RenderScratch::new();
+        let mut actual_grid = Vec::new();
+        let actual_cursor =
+            render_windows_with_scratch(&ed, 40, 6, windows, &mut actual_grid, &mut scratch);
+
+        assert_eq!(actual_cursor, expected_cursor);
+        assert_eq!(actual_grid, expected_grid);
+
+        // Oversized status buffer is trimmed down to LINE_SCAN_BYTES on trim_to_cap.
+        scratch.status_buf.reserve(LINE_SCAN_BYTES * 2);
+        assert!(scratch.status_buf.capacity() > LINE_SCAN_BYTES);
+        scratch.trim_to_cap();
+        assert!(scratch.status_buf.is_empty());
+        assert!(scratch.status_buf.capacity() <= LINE_SCAN_BYTES);
     }
 }
