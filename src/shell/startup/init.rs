@@ -9,7 +9,7 @@ use std::path::Path;
 
 use mlua::Lua;
 
-use crate::core::{Buffer, Config, Editor, record_init_error};
+use crate::core::{Editor, record_init_error};
 use crate::shell::{RecoveryPolicy, lua, run_source, xdg_env_path};
 
 /// What was found at the `init.lua` path.
@@ -49,13 +49,13 @@ pub fn init_source() -> InitSource {
 }
 
 /// The editor and Lua state with only the bundled scripts applied.
-fn bundled(cwd: &Path, probe: &RecoveryPolicy) -> mlua::Result<(Editor, Lua)> {
+fn bundled(ed: Editor, cwd: &Path, probe: &RecoveryPolicy) -> mlua::Result<(Editor, Lua)> {
     let cwd = cwd
         .to_str()
         .ok_or_else(|| mlua::Error::external("working directory path is not valid UTF-8"))?
         .to_owned();
     let lua = lua::new_state()?;
-    let ed = lua::bootstrap(Editor::new(Config::default()).with_cwd(cwd), &lua, probe);
+    let ed = lua::bootstrap(ed.with_cwd(cwd), &lua, probe);
     Ok((ed, lua))
 }
 
@@ -84,21 +84,6 @@ fn located(e: &mlua::Error) -> String {
     }
 }
 
-/// Gives the scratch buffer the configured `default-eol`. It exists before `init.lua` runs.
-/// A scratch buffer that `init.lua` edited keeps the line ending the edits left.
-fn scratch_takes_default_eol(ed: Editor) -> Editor {
-    let eol = ed.config().default_eol();
-    let scratch = ed
-        .buffers()
-        .iter()
-        .find(|b| b.backing().is_scratch())
-        .map(Buffer::id);
-    match scratch {
-        Some(id) => ed.with_buffer(id, |b| if b.modified() { b } else { b.set_eol(eol) }),
-        None => ed,
-    }
-}
-
 #[derive(Debug)]
 pub enum ConfigureError {
     Bootstrap(mlua::Error),
@@ -122,13 +107,17 @@ pub fn configure(
 ) -> Result<(Editor, Lua), ConfigureError> {
     let text = match source {
         InitSource::Unreadable { reason } => return Err(ConfigureError::Rejected(reason)),
-        InitSource::Absent => return bundled(cwd, probe).map_err(ConfigureError::Bootstrap),
+        InitSource::Absent => {
+            return bundled(Editor::default(), cwd, probe).map_err(ConfigureError::Bootstrap);
+        }
         InitSource::Loaded(text) => text,
     };
-    let (ed, lua) = bundled(cwd, probe).map_err(ConfigureError::Bootstrap)?;
-    let (ed, result) = run_source(ed, &lua, "=init.lua", &text, probe);
-    result.map_err(|e| ConfigureError::Rejected(located(&e)))?;
-    Ok((scratch_takes_default_eol(ed), lua))
+    Editor::configure_startup(|ed| {
+        let (ed, lua) = bundled(ed, cwd, probe).map_err(ConfigureError::Bootstrap)?;
+        let (ed, result) = run_source(ed, &lua, "=init.lua", &text, probe);
+        result.map_err(|e| ConfigureError::Rejected(located(&e)))?;
+        Ok((ed, lua))
+    })
 }
 
 /// Builds the editor a session starts with. A rejected `init.lua` is logged and echoed (I-55).
@@ -144,7 +133,7 @@ pub fn start(
         Ok(candidate) => Ok(candidate),
         Err(ConfigureError::Bootstrap(error)) => Err(error),
         Err(ConfigureError::Rejected(reason)) => {
-            let (ed, lua) = bundled(cwd, probe)?;
+            let (ed, lua) = bundled(Editor::default(), cwd, probe)?;
             Ok((record_init_error(ed, &reason), lua))
         }
     }
@@ -214,6 +203,16 @@ mod tests {
             Some("forward-char")
         );
         assert_eq!(ed.message(), "");
+    }
+
+    #[test]
+    fn a_reserved_binding_rejects_the_init_candidate() {
+        let source = InitSource::Loaded(
+            "set(\"fill-column\", 85)\nbind(\"C-x C-g\", \"forward-char\")".to_owned(),
+        );
+        let (ed, _) = start(Path::new(""), source, &RecoveryPolicy::Disabled).unwrap();
+        assert_ne!(ed.config().fill_column(), 85);
+        assert_eq!(ed.keymap().lookup(&parse_key_seq("C-x C-g").unwrap()), None);
     }
 
     fn first_line_of_rejection(src: &str) -> String {
@@ -299,6 +298,32 @@ mod tests {
         assert_eq!(ed.buffer().name(), "*scratch*");
         assert_eq!(ed.buffer().eol(), Eol::Crlf);
         assert!(!ed.buffer().modified());
+    }
+
+    #[test]
+    fn default_eol_reaches_a_read_only_startup_scratch() {
+        let (ed, _) = loaded(r#"set("default-eol", "crlf"); run("view-mode")"#).unwrap();
+        assert!(ed.buffer().view_only());
+        assert_eq!(ed.buffer().eol(), Eol::Crlf);
+        assert!(!ed.buffer().modified());
+        assert!(ed.buffer().undo().groups().is_empty());
+    }
+
+    #[test]
+    fn default_eol_reaches_scratch_after_text_only_undo() {
+        let (ed, _) =
+            loaded(r#"buffer.insert(0, "x"); run("undo"); set("default-eol", "crlf")"#).unwrap();
+        assert_eq!(ed.buffer().text().total_bytes(), 0);
+        assert!(!ed.buffer().modified());
+        assert_eq!(ed.buffer().eol(), Eol::Crlf);
+    }
+
+    #[test]
+    fn default_eol_does_not_override_an_undone_eol_edit() {
+        let (ed, _) =
+            loaded(r#"run("toggle-eol"); run("undo"); set("default-eol", "crlf")"#).unwrap();
+        assert!(!ed.buffer().modified());
+        assert_eq!(ed.buffer().eol(), Eol::Lf);
     }
 
     #[test]

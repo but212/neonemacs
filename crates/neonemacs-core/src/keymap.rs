@@ -131,7 +131,7 @@ pub fn parse_keys(s: &str) -> Result<Vec<Key>, String> {
     s.split_whitespace().map(parse_key).collect()
 }
 
-/// A binding is a single key or a key following `C-x` (I-12).
+/// A single key or a key following `C-x`, not necessarily bindable (I-12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeySeq {
     Single(Key),
@@ -148,7 +148,61 @@ impl KeySeq {
     }
 }
 
-/// Parses a binding key sequence. Only single keys or C-x 2-key sequences are valid bindings (I-12).
+/// Key prefix waiting for its second key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prefix {
+    None,
+    CtlX,
+    Meta,
+}
+
+pub(crate) enum ReservedKey {
+    Cancel,
+    Prefix(Prefix),
+}
+
+impl Prefix {
+    pub(crate) fn lookup_key(self, key: Key) -> Result<KeySeq, ReservedKey> {
+        if key == Key::ctrl('g') {
+            return Err(ReservedKey::Cancel);
+        }
+        match self {
+            Self::None if key == Key::ctrl('x') => Err(ReservedKey::Prefix(Self::CtlX)),
+            Self::None if key == Key::plain(Code::Esc) => Err(ReservedKey::Prefix(Self::Meta)),
+            _ => Ok(self.sequence(key)),
+        }
+    }
+
+    /// Forms a lookup key without interpreting a rewritten alias as a fresh key event.
+    pub(crate) const fn sequence(self, key: Key) -> KeySeq {
+        match self {
+            Self::None => KeySeq::Single(key),
+            Self::CtlX => KeySeq::CtlX(key),
+            Self::Meta => KeySeq::Single(key.with_meta()),
+        }
+    }
+}
+
+/// A key sequence that normal-mode dispatch does not reserve for cancellation or a prefix (I-12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BindableKeySeq(KeySeq);
+
+impl TryFrom<KeySeq> for BindableKeySeq {
+    type Error = String;
+
+    fn try_from(seq: KeySeq) -> Result<Self, Self::Error> {
+        let (prefix, key) = match seq {
+            KeySeq::Single(key) => (Prefix::None, key),
+            KeySeq::CtlX(key) => (Prefix::CtlX, key),
+        };
+        prefix
+            .lookup_key(key)
+            .map(Self)
+            .map_err(|_| format!("reserved key sequence: '{}'", seq.describe()))
+    }
+}
+
+/// Parses a single key or C-x two-key sequence (I-12), including reserved sequences.
 ///
 /// # Errors
 /// Returns an error message if `s` is empty, contains unrecognized keys, or is an unsupported sequence.
@@ -299,17 +353,17 @@ pub struct Keymap {
 
 impl Keymap {
     #[must_use]
-    pub fn bind(mut self, keys: KeySeq, name: &str) -> Self {
-        self.bindings.insert(keys, name.to_owned());
+    pub fn bind(mut self, keys: BindableKeySeq, name: &str) -> Self {
+        self.bindings.insert(keys.0, name.to_owned());
         self
     }
 
     /// Binds `keys` parsed from string notation to command `name`.
     ///
     /// # Errors
-    /// Returns an error message if `keys` notation cannot be parsed or is unsupported.
+    /// Returns an error message if the notation cannot be parsed or the sequence is reserved.
     pub fn bind_str(self, keys: &str, name: &str) -> Result<Self, String> {
-        Ok(self.bind(parse_key_seq(keys)?, name))
+        Ok(self.bind(parse_key_seq(keys)?.try_into()?, name))
     }
 
     #[must_use]
@@ -338,7 +392,7 @@ impl Keymap {
     /// The survival set (§3), plus `M-x` (§4).
     ///
     /// # Panics
-    /// Panics if static survival key sequences fail to parse.
+    /// Panics if a static survival key sequence is invalid or reserved.
     #[must_use]
     pub fn survival() -> Self {
         let mut map = Self::default();
@@ -369,7 +423,9 @@ impl Keymap {
             ("M-x", "execute-extended-command"),
         ];
         for (keys, name) in bindings {
-            map = map.bind_str(keys, name).expect("survival keys parse");
+            map = map
+                .bind_str(keys, name)
+                .expect("survival keys are bindable");
         }
         map
     }
@@ -404,6 +460,22 @@ mod tests {
         assert!(parse_key_seq("").is_err());
         assert!(parse_key_seq("a b").is_err());
         assert!(parse_key_seq("C-x C-f C-s").is_err());
+    }
+
+    #[test]
+    fn reserved_keys_parse_but_cannot_be_bound() {
+        for notation in ["C-g", "ESC", "C-x", "C-x C-g"] {
+            assert!(parse_key_seq(notation).is_ok());
+            assert!(
+                Keymap::default().bind_str(notation, "undo").is_err(),
+                "{notation}"
+            );
+        }
+        for notation in ["C-x ESC", "C-x C-x", "C-M-g", "M-ESC"] {
+            let seq = parse_key_seq(notation).unwrap();
+            let map = Keymap::default().bind_str(notation, "undo").unwrap();
+            assert_eq!(map.lookup(&seq), Some("undo"), "{notation}");
+        }
     }
 
     #[test]

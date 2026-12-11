@@ -94,6 +94,8 @@ impl SetItem {
 
 impl Class {
     fn matches(&self, c: char, fold: bool) -> bool {
+        #[cfg(test)]
+        tests::CLASS_CHECKS.with(|checks| checks.set(checks.get() + 1));
         if c == '\n' {
             return false;
         }
@@ -295,8 +297,17 @@ fn run_single_star(
     let Node::Atom { class, .. } = &nodes[star] else {
         unreachable!("compiled star index points to an atom");
     };
-    let mut end = star_end(class, text, start, fold);
-    let suffix = &nodes[star + 1..];
+    let end = star_end(class, text, start, fold);
+    run_star_suffix(&nodes[star + 1..], text, start, end, fold)
+}
+
+fn run_star_suffix(
+    suffix: &[Node],
+    text: &Doc,
+    start: usize,
+    mut end: usize,
+    fold: bool,
+) -> Option<usize> {
     loop {
         if let Some(hit) = run_greedy(suffix, text, end, fold) {
             return Some(hit);
@@ -686,14 +697,37 @@ fn find_by_unit(
     fold: bool,
     reverse: bool,
 ) -> Option<(usize, usize)> {
+    let first = pat.nodes.split_first();
+    let leading_star = match (pat.repetition, first) {
+        (Repetition::Single(0), Some((Node::Atom { class, .. }, suffix))) => Some((class, suffix)),
+        _ => None,
+    };
+    let mut failed_through = None;
     let mut matches = pat.matcher(text, fold);
     let step = |pos, unit, len| {
-        let end = match pat.nodes.split_first() {
-            Some((Node::Atom { class, star: false }, _)) => class
-                .matches(unit_char(unit), fold)
-                .then(|| matches(1, pos + len))
-                .flatten(),
-            _ => matches(0, pos),
+        let end = if let Some((class, suffix)) = leading_star {
+            match failed_through {
+                // Consuming even one unit reaches the adjacent candidate, which failed.
+                Some(_) if reverse => run_greedy(suffix, text, pos, fold),
+                // These starts can only reach suffix positions already ruled out.
+                Some(end) if pos <= end => None,
+                _ => {
+                    let end = star_end(class, text, pos, fold);
+                    let hit = run_star_suffix(suffix, text, pos, end, fold);
+                    if hit.is_none() {
+                        failed_through = Some(end);
+                    }
+                    hit
+                }
+            }
+        } else {
+            match first {
+                Some((Node::Atom { class, star: false }, _)) => class
+                    .matches(unit_char(unit), fold)
+                    .then(|| matches(1, pos + len))
+                    .flatten(),
+                _ => matches(0, pos),
+            }
         };
         end.map_or(ControlFlow::Continue(()), |end| {
             ControlFlow::Break((pos, end))
@@ -731,10 +765,17 @@ pub fn expand_replacement(replacement: &str, matched: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use alloc::format;
+    use core::cell::Cell;
 
     use super::*;
     use crate::{DocBuilder, MAX_SLICE_BYTES};
+
+    std::thread_local! {
+        pub(super) static CLASS_CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn text(s: &str) -> Doc {
         Doc::from_bytes(s.as_bytes())
@@ -798,6 +839,52 @@ mod tests {
                     (0..from).rev().find_map(hit),
                     "{query:?} from {from}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_leading_star_search_bounds_class_checks_for_a_star_b() {
+        let pat = Pattern::regex("a*b").unwrap();
+        for len in [128, 256] {
+            let doc = Doc::from_bytes(&vec![b'a'; len]);
+            for (find, from) in [
+                (find_forward as fn(_, _, _, _) -> _, 0),
+                (find_backward, len),
+            ] {
+                CLASS_CHECKS.set(0);
+                assert_eq!(find(&doc, &pat, from, false), None);
+                let checks = CLASS_CHECKS.get();
+                assert!(
+                    checks <= 2 * len,
+                    "{checks} checks for {len} units from {from}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leading_star_search_agrees_with_independent_candidates() {
+        let doc = text_with_seam(b"AA\n\xE9\xC3\xA9Baa\n", 6);
+        let total = doc.total_bytes();
+        for query in [
+            "a*b", "a*", ".*b", "é*b", "[^b]*b", "a*$", "a*^", "a*b$", "a*a",
+        ] {
+            let pat = Pattern::regex(query).unwrap();
+            for fold in [false, true] {
+                for from in 0..=total + 1 {
+                    let hit = |pos| pat.match_at(&doc, pos, fold).map(|end| (pos, end));
+                    assert_eq!(
+                        find_forward(&doc, &pat, from, fold),
+                        (from..=total).find_map(hit),
+                        "forward: {query:?} fold={fold} from={from}"
+                    );
+                    assert_eq!(
+                        find_backward(&doc, &pat, from, fold),
+                        (0..from.min(total)).rev().find_map(hit),
+                        "backward: {query:?} fold={fold} from={from}"
+                    );
+                }
             }
         }
     }

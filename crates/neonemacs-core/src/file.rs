@@ -8,12 +8,28 @@ use core::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskState {
-    Known { mtime: Duration, size: u64 },
+    Known(DiskCheckpoint),
+    /// The path was observed to be absent.
+    Missing,
+    /// No reliable baseline was recorded.
     Unknown,
 }
 
-/// The absolute path of a file. `resolve` is its only constructor, so two buffers visiting the
-/// same file hold equal values (I-37).
+/// File metadata shared by reads, inspections, and successful write replies (I-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskCheckpoint {
+    pub mtime: Duration,
+    pub size: u64,
+}
+
+impl From<DiskCheckpoint> for DiskState {
+    fn from(checkpoint: DiskCheckpoint) -> Self {
+        Self::Known(checkpoint)
+    }
+}
+
+/// A lexically resolved path key for a file-backed buffer (I-37).
+/// `resolve` is its only constructor. The key can be relative and does not identify filesystem aliases.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilePath(String);
 
@@ -49,23 +65,6 @@ fn split_prefix(path: &str) -> (&str, bool, &str) {
     ("", has_root, rest)
 }
 
-fn push_segments<'a>(mut segments: Vec<&'a str>, rest: &'a str, anchored: bool) -> Vec<&'a str> {
-    for seg in rest.split(['/', '\\']) {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if segments.last().is_some_and(|&s| s != "..") {
-                    segments.pop();
-                } else if !anchored {
-                    segments.push("..");
-                }
-            }
-            s => segments.push(s),
-        }
-    }
-    segments
-}
-
 impl FilePath {
     /// Joins `input` onto `cwd` and folds the result lexically: `.` is dropped and `..` removes the
     /// component before it. A relative path keeps the `..` it cannot fold. No link is followed, so
@@ -75,26 +74,40 @@ impl FilePath {
         let (cwd_prefix, cwd_root, cwd_rest) = split_prefix(cwd);
         let (in_prefix, in_root, in_rest) = split_prefix(input);
 
-        let (prefix, has_root, combined_first, combined_second) = if !in_prefix.is_empty() {
-            if !in_root && in_prefix.eq_ignore_ascii_case(cwd_prefix) {
-                (cwd_prefix, cwd_root, cwd_rest, in_rest)
+        let (prefix, has_root, base) =
+            if !in_prefix.is_empty() && (in_root || !in_prefix.eq_ignore_ascii_case(cwd_prefix)) {
+                (in_prefix, in_root, "")
+            } else if in_root {
+                (cwd_prefix, true, "")
             } else {
-                (in_prefix, in_root, in_rest, "")
-            }
-        } else if in_root {
-            (cwd_prefix, true, in_rest, "")
-        } else {
-            (cwd_prefix, cwd_root, cwd_rest, in_rest)
-        };
+                (cwd_prefix, cwd_root, cwd_rest)
+            };
 
-        let segments = push_segments(Vec::new(), combined_first, has_root);
-        let segments = push_segments(segments, combined_second, has_root);
+        let mut segments = Vec::new();
+        for segment in base.split(['/', '\\']).chain(in_rest.split(['/', '\\'])) {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    if segments.last().is_some_and(|&s| s != "..") {
+                        segments.pop();
+                    } else if !has_root {
+                        segments.push("..");
+                    }
+                }
+                s => segments.push(s),
+            }
+        }
 
         let mut out = prefix.replace('\\', "/");
         if has_root {
             out.push('/');
         }
-        out.push_str(&segments.join("/"));
+        for (index, segment) in segments.into_iter().enumerate() {
+            if index != 0 {
+                out.push('/');
+            }
+            out.push_str(segment);
+        }
         Self(out)
     }
 
@@ -107,9 +120,10 @@ impl FilePath {
     #[must_use]
     pub(crate) fn buffer_name(&self) -> &str {
         let (_, _, rest) = split_prefix(&self.0);
-        rest.rsplit(['/', '\\'])
-            .find(|s| !s.is_empty())
-            .filter(|&s| s != "." && s != "..")
+        rest.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|&s| !matches!(s, "" | "." | ".."))
             .unwrap_or(&self.0)
     }
 }
@@ -119,7 +133,7 @@ pub enum ReadOutcome {
     Missing,
     Loaded {
         doc: Doc,
-        disk: DiskState,
+        checkpoint: Option<DiskCheckpoint>,
         /// Detected line ending mode (`None` if no `\n` was seen).
         eol: Option<Eol>,
     },
@@ -143,18 +157,6 @@ pub enum Backing {
 }
 
 impl Backing {
-    #[must_use]
-    pub const fn file(path: FilePath, disk: DiskState) -> Self {
-        Self::File { path, disk }
-    }
-
-    /// The backing of the `*scratch*` buffer. Only the buffer pool and `switch-to-buffer` make it,
-    /// and only for a buffer named `*scratch*` (I-42).
-    #[must_use]
-    pub(crate) const fn scratch() -> Self {
-        Self::Scratch {}
-    }
-
     #[must_use]
     pub const fn is_scratch(&self) -> bool {
         matches!(self, Self::Scratch { .. })
@@ -180,14 +182,6 @@ impl Backing {
             Self::None | Self::Scratch { .. } => DiskState::Unknown,
         }
     }
-
-    #[must_use]
-    pub fn with_disk(self, disk: DiskState) -> Self {
-        match self {
-            Self::File { path, .. } => Self::File { path, disk },
-            other @ (Self::None | Self::Scratch { .. }) => other,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -203,23 +197,26 @@ mod tests {
         ///
         /// Panics if decoding or allocation fails.
         #[must_use]
-        pub fn from_bytes(disk: DiskState, raw: &[u8]) -> Self {
+        pub fn from_bytes(checkpoint: Option<DiskCheckpoint>, raw: &[u8]) -> Self {
             let (doc, eol) = EolStreamDecoder::new()
                 .try_push_chunk(raw)
                 .unwrap()
                 .try_finish()
                 .unwrap();
-            Self::Loaded { doc, disk, eol }
+            Self::Loaded {
+                doc,
+                checkpoint,
+                eol,
+            }
         }
     }
 
     #[test]
     fn scratch_backing_has_no_file() {
-        let b = Backing::scratch();
+        let b = Backing::Scratch {};
         assert!(b.is_scratch());
         assert_eq!(b.path(), None);
         assert_eq!(b.disk(), DiskState::Unknown);
-        assert_eq!(b.clone().with_disk(DiskState::Unknown), b);
         assert!(!Backing::None.is_scratch());
     }
 
@@ -236,6 +233,9 @@ mod tests {
             ("", "a/../../x", "../x"),
             (r"C:\work\proj", r"..\other\a.txt", "C:/work/other/a.txt"),
             (r"C:\work", r"C:\..\root.txt", "C:/root.txt"),
+            (r"C:\work", r"\root.txt", "C:/root.txt"),
+            (r"C:\work", r"D:\root.txt", "D:/root.txt"),
+            ("../base", "../../x", "../../x"),
             (
                 r"\\server\share\dir",
                 r"..\file.txt",
@@ -276,6 +276,11 @@ mod tests {
             "//server/share/"
         );
         assert_eq!(FilePath::resolve("/w", "a.txt").buffer_name(), "a.txt");
+        assert_eq!(
+            FilePath::resolve("", "C:note.txt").buffer_name(),
+            "note.txt"
+        );
+        assert_eq!(FilePath::resolve("", "C:..").buffer_name(), "C:..");
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub struct Window {
     pub point: usize,
     pub top: usize,
     pub left_col: usize,
-    /// Body rows at the last layout. 0 until the first render.
+    /// Text rows at the last layout, excluding the modeline. Initially 0.
     pub height: u32,
 }
 
@@ -135,11 +135,15 @@ impl Layout {
     pub fn map_windows(self, f: &impl Fn(Window) -> Window) -> Self {
         match self {
             Self::Leaf(w) => Self::Leaf(f(w)),
-            Self::Split { dir, first, second } => Self::Split {
+            Self::Split {
                 dir,
-                first: Box::new((*first).map_windows(f)),
-                second: Box::new((*second).map_windows(f)),
-            },
+                mut first,
+                mut second,
+            } => {
+                *first = (*first).map_windows(f);
+                *second = (*second).map_windows(f);
+                Self::Split { dir, first, second }
+            }
         }
     }
 }

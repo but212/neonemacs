@@ -4,13 +4,15 @@
 //! An interactive session handles `RunShell`, `ReloadInit`, and `Suspend` itself.
 
 use crate::Doc;
-use crate::buffer::BufferId;
+use crate::buffer::{BufferId, BufferRevision};
 use crate::config::ShellSpec;
 use crate::eol::Eol;
-use crate::file::{DiskState, FilePath, ReadOutcome};
+use crate::file::{DiskCheckpoint, FilePath, ReadOutcome};
 use crate::keymap::Key;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::{any::Any, marker::PhantomData};
 
 pub type Effects = Vec<Effect>;
 
@@ -21,11 +23,9 @@ pub enum Effect {
         target: StatTarget,
         path: FilePath,
     },
-    /// Writes buffer `id` to `path` atomically. Only after the I-04 check or a confirmation.
-    WriteFile {
-        id: BufferId,
-        path: FilePath,
-    },
+    /// Writes a buffer atomically after the I-04 check or a confirmation. The host must
+    /// return exactly one [`Event::Written`], including when it skips the write.
+    WriteFile(WriteRequest),
     /// Reads `path`. A file longer than `max_size` produces `ReadOutcome::TooLarge` without reading its body.
     ReadFile {
         target: ReadTarget,
@@ -52,6 +52,64 @@ pub enum Effect {
     Suspend,
 }
 
+/// The source binding and destination of a validated write. The host returns this request
+/// unchanged in [`Event::Written`]. Each attempt has a distinct identity, even if its paths
+/// are unchanged. An own-file save has the same source and destination.
+///
+/// ```compile_fail,E0616
+/// use neonemacs_core::{FilePath, effect::WriteRequest};
+/// fn retarget(mut request: WriteRequest, path: FilePath) {
+///     request.path = path;
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct WriteRequest {
+    id: BufferId,
+    source_path: Option<FilePath>,
+    path: FilePath,
+    attempt: Arc<()>,
+}
+
+impl PartialEq for WriteRequest {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.attempt, &other.attempt)
+    }
+}
+
+impl Eq for WriteRequest {}
+
+impl WriteRequest {
+    #[must_use]
+    pub const fn id(&self) -> BufferId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn source_path(&self) -> Option<&FilePath> {
+        self.source_path.as_ref()
+    }
+
+    #[must_use]
+    pub const fn path(&self) -> &FilePath {
+        &self.path
+    }
+
+    #[must_use]
+    pub(crate) fn new(id: BufferId, source_path: Option<FilePath>, path: FilePath) -> Self {
+        Self {
+            id,
+            source_path,
+            path,
+            attempt: Arc::new(()),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn save(id: BufferId, path: FilePath) -> Self {
+        Self::new(id, Some(path.clone()), path)
+    }
+}
+
 /// Why a disk state was read (I-04).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatTarget {
@@ -68,6 +126,14 @@ impl StatTarget {
             Self::Save(id) | Self::SaveAs(id) => id,
         }
     }
+}
+
+/// Result of inspecting a save destination, not a stored buffer checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatOutcome {
+    Missing,
+    Present(DiskCheckpoint),
+    Failed(String),
 }
 
 /// Why a file was read.
@@ -91,18 +157,53 @@ pub enum InitLoad {
 }
 
 /// Shell-issued cleanup token. The core only passes it back on a `y` or `n` answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryCleanup {
-    pub directory: Vec<u8>,
-    pub directory_id: [u64; 2],
-    pub snapshots: Vec<RecoverySnapshotRef>,
+/// Clones share the same token identity; separately issued tokens never compare equal.
+///
+/// ```compile_fail,E0609
+/// use neonemacs_core::effect::RecoveryCleanup;
+/// fn inspect(token: &RecoveryCleanup) -> usize {
+///     token.snapshots.len()
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use neonemacs_core::effect::RecoveryCleanup;
+/// struct HostAction;
+/// impl Drop for HostAction {
+///     fn drop(&mut self) { panic!("host code ran"); }
+/// }
+/// let _token = RecoveryCleanup::new::<HostAction>(HostAction);
+/// ```
+#[derive(Debug, Clone)]
+pub struct RecoveryCleanup(Arc<dyn Any + Send + Sync>);
+
+// Type erasure hides the issuer tag. No value of that type is stored or dropped.
+struct CleanupFrames<Issuer>(Vec<Vec<u8>>, PhantomData<fn() -> Issuer>);
+
+impl RecoveryCleanup {
+    /// Carries inert bytes tagged with an issuer-chosen type. Use a private tag
+    /// so callers cannot construct tokens accepted by the issuer.
+    #[must_use]
+    pub fn new<Issuer: 'static>(frames: Vec<Vec<u8>>) -> Self {
+        Self(Arc::new(CleanupFrames::<Issuer>(frames, PhantomData)))
+    }
+
+    /// Returns the byte frames only to a caller with the matching issuer tag.
+    #[must_use]
+    pub fn frames<Issuer: 'static>(&self) -> Option<&[Vec<u8>]> {
+        self.0
+            .downcast_ref::<CleanupFrames<Issuer>>()
+            .map(|frames| frames.0.as_slice())
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoverySnapshotRef {
-    pub name: Vec<u8>,
-    pub file_id: [u64; 2],
+impl PartialEq for RecoveryCleanup {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
+
+impl Eq for RecoveryCleanup {}
 
 /// Decoded crash recovery snapshot returned by `Event::RecoveryProbed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,12 +221,22 @@ pub enum Event {
     Disk {
         target: StatTarget,
         path: FilePath,
-        state: DiskState,
+        outcome: StatOutcome,
     },
+    /// Releases the pending write. A success reports a [`DiskCheckpoint`] and the written revision.
+    /// If replacement succeeded but metadata is unavailable, return an error that says so.
+    ///
+    /// ```compile_fail,E0308
+    /// use neonemacs_core::{BufferRevision, DiskState};
+    /// use neonemacs_core::effect::{Event, WriteRequest};
+    ///
+    /// fn missing_checkpoint(request: WriteRequest, revision: BufferRevision) -> Event {
+    ///     Event::Written { request, result: Ok((DiskState::Unknown, revision)) }
+    /// }
+    /// ```
     Written {
-        id: BufferId,
-        path: FilePath,
-        result: Result<DiskState, String>,
+        request: WriteRequest,
+        result: Result<(DiskCheckpoint, BufferRevision), String>,
     },
     FileRead {
         target: ReadTarget,
@@ -142,6 +253,7 @@ pub enum Event {
     ShellDone(Result<String, String>),
     /// Error text when the Lua command failed. The core shows its first line.
     LuaDone(Result<(), String>),
-    /// Answers `ReloadInit`.
+    /// Reports the session's `ReloadInit` outcome for messages and logging. The session
+    /// commits successful settings and the Lua state before sending this event.
     InitLoaded(InitLoad),
 }

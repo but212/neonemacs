@@ -1,24 +1,55 @@
 //! File I/O for the shell: reads, atomic saves, and disk state (§8, A2, A12).
 
-use crate::core::{DiskState, Doc, Eol, EolStreamDecoder, ReadOutcome};
-use crate::shell::registore::persist_with;
+use crate::core::effect::StatOutcome;
+use crate::core::{
+    DiskCheckpoint, DiskState, Doc, Eol, EolStreamDecoder, ReadOutcome, encode_doc_eol,
+};
+use registore::{SaveDestination, persist_checked};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
-fn state_of(meta: &fs::Metadata) -> DiskState {
+fn checkpoint_of(meta: &fs::Metadata) -> Option<DiskCheckpoint> {
     meta.modified()
-        .map_or(DiskState::Unknown, |mtime| DiskState::Known {
-            mtime: mtime
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default(),
-            size: meta.len(),
-        })
+        .ok()
+        .map(|mtime| disk_checkpoint(mtime, meta.len()))
 }
 
+fn disk_checkpoint(mtime: std::time::SystemTime, size: u64) -> DiskCheckpoint {
+    DiskCheckpoint {
+        mtime: mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default(),
+        size,
+    }
+}
+
+/// Reads a buffer baseline. Metadata errors other than `NotFound` leave it unknown.
+/// Use [`inspect_disk`] for a save destination check.
 #[must_use]
 pub fn disk_state(path: &Path) -> DiskState {
-    fs::metadata(path).map_or(DiskState::Unknown, |m| state_of(&m))
+    match fs::metadata(path) {
+        Ok(meta) => checkpoint_of(&meta).map_or(DiskState::Unknown, DiskState::Known),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => DiskState::Missing,
+        Err(_) => DiskState::Unknown,
+    }
+}
+
+/// Inspects a save destination without treating metadata errors as absence.
+#[must_use]
+pub fn inspect_disk(path: &Path) -> StatOutcome {
+    stat_outcome(fs::metadata(path))
+}
+
+fn stat_outcome(meta: io::Result<fs::Metadata>) -> StatOutcome {
+    match meta {
+        Ok(meta) => match meta.modified() {
+            Ok(mtime) => StatOutcome::Present(disk_checkpoint(mtime, meta.len())),
+            Err(error) => StatOutcome::Failed(error.to_string()),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => StatOutcome::Missing,
+        Err(error) => StatOutcome::Failed(error.to_string()),
+    }
 }
 
 /// Reads `path` in 64 KiB blocks directly into a `Doc` B-Tree without allocating a flat buffer.
@@ -40,7 +71,7 @@ pub fn read_raw(path: &Path, max_size: u64) -> io::Result<ReadOutcome> {
     let (doc, eol) = read_streamed(&mut file, len)?;
     Ok(ReadOutcome::Loaded {
         doc,
-        disk: state_of(&meta),
+        checkpoint: checkpoint_of(&meta),
         eol,
     })
 }
@@ -81,27 +112,76 @@ fn read_streamed(file: &mut File, n: u64) -> io::Result<(Doc, Option<Eol>)> {
 /// Symlinks are followed; permissions are kept (A2).
 ///
 /// # Errors
-/// Returns `io::Error` if canonicalization or atomic file writing fails.
-pub fn save_doc(path: &Path, eol: Eol, doc: &Doc) -> io::Result<DiskState> {
-    let target = if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
-        fs::canonicalize(path)?
-    } else {
-        path.to_path_buf()
+/// Returns `io::Error` if canonicalization or atomic file writing fails, or if
+/// LF encoding would cause reopening the file to drop a literal CR from the document.
+/// Also returns an error if replacement succeeded but the resulting metadata is unavailable.
+pub fn save_doc(path: &Path, eol: Eol, doc: &Doc) -> io::Result<DiskCheckpoint> {
+    save_doc_checked(path, eol, doc, |_| Ok(()))
+}
+
+/// Streams encoded document bytes and converts the resulting metadata to a disk checkpoint.
+pub(crate) fn save_doc_checked(
+    path: &Path,
+    eol: Eol,
+    doc: &Doc,
+    validate: impl Fn(SaveDestination<'_>) -> io::Result<()>,
+) -> io::Result<DiskCheckpoint> {
+    let meta = persist_checked(path, validate, |w| {
+        if eol == Eol::Crlf {
+            return encode_doc_eol(doc, eol, |chunk| w.write_all(chunk));
+        }
+
+        // LF writes the document verbatim, but reopening would consume any CR before LF.
+        let mut trailing_cr = false;
+        encode_doc_eol(doc, eol, |chunk| {
+            if let Some(&last) = chunk.last() {
+                if (trailing_cr && chunk[0] == b'\n')
+                    || chunk.windows(2).any(|pair| pair == b"\r\n")
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "LF loses CR; M-x toggle-eol (exit view-mode)",
+                    ));
+                }
+                trailing_cr = last == b'\r';
+            }
+            w.write_all(chunk)
+        })
+    })?;
+    let missing_metadata = || {
+        io::Error::other(format!(
+            "wrote {}, but disk metadata is unavailable",
+            path.display()
+        ))
     };
-    let permissions = fs::metadata(&target).ok().map(|m| m.permissions());
-    persist_with(&target, doc, eol, permissions)?;
-    Ok(disk_state(&target))
+    let meta = meta.ok_or_else(missing_metadata)?;
+    let mtime = meta.modified().map_err(|_| missing_metadata())?;
+    Ok(disk_checkpoint(mtime.into_std(), meta.len()))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
     use super::*;
+
+    #[test]
+    fn disk_inspection_distinguishes_absence_from_failure() {
+        assert_eq!(
+            stat_outcome(Err(io::ErrorKind::NotFound.into())),
+            StatOutcome::Missing
+        );
+        assert!(matches!(
+            stat_outcome(Err(io::ErrorKind::PermissionDenied.into())),
+            StatOutcome::Failed(_)
+        ));
+    }
 
     #[test]
     fn roundtrip_exact() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.txt");
-        let bytes = [b'a', 0xE9, 0xC0, 0xAF, 0xE4, 0xB8, b'\n'];
+        let bytes = [b'\r', b'a', 0xE9, 0xC0, 0xAF, 0xE4, 0xB8, b'\n', b'\r'];
         fs::write(&path, bytes).unwrap();
 
         let ReadOutcome::Loaded { doc, eol, .. } = read_raw(&path, 1 << 20).unwrap() else {
@@ -110,6 +190,49 @@ mod tests {
         assert_eq!(doc, Doc::from_bytes(&bytes));
         save_doc(&path, eol.unwrap_or(Eol::Lf), &doc).unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn lossy_lf_save_leaves_original_file_for_crlf_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.txt");
+        let bytes = b"\r\r\n\n";
+        fs::write(&path, bytes).unwrap();
+        let ReadOutcome::Loaded { doc, eol, .. } = read_raw(&path, 64).unwrap() else {
+            panic!("expected loaded file");
+        };
+        assert_eq!(eol, Some(Eol::Lf));
+        assert_eq!(doc, Doc::from_bytes(b"\r\n\n"));
+        let err = save_doc(&path, Eol::Lf, &doc).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        save_doc(&path, Eol::Crlf, &doc).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"\r\r\n\r\n");
+        let ReadOutcome::Loaded { doc: reopened, .. } = read_raw(&path, 64).unwrap() else {
+            panic!("expected loaded file");
+        };
+        assert_eq!(reopened, doc);
+    }
+
+    #[test]
+    fn lossy_lf_save_across_slices_does_not_create_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.txt");
+        let split = crate::core::MAX_SLICE_BYTES;
+        let mut bytes = vec![b'a'; split - 1];
+        bytes.extend_from_slice(b"\r\n");
+        let doc = Doc::from_bytes(&bytes);
+        let first = doc
+            .try_for_each_slice(0..bytes.len(), |chunk| {
+                core::ops::ControlFlow::Break(chunk.len())
+            })
+            .unwrap();
+        assert_eq!(first, core::ops::ControlFlow::Break(split));
+
+        let err = save_doc(&path, Eol::Lf, &doc).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -132,6 +255,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.txt");
         assert_eq!(read_raw(&path, 0).unwrap(), ReadOutcome::Missing);
+        assert_eq!(disk_state(&path), DiskState::Missing);
         fs::write(&path, b"").unwrap();
         assert!(matches!(
             read_raw(&path, 0).unwrap(),
@@ -144,8 +268,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.txt");
         let state = save_doc(&path, Eol::Lf, &Doc::from_bytes(b"hi")).unwrap();
-        assert!(matches!(state, DiskState::Known { size: 2, .. }));
-        let names: Vec<_> = fs::read_dir(dir.path())
+        assert_eq!(state.size, 2);
+        assert_eq!(inspect_disk(&path), StatOutcome::Present(state));
+        let ReadOutcome::Loaded { checkpoint, .. } = read_raw(&path, 2).unwrap() else {
+            panic!("expected loaded file");
+        };
+        assert_eq!(checkpoint, Some(state));
+        let names: Vec<OsString> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
@@ -181,10 +310,13 @@ mod tests {
         let path = dir.path().join("exact.txt");
         fs::write(&path, b"0123456789").unwrap();
 
-        let ReadOutcome::Loaded { doc, disk, .. } = read_raw(&path, 10).unwrap() else {
+        let ReadOutcome::Loaded {
+            doc, checkpoint, ..
+        } = read_raw(&path, 10).unwrap()
+        else {
             panic!("expected loaded file");
         };
-        assert!(matches!(disk, DiskState::Known { size: 10, .. }));
+        assert!(matches!(checkpoint, Some(DiskCheckpoint { size: 10, .. })));
         assert_eq!(doc, Doc::from_bytes(b"0123456789"));
     }
 
@@ -213,10 +345,14 @@ mod tests {
             data: b"hello",
             pos: 0,
         };
-        let out = read_doc_chunks(reader, Vec::new(), |mut acc, chunk| -> Result<_, ()> {
-            acc.extend_from_slice(chunk);
-            Ok(acc)
-        })
+        let out = read_doc_chunks(
+            reader,
+            Vec::new(),
+            |mut acc, chunk| -> Result<Vec<u8>, ()> {
+                acc.extend_from_slice(chunk);
+                Ok(acc)
+            },
+        )
         .unwrap();
         assert_eq!(out, b"hello");
     }

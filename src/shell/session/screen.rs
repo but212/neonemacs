@@ -3,7 +3,7 @@
 use super::ShellSession;
 use crate::core::TokenKind;
 use crate::core::render as core_render;
-use crate::shell::render::{Cell, render_windows_into};
+use crate::shell::render::{Cell, render_windows_with_scratch};
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::{cursor, queue, terminal};
 use std::io::{self, Write};
@@ -31,7 +31,14 @@ impl ShellSession {
         let (ed, windows) =
             core_render::scroll_with_areas(std::mem::take(&mut self.ed), cols, rows);
         self.ed = ed;
-        let cursor_pos = render_windows_into(&self.ed, cols, rows, windows, &mut self.curr_cells);
+        let cursor_pos = render_windows_with_scratch(
+            &self.ed,
+            cols,
+            rows,
+            windows,
+            &mut self.curr_cells,
+            &mut self.render_scratch,
+        );
         self.paint(cursor_pos, out, cols, rows)
     }
 

@@ -5,6 +5,7 @@
 use crate::buffer::BufferId;
 use crate::effect::RecoveredFile;
 use crate::file::FilePath;
+use crate::keymap::Prefix;
 use crate::search::Pattern;
 use crate::width::Metrics;
 use alloc::borrow::ToOwned;
@@ -36,14 +37,6 @@ pub enum LastCommand {
         start: usize,
         end: usize,
     },
-}
-
-/// Key prefix waiting for its second key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Prefix {
-    None,
-    CtlX,
-    Meta,
 }
 
 /// A line of input, read after a prompt label (§4, §8).
@@ -82,6 +75,7 @@ impl Prompt {
     }
 
     /// True when `s` equals `self.echo()` without allocating.
+    /// This compares text only; use [`super::Editor::echoed_prompt`] for echo-area ownership.
     #[must_use]
     pub fn matches_echo(&self, s: &str) -> bool {
         let Some(rest) = s.strip_prefix(&self.label) else {
@@ -135,7 +129,11 @@ pub enum MatchKind {
 /// A yes-or-no question that must be answered before the command continues (I-04).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirm {
-    SaveExternal(BufferId),
+    /// Overwrite an external change to this buffer's checked file (I-04).
+    SaveExternal {
+        id: BufferId,
+        path: FilePath,
+    },
     /// `write-file` to `path`, where a file already exists (I-04).
     OverwriteFile {
         id: BufferId,

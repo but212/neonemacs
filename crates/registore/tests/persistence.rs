@@ -1,0 +1,177 @@
+use cap_std::{ambient_authority, fs::Dir};
+use registore::{persist, persist_checked};
+use std::ffi::OsStr;
+use std::fs::{self, DirEntry};
+use std::io;
+
+#[test]
+fn persist_checked_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    let payload = "hello\nregistore\n".repeat(1024);
+
+    persist_checked(&path, |_| Ok(()), |w| w.write_all(payload.as_bytes())).unwrap();
+    let leftover_tmps: Vec<DirEntry> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), payload.as_bytes());
+}
+
+#[cfg(windows)]
+#[test]
+fn persist_checked_preserves_the_existing_windows_basename() {
+    for alias in ["note.txt", "Note.txt."] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Note.txt");
+        fs::write(&target, b"old").unwrap();
+        let requested = dir.path().join(alias);
+        assert_eq!(
+            fs::canonicalize(&requested).unwrap(),
+            fs::canonicalize(&target).unwrap()
+        );
+
+        let result = persist_checked(&requested, |_| Ok(()), |w| w.write_all(b"new"));
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            result
+                .map(|meta| meta.unwrap().len())
+                .map_err(|e| e.to_string()),
+            Ok(3),
+            "{alias}: {names:?}"
+        );
+        assert_eq!(names, [OsStr::new("Note.txt")], "{alias}");
+        assert_eq!(fs::read(target).unwrap(), b"new");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn persist_checked_normalizes_a_missing_win32_basename() {
+    use registore::DestinationMatch;
+
+    for alias in ["New.txt.", "New.txt . "] {
+        let dir = tempfile::tempdir().unwrap();
+        let normal = dir.path().join("New.txt");
+        let path = dir.path().join(alias);
+        let canceled = persist_checked(
+            &path,
+            |destination| match destination.compare_path(&normal)? {
+                DestinationMatch::Same => Err(io::Error::other("destination is visited")),
+                _ => Ok(()),
+            },
+            |_| panic!("a visited alias must be rejected before staging"),
+        );
+        assert_eq!(canceled.unwrap_err().to_string(), "destination is visited");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let meta = persist_checked(&path, |_| Ok(()), |w| w.write_all(b"new"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.len(), 3);
+        assert_eq!(fs::read(&normal).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn persist_checked_does_not_normalize_a_verbatim_basename() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fs::canonicalize(dir.path()).unwrap().join("New.txt.");
+    let error = persist_checked(&path, |_| Ok(()), |w| w.write_all(b"new")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn visited_save_works_with_write_and_search_but_no_directory_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("note.txt");
+    fs::write(&target, b"old").unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+    let result = persist_checked(&target, |_| Ok(()), |w| w.write_all(b"new"));
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn missing_parent_directory_returns_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("no_such_dir").join("file.txt");
+    let err = persist_checked(&path, |_| Ok(()), |w| w.write_all(b"abc")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn failed_rename_preserves_target_and_cleans_tmp() {
+    let dir = tempfile::tempdir().unwrap();
+    let target_dir = dir.path().join("is_a_dir");
+    fs::create_dir(&target_dir).unwrap();
+
+    let err = persist_checked(
+        &target_dir,
+        |_| Ok(()),
+        |w| w.write_all(b"should not survive"),
+    )
+    .unwrap_err();
+    assert_ne!(err.kind(), io::ErrorKind::NotFound);
+    let leftover_tmps: Vec<DirEntry> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty());
+    assert!(target_dir.is_dir());
+}
+
+#[test]
+fn writer_error_aborts_without_checking_or_replacing_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap();
+    let name = OsStr::new("note.txt");
+    let target = dir.path().join(name);
+    fs::write(&target, b"old").unwrap();
+
+    let error = persist(
+        &parent,
+        name,
+        None,
+        Some(&|| panic!("commit must not be checked after a writer error")),
+        |w| {
+            w.write_all(b"partial")?;
+            Err(io::Error::other("writer failed"))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "writer failed");
+    assert_eq!(fs::read(&target).unwrap(), b"old");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn persist_preserves_write_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap();
+    let name = OsStr::new("rec.bin");
+
+    persist(&parent, name, None, None, |w| {
+        w.write_all(b"HDR\x01")?;
+        w.write_all(b"line1\r\nline2")
+    })
+    .unwrap();
+    assert_eq!(
+        fs::read(dir.path().join(name)).unwrap(),
+        b"HDR\x01line1\r\nline2"
+    );
+}

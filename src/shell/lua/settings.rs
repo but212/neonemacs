@@ -1,7 +1,7 @@
 //! Lua configuration, keymap, and key-alias API: `get`, `set`, `bind`, `unbind`, `key_alias`, `key_unalias`.
 
 use super::{active_context, editor_ref, mutate_editor};
-use crate::core::{AliasTarget, Setting, Value, parse_key_seq, parse_single_char};
+use crate::core::{AliasTarget, BindableKeySeq, Setting, Value, parse_key_seq, parse_single_char};
 use mlua::{Lua, Table, Value as LuaValue};
 
 fn single_char(s: &str) -> mlua::Result<char> {
@@ -40,7 +40,9 @@ pub(super) fn install_settings_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
         "bind",
         lua.create_function(|lua, (keys, name): (String, String)| {
             let ctx = active_context(lua)?;
-            let seq = parse_key_seq(&keys).map_err(mlua::Error::RuntimeError)?;
+            let seq = parse_key_seq(&keys)
+                .and_then(BindableKeySeq::try_from)
+                .map_err(mlua::Error::RuntimeError)?;
             mutate_editor(&ctx.cell, |ed| ed.with_keymap(|km| km.bind(seq, &name)));
             Ok(())
         })?,
@@ -160,8 +162,8 @@ mod tests {
         let (ed, _) = ed.apply(Edit::insert(1, b"b".as_slice()));
         let ed = ed.end_command();
 
-        let (ed, _) = ed.begin_command().undo(Vec::new());
-        let (ed, _) = ed.begin_command().undo(Vec::new());
+        let (ed, _) = step(ed, Event::Run("undo".to_owned()));
+        let (ed, _) = step(ed, Event::Run("undo".to_owned()));
         assert_eq!(ed.message(), "No further undo information");
     }
 

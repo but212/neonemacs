@@ -728,6 +728,7 @@ dependencies = [
  "mlua",
  "neonemacs-core",
  "portable-pty",
+ "registore",
  "rustix",
  "tempfile",
 ]
@@ -1013,6 +1014,17 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "registore"
+version = "0.1.0"
+dependencies = [
+ "cap-fs-ext",
+ "cap-std",
+ "rustix",
+ "tempfile",
+ "windows-sys 0.101.0",
+]
 
 [[package]]
 name = "rustc-hash"

@@ -436,7 +436,7 @@ fn mutual_pairs(
 ) -> std::collections::BTreeSet<(String, String)> {
     let mut reach = edges.clone();
     loop {
-        let more: Vec<_> = reach
+        let more: Vec<(String, String)> = reach
             .iter()
             .flat_map(|(a, b)| {
                 reach

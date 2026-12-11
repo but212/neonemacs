@@ -13,34 +13,18 @@ use core::ops::{ControlFlow, Range};
 use triomphe::AllocError;
 
 use self::tree::{
-    ByteSlice, ChildEntry, byte_to_line, check_entry, entries_eq, join, line_to_byte,
-    locate_slice_bytes, split_at, try_append_slices, try_delete_in_place, try_from_slices,
-    try_insert_in_place, visit_slices,
+    ByteSlice, ChildEntry, InPlaceEdit, check_entry, count_line_breaks, descend_to_byte,
+    entries_eq, join, line_to_byte, split_at, try_append_slices, try_edit_in_place,
+    try_from_slices, visit_slices,
 };
-use self::utf8::{
-    SeamMerge, ceil_in_slice, compute_seam_merge, decode_in_slice, decode_unit_raw, floor_in_slice,
-    is_boundary_in_slice, is_utf8_cont, next_in_slice, prev_in_slice, trailing_utf8_prefix_len,
-};
+use self::utf8::{Edge3, SeamMerge, compute_seam_merge, crossing_scalar, trailing_utf8_prefix_len};
 
 pub const CHUNK_CAP: usize = 4096;
 /// Maximum size of a single `ByteSlice` (bounds leaf scan and buffer retention).
 pub const MAX_SLICE_BYTES: usize = 16 * 1024;
 const _: () = assert!(MAX_SLICE_BYTES * 2 <= u16::MAX as usize);
 
-/// Logical minimum unit of text (non-UTF-8 bytes are preserved as `Unit::Raw`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unit {
-    Char(char),
-    Raw(u8),
-}
-
-impl Unit {
-    /// Decodes the leading RFC 3629 UTF-8 unit or raw byte from `bytes`.
-    #[must_use]
-    pub fn decode_prefix(bytes: &[u8]) -> Option<(Self, usize)> {
-        utf8::decode_unit_raw(bytes, 0)
-    }
-}
+pub use self::utf8::Unit;
 
 /// Pure value-passing immutable text B-Tree with line-break summary.
 #[derive(Clone, Debug, Default)]
@@ -70,6 +54,19 @@ pub enum DocError {
     DocumentTooLarge,
 }
 
+fn tree_range3(root: Option<&ChildEntry>, range: Range<usize>) -> Edge3 {
+    let mut edge = Edge3::default();
+    if !range.is_empty()
+        && let Some(root) = root
+    {
+        let _ = visit_slices::<false, _, _>(root, 0, &range, &mut |chunk: &[u8]| {
+            edge.extend_from_slice(chunk);
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    edge
+}
+
 enum InsertSource<'a> {
     Bytes(&'a [u8]),
     Tree(WeaveTree),
@@ -83,27 +80,27 @@ impl InsertSource<'_> {
         }
     }
 
-    fn edge_bytes3(&self, from_tail: bool) -> ([u8; 3], usize) {
+    fn as_bytes(&self) -> Option<&[u8]> {
         match self {
-            Self::Bytes(b) => {
-                let n = b.len().min(3);
-                let mut out = [0u8; 3];
-                let src = if from_tail {
-                    &b[b.len() - n..]
-                } else {
-                    &b[..n]
-                };
-                out[..n].copy_from_slice(src);
-                (out, n)
-            }
+            Self::Bytes(b) => Some(b),
+            Self::Tree(d) if d.total_bytes() == 0 => Some(&[]),
+            Self::Tree(_) => None,
+        }
+    }
+
+    fn head3(&self) -> Edge3 {
+        match self {
+            Self::Bytes(b) => Edge3::from_slice(b),
+            Self::Tree(d) => tree_range3(d.root.as_ref(), 0..d.total_bytes().min(3)),
+        }
+    }
+
+    fn tail3(&self) -> Edge3 {
+        match self {
+            Self::Bytes(b) => Edge3::from_slice(&b[b.len().saturating_sub(3)..]),
             Self::Tree(d) => {
                 let total = d.total_bytes();
-                let (start, end) = if from_tail {
-                    (total.saturating_sub(3), total)
-                } else {
-                    (0, total.min(3))
-                };
-                (d.read_range3(start..end), end - start)
+                tree_range3(d.root.as_ref(), total.saturating_sub(3)..total)
             }
         }
     }
@@ -120,8 +117,7 @@ impl InsertSource<'_> {
             }
             Self::Tree(d) => {
                 let (_, rest) = split_at(d.root, trim_left);
-                let (trimmed, _) = split_at(rest, total - trim_left - trim_right);
-                trimmed
+                split_at(rest, total - trim_right - trim_left).0
             }
         }
     }
@@ -148,14 +144,6 @@ impl WeaveTreeBuilder {
     pub fn push_bytes(self, bytes: &[u8]) -> Self {
         self.try_push_bytes(bytes)
             .expect("cannot allocate document slices")
-    }
-
-    fn try_flush_pending(mut self, keep: usize) -> Result<Self, AllocError> {
-        let emit_len = self.pending.len() - keep;
-        self.slices = try_append_slices(self.slices, &self.pending[..emit_len])?;
-        self.pending.copy_within(emit_len.., 0);
-        self.pending.truncate(keep);
-        Ok(self)
     }
 
     /// Fallibly appends `bytes` into the builder.
@@ -192,7 +180,10 @@ impl WeaveTreeBuilder {
                 } else {
                     0
                 };
-                self = self.try_flush_pending(keep)?;
+                let emit_len = self.pending.len() - keep;
+                self.slices = try_append_slices(self.slices, &self.pending[..emit_len])?;
+                self.pending.copy_within(emit_len.., 0);
+                self.pending.truncate(keep);
             }
         }
         Ok(self)
@@ -299,71 +290,33 @@ impl WeaveTree {
             ));
         }
 
-        let seam = self.edit_seam(offset, end, &insert);
+        let right_head = tree_range3(self.root.as_ref(), end..total.min(end.saturating_add(3)));
+        let insert_head = insert.head3();
+        let seam = compute_seam_merge(
+            || tree_range3(self.root.as_ref(), offset.saturating_sub(3)..offset),
+            &insert_head,
+            || insert.tail3(),
+            &right_head,
+        );
 
         let mut tree = self;
-        if delete_len == 0
-            && seam.is_empty()
-            && let InsertSource::Bytes(bytes) = insert
-            && bytes.len() <= 1024
+        if seam.is_empty()
             && let Some(root) = tree.root.as_mut()
-            && try_insert_in_place(root, offset, bytes)
+            && let Some(bytes) = insert.as_bytes()
+            && let InPlaceEdit::Applied { inverse_root } =
+                try_edit_in_place(root, offset, delete_len, bytes)
         {
             return Ok((
                 tree,
                 Replace {
                     offset,
                     delete_len: insert_len,
-                    insert: Self::default(),
-                },
-            ));
-        } else if delete_len > 0
-            && delete_len <= 1024
-            && insert_len == 0
-            && seam.is_empty()
-            && let Some(root) = tree.root.as_mut()
-            && let Some(deleted) = try_delete_in_place(root, offset, delete_len)
-        {
-            return Ok((
-                tree,
-                Replace {
-                    offset,
-                    delete_len: 0,
-                    insert: Self {
-                        root: Some(deleted),
-                    },
+                    insert: Self { root: inverse_root },
                 },
             ));
         }
 
         Ok(tree.apply_cow(offset, delete_len, insert, seam))
-    }
-
-    fn edit_seam(&self, offset: usize, end: usize, insert: &InsertSource<'_>) -> SeamMerge {
-        let right_len = (self.total_bytes() - end).min(3);
-        let right_head = self.read_range3(end..end + right_len);
-        let (insert_head, insert_head_len) = insert.edge_bytes3(false);
-        let right_head = &right_head[..right_len];
-        let insert_head = &insert_head[..insert_head_len];
-
-        // With no insert, there is only one seam: left tail against right head.
-        let right_can_merge = right_head.first().is_some_and(|&b| is_utf8_cont(b));
-        let left_can_merge = insert_head
-            .first()
-            .map_or(right_can_merge, |&b| is_utf8_cont(b));
-        if !left_can_merge && !right_can_merge {
-            return SeamMerge::NONE;
-        }
-
-        let left_len = if left_can_merge { offset.min(3) } else { 0 };
-        let left_tail = self.read_range3(offset - left_len..offset);
-        compute_seam_merge(
-            &left_tail[..left_len],
-            insert_head,
-            || insert.edge_bytes3(true),
-            insert.len(),
-            right_head,
-        )
     }
 
     fn apply_cow(
@@ -374,29 +327,29 @@ impl WeaveTree {
         seam: SeamMerge,
     ) -> (Self, Replace) {
         let insert_len = insert.len();
-        let (k_left, k_right) = seam.original_trim();
+        let parts = seam.parts();
+        let (k_left, k_right) = parts.original_trim;
         let start = offset - k_left;
         let (left_root, rest) = split_at(self.root, start);
         let (inverse_insert, right_root) = if seam.is_empty() {
             split_at(rest, delete_len)
         } else {
-            // Joining can copy small fragments from different backings. Contiguous
-            // ranges of the same backing still share it.
+            // Coalesce small seam fragments before the inverse is charged to undo.
             let (left_seam, rest) = split_at(rest, k_left);
             let (deleted, rest) = split_at(rest, delete_len);
             let (right_seam, right_root) = split_at(rest, k_right);
             (join(left_seam, join(deleted, right_seam)), right_root)
         };
-
-        let scalar_root = |ch: Option<char>| {
-            ch.and_then(|ch| Self::from_bytes(ch.encode_utf8(&mut [0; 4]).as_bytes()).root)
-        };
-        let (left_char, right_char) = seam.chars();
-        let left_seam_root = scalar_root(left_char);
-        let right_seam_root = scalar_root(right_char);
-        let (trim_left, trim_right) = seam.insert_trim();
-        let trimmed_insert = insert.into_trimmed_root(trim_left, trim_right);
-        let mid_root = join(left_seam_root, join(trimmed_insert, right_seam_root));
+        let char_root = |ch: char| Self::from_bytes(ch.encode_utf8(&mut [0u8; 4]).as_bytes()).root;
+        let (trim_left, trim_right) = parts.insert_trim;
+        let (left_char, right_char) = parts.chars;
+        let mid_root = join(
+            left_char.and_then(char_root),
+            join(
+                insert.into_trimmed_root(trim_left, trim_right),
+                right_char.and_then(char_root),
+            ),
+        );
 
         (
             Self {
@@ -412,7 +365,7 @@ impl WeaveTree {
         )
     }
 
-    pub(crate) fn validate_range(&self, range: &Range<usize>) -> Result<(), DocError> {
+    fn validate_range(&self, range: &Range<usize>) -> Result<(), DocError> {
         let total = self.total_bytes();
         if range.start > range.end || range.end > total {
             return Err(DocError::OutOfBounds {
@@ -438,7 +391,7 @@ impl WeaveTree {
     /// Returns `DocError` if `range` is out of bounds or not aligned to `Unit` boundaries.
     pub fn slice(&self, range: Range<usize>) -> Result<Self, DocError> {
         self.validate_range(&range)?;
-        if range.start == range.end {
+        if range.is_empty() {
             return Ok(Self::default());
         }
         let (_, rest) = split_at(self.root.clone(), range.start);
@@ -446,14 +399,10 @@ impl WeaveTree {
         Ok(Self { root: mid })
     }
 
-    fn line_breaks(&self) -> usize {
-        self.root.as_ref().map_or(0, ChildEntry::line_breaks)
-    }
-
     /// Total 1-based line count (`1` when empty).
     #[must_use]
     pub fn total_lines(&self) -> usize {
-        1 + self.line_breaks()
+        1 + self.root.as_ref().map_or(0, |r| r.summary().line_breaks)
     }
 
     /// Maps a 0-based line index to its starting byte offset.
@@ -461,21 +410,17 @@ impl WeaveTree {
     /// # Errors
     /// Returns `DocError::OutOfBounds` if `line` is past the last line.
     pub fn line_to_offset(&self, line: usize) -> Result<usize, DocError> {
-        let breaks = self.line_breaks();
-        if line > breaks {
-            return Err(DocError::OutOfBounds {
-                offset: line,
-                len: 0,
-                total: breaks,
-            });
-        }
         if line == 0 {
             return Ok(0);
         }
-        Ok(self
-            .root
-            .as_ref()
-            .map_or(0, |root| line_to_byte(root, line)))
+        match &self.root {
+            Some(root) if line <= root.summary().line_breaks => Ok(line_to_byte(root, line)),
+            _ => Err(DocError::OutOfBounds {
+                offset: line,
+                len: 0,
+                total: self.total_lines() - 1,
+            }),
+        }
     }
 
     /// Maps a valid `Unit`-boundary byte offset to its 0-based line index.
@@ -491,16 +436,19 @@ impl WeaveTree {
                 total,
             });
         }
-        if !self.is_boundary(offset) {
+        if offset == 0 {
+            return Ok(0);
+        }
+        let root = self.root.as_ref().expect("positive offset within document");
+        if offset == total {
+            return Ok(root.summary().line_breaks);
+        }
+        let (slice, slice_start, preceding_breaks) = descend_to_byte(root, offset);
+        let local = offset - slice_start;
+        if crossing_scalar(slice, local).is_some() {
             return Err(DocError::InvalidBoundary { offset });
         }
-        let Some(root) = &self.root else {
-            return Ok(0);
-        };
-        if offset == total {
-            return Ok(root.line_breaks());
-        }
-        Ok(byte_to_line(root, offset))
+        Ok(preceding_breaks + count_line_breaks(&slice[..local]))
     }
 
     /// Zero-copy forward `Unit` streaming over `range` (`D-01` / `D-05` compatible).
@@ -515,7 +463,7 @@ impl WeaveTree {
         let mut cursor = range.start;
         self.try_for_each_slice(range, |chunk| {
             let mut i = 0;
-            while let Some((unit, len)) = decode_unit_raw(chunk, i) {
+            while let Some((unit, len)) = Unit::decode_prefix(&chunk[i..]) {
                 if let ControlFlow::Break(b) = f(cursor + i, unit, len) {
                     return ControlFlow::Break(b);
                 }
@@ -530,9 +478,6 @@ impl WeaveTree {
     ///
     /// # Errors
     /// Returns `DocError` if `range` is out of bounds or not aligned to `Unit` boundaries.
-    ///
-    /// # Panics
-    /// Panics if an internal slice violates the `D-01` unit boundary invariant.
     pub fn try_for_each_unit_rev<B>(
         &self,
         range: Range<usize>,
@@ -544,8 +489,19 @@ impl WeaveTree {
             cursor = base;
             let mut i = chunk.len();
             while i > 0 {
-                i = prev_in_slice(chunk, i);
-                let (unit, len) = decode_unit_raw(chunk, i).expect("D-01 slice boundary");
+                let p = i - 1;
+                let (start, unit, len) = if let Some((scalar, ch)) = crossing_scalar(chunk, p) {
+                    (scalar.start, Unit::Char(ch), scalar.len())
+                } else {
+                    let byte = chunk[p];
+                    let unit = if byte.is_ascii() {
+                        Unit::Char(char::from(byte))
+                    } else {
+                        Unit::Raw(byte)
+                    };
+                    (p, unit, 1)
+                };
+                i = start;
                 if let ControlFlow::Break(b) = f(base + i, unit, len) {
                     return ControlFlow::Break(b);
                 }
@@ -584,58 +540,47 @@ impl WeaveTree {
         mut f: impl FnMut(&[u8]) -> ControlFlow<B>,
     ) -> Result<ControlFlow<B>, DocError> {
         self.validate_range(&range)?;
-        if range.start == range.end {
+        if range.is_empty() {
             return Ok(ControlFlow::Continue(()));
         }
-        let Some(root) = &self.root else {
-            return Ok(ControlFlow::Continue(()));
-        };
+        let root = self.root.as_ref().expect("root for nonempty range");
         Ok(visit_slices::<REV, B, _>(root, 0, &range, &mut f))
     }
 
-    #[must_use]
-    pub fn floor_boundary(&self, offset: usize) -> usize {
+    fn snap_boundary<const CEIL: bool>(&self, offset: usize) -> usize {
         let total = self.total_bytes();
         let p = offset.min(total);
         if p == 0 || p == total {
             return p;
         }
         let (slice, slice_start) = self.locate_slice(p);
-        slice_start + floor_in_slice(slice, p - slice_start)
+        let local = p - slice_start;
+        slice_start
+            + crossing_scalar(slice, local)
+                .map_or(local, |(r, _)| if CEIL { r.end } else { r.start })
+    }
+
+    #[must_use]
+    pub fn floor_boundary(&self, offset: usize) -> usize {
+        self.snap_boundary::<false>(offset)
     }
 
     #[must_use]
     pub fn ceil_boundary(&self, offset: usize) -> usize {
-        let total = self.total_bytes();
-        if offset >= total {
-            return total;
-        }
-        if offset == 0 {
-            return 0;
-        }
-        let (slice, slice_start) = self.locate_slice(offset);
-        slice_start + ceil_in_slice(slice, offset - slice_start)
+        self.snap_boundary::<true>(offset)
     }
 
     #[must_use]
     pub fn prev_boundary(&self, offset: usize) -> usize {
-        let total = self.total_bytes();
-        let p = offset.min(total);
-        if p == 0 {
-            return 0;
-        }
-        let (slice, slice_start) = self.locate_slice(p - 1);
-        slice_start + prev_in_slice(slice, p - slice_start)
+        offset
+            .min(self.total_bytes())
+            .checked_sub(1)
+            .map_or(0, |p| self.floor_boundary(p))
     }
 
     #[must_use]
     pub fn next_boundary(&self, offset: usize) -> usize {
-        let total = self.total_bytes();
-        if offset >= total {
-            return total;
-        }
-        let (slice, slice_start) = self.locate_slice(offset);
-        slice_start + next_in_slice(slice, offset - slice_start)
+        self.ceil_boundary(offset.saturating_add(1))
     }
 
     #[must_use]
@@ -644,27 +589,40 @@ impl WeaveTree {
             return None;
         }
         let (slice, slice_start) = self.locate_slice(offset);
-        decode_in_slice(slice, offset - slice_start)
+        let pos = offset - slice_start;
+        if crossing_scalar(slice, pos).is_some() {
+            return None;
+        }
+        Unit::decode_prefix(&slice[pos..])
     }
 
     #[must_use]
     pub fn byte_at(&self, offset: usize) -> Option<u8> {
+        let (start, bytes) = self.byte_slice_at(offset)?;
+        Some(bytes[offset - start])
+    }
+
+    /// Borrows the storage slice containing a raw byte offset, with its document start.
+    /// Returns `None` at or beyond EOF. The offset need not be a unit boundary.
+    #[must_use]
+    pub fn byte_slice_at(&self, offset: usize) -> Option<(usize, &[u8])> {
         if offset >= self.total_bytes() {
             return None;
         }
-        let (slice, slice_start) = self.locate_slice(offset);
-        Some(slice[offset - slice_start])
+        let (bytes, start) = self.locate_slice(offset);
+        Some((start, bytes))
     }
 
     #[must_use]
     pub fn total_bytes(&self) -> usize {
-        self.root.as_ref().map_or(0, ChildEntry::bytes)
+        self.root.as_ref().map_or(0, |r| r.summary().bytes)
     }
 
-    /// Conservative sum of backing buffer lengths (`Arc<Vec<u8>>::len`) across all leaves.
+    /// Saturating sum of backing buffer lengths (`Vec::len()`) per slice, counting shared
+    /// buffers per reference and excluding unused capacity.
     #[must_use]
     pub fn backing_bytes(&self) -> usize {
-        self.root.as_ref().map_or(0, ChildEntry::backing_bytes)
+        self.root.as_ref().map_or(0, |r| r.summary().backing_bytes)
     }
 
     #[must_use]
@@ -677,27 +635,24 @@ impl WeaveTree {
             return true;
         }
         let (slice, slice_start) = self.locate_slice(offset);
-        is_boundary_in_slice(slice, offset - slice_start)
+        crossing_scalar(slice, offset - slice_start).is_none()
+    }
+
+    /// Tests in constant time whether the trees share a root or are both empty.
+    /// Trees with different roots can still contain equal text.
+    #[must_use]
+    pub fn has_same_root(&self, other: &Self) -> bool {
+        match (&self.root, &other.root) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.ptr_eq(b),
+            _ => false,
+        }
     }
 
     fn locate_slice(&self, offset: usize) -> (&[u8], usize) {
         let root = self.root.as_ref().expect("offset < total_bytes");
-        locate_slice_bytes(root, offset)
-    }
-
-    fn read_range3(&self, range: Range<usize>) -> [u8; 3] {
-        let mut out = [0u8; 3];
-        let mut written = 0usize;
-        if !range.is_empty()
-            && let Some(root) = &self.root
-        {
-            let _ = visit_slices::<false, _, _>(root, 0, &range, &mut |chunk: &[u8]| {
-                out[written..written + chunk.len()].copy_from_slice(chunk);
-                written += chunk.len();
-                ControlFlow::<()>::Continue(())
-            });
-        }
-        out
+        let (slice, base, _) = descend_to_byte(root, offset);
+        (slice, base)
     }
 
     /// Verifies all structural invariants (`D-01`, `D-02`, `D-03`, `S-01`).
@@ -710,49 +665,52 @@ impl WeaveTree {
         assert!(depth >= 1);
         let mut prev_tail = [0u8; 3];
         let mut prev_tail_len = 0usize;
-        let _ = visit_slices::<false, _, _>(root, 0, &(0..root.bytes()), &mut |chunk: &[u8]| {
-            if prev_tail_len > 0 {
-                let mut seam = [0u8; 6];
-                let head_len = chunk.len().min(3);
-                seam[..prev_tail_len].copy_from_slice(&prev_tail[..prev_tail_len]);
-                seam[prev_tail_len..prev_tail_len + head_len].copy_from_slice(&chunk[..head_len]);
-                assert!(
-                    is_boundary_in_slice(&seam[..prev_tail_len + head_len], prev_tail_len),
-                    "D-01 violated: Unit::Char split across ByteSlice boundary"
-                );
-            }
-            if chunk.len() >= 3 {
-                prev_tail.copy_from_slice(&chunk[chunk.len() - 3..]);
-                prev_tail_len = 3;
-            } else {
-                let total = prev_tail_len + chunk.len();
-                let mut combined = [0u8; 5];
-                combined[..prev_tail_len].copy_from_slice(&prev_tail[..prev_tail_len]);
-                combined[prev_tail_len..total].copy_from_slice(chunk);
-                let keep = total.min(3);
-                prev_tail[..keep].copy_from_slice(&combined[total - keep..total]);
-                prev_tail_len = keep;
-            }
-            ControlFlow::<()>::Continue(())
-        });
+        let _ = visit_slices::<false, _, _>(
+            root,
+            0,
+            &(0..root.summary().bytes),
+            &mut |chunk: &[u8]| {
+                if prev_tail_len > 0 {
+                    let mut seam = [0u8; 6];
+                    let head_len = chunk.len().min(3);
+                    seam[..prev_tail_len].copy_from_slice(&prev_tail[..prev_tail_len]);
+                    seam[prev_tail_len..prev_tail_len + head_len]
+                        .copy_from_slice(&chunk[..head_len]);
+                    assert!(
+                        crossing_scalar(&seam[..prev_tail_len + head_len], prev_tail_len).is_none(),
+                        "D-01 violated: Unit::Char split across ByteSlice boundary"
+                    );
+                }
+                if chunk.len() >= 3 {
+                    prev_tail.copy_from_slice(&chunk[chunk.len() - 3..]);
+                    prev_tail_len = 3;
+                } else {
+                    let total = prev_tail_len + chunk.len();
+                    let mut combined = [0u8; 5];
+                    combined[..prev_tail_len].copy_from_slice(&prev_tail[..prev_tail_len]);
+                    combined[prev_tail_len..total].copy_from_slice(chunk);
+                    let keep = total.min(3);
+                    prev_tail[..keep].copy_from_slice(&combined[total - keep..total]);
+                    prev_tail_len = keep;
+                }
+                ControlFlow::<()>::Continue(())
+            },
+        );
     }
 }
 
 impl PartialEq for WeaveTree {
     fn eq(&self, other: &Self) -> bool {
+        if self.has_same_root(other) {
+            return true;
+        }
         if self.total_bytes() != other.total_bytes() {
             return false;
         }
-        match (&self.root, &other.root) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                if a.ptr_eq(b) {
-                    return true;
-                }
-                entries_eq(a, b)
-            }
-            _ => false,
-        }
+        let (Some(a), Some(b)) = (&self.root, &other.root) else {
+            return false;
+        };
+        entries_eq(a, b)
     }
 }
 
@@ -761,6 +719,19 @@ impl Eq for WeaveTree {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_identity_distinguishes_sharing_from_equal_contents() {
+        let empty = WeaveTree::default();
+        let tree = WeaveTree::from_bytes(b"text");
+        let equal = WeaveTree::from_bytes(b"text");
+
+        assert!(empty.has_same_root(&WeaveTree::default()));
+        assert!(!empty.has_same_root(&tree));
+        assert!(tree.has_same_root(&tree.clone()));
+        assert_eq!(tree, equal);
+        assert!(!tree.has_same_root(&equal));
+    }
 
     #[test]
     fn builder_resumes_direct_slicing_after_a_split_utf8_unit() {

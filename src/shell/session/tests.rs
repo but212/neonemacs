@@ -780,7 +780,10 @@ fn idle_backup_reports_both_first_failures_after_a_prompt() {
         let (next, id) = ed.add_buffer(
             name,
             Doc::from_bytes(b"unsaved"),
-            Backing::file(path.clone(), DiskState::Unknown),
+            Backing::File {
+                path: path.clone(),
+                disk: DiskState::Unknown,
+            },
         );
         ed = next.with_buffer(id, Buffer::mark_modified);
         targets.push((id, path));
@@ -843,8 +846,10 @@ fn idle_backup_retries_an_unchanged_snapshot_after_a_write_failure() {
     let path = FilePath::resolve("", &state_dir.path().join("note.txt").to_string_lossy());
     let ed = Editor::default()
         .with_current_buffer(|buf| {
-            buf.set_name("note.txt")
-                .set_backing(Backing::file(path.clone(), DiskState::Unknown))
+            buf.set_name("note.txt").set_backing(Backing::File {
+                path: path.clone(),
+                disk: DiskState::Unknown,
+            })
         })
         .insert_at(0, b"unsaved");
     let id = ed.buffer().id();
@@ -910,6 +915,7 @@ fn idle_backup_retries_an_unchanged_snapshot_after_a_write_failure() {
 #[test]
 fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
     use crate::core::Eol;
+    use crate::core::effect::Event;
     use crate::shell::recovery::parse_recovery_file;
     use std::time::Duration;
 
@@ -976,7 +982,7 @@ fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
     assert_eq!(meta.eol, Eol::Lf);
 
     // Changing EOL alone must enqueue a fresh backup
-    session.ed = session.ed.with_current_buffer(|b| b.set_eol(Eol::Crlf));
+    (session.ed, _) = step(session.ed, Event::Run("toggle-eol".into()));
     session.tick();
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while std::time::Instant::now() < deadline {

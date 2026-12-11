@@ -42,16 +42,21 @@ pub fn shell_done(ed: Editor, result: Result<String, String>) -> Editor {
     match (lines.next(), lines.next()) {
         (None, _) => ed.set_message("(no output)"),
         (Some(only), None) => ed.set_message(only),
-        (Some(_), Some(_)) => show_output(ed, &trimmed.replace("\r\n", "\n")),
+        (Some(_), Some(_)) => {
+            if trimmed.contains("\r\n") {
+                show_output(ed, &trimmed.replace("\r\n", "\n"))
+            } else {
+                show_output(ed, trimmed)
+            }
+        }
     }
 }
 
 /// Makes `text` the whole content of buffer `id` and leaves the buffer clean.
 fn fill_buffer(ed: Editor, id: BufferId, text: &str) -> Editor {
-    ed.with_buffer(id, |b| {
+    ed.replace_buffer_text(id, |b| {
         b.with_text(Doc::from_bytes(text.as_bytes())).mark_clean()
     })
-    .snap_windows_for_buffer(id)
 }
 
 /// Makes `text` the whole content of the buffer named `name`, which is created if it is missing.
@@ -123,10 +128,10 @@ pub fn init_loaded(ed: Editor, load: InitLoad) -> Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::find;
+    use crate::effect::Event;
     use crate::test_support::typ;
     use crate::window::Window;
-    use crate::{doc_range_bytes, switch_to};
+    use crate::{doc_range_bytes, step, switch_to};
     use alloc::vec::Vec;
 
     #[test]
@@ -187,6 +192,20 @@ b
     }
 
     #[test]
+    fn multiline_shell_output_normalizes_crlf_without_removing_standalone_cr() {
+        for (output, expected) in [
+            ("가\n나\r\n\n", "가\n나"),
+            ("가\r\r\n나\n다\r", "가\r\n나\n다\r"),
+        ] {
+            let ed = shell_done(Editor::default(), Ok(output.to_owned()));
+            assert_eq!(
+                *ed.buffer_by_id(output_id(&ed)).text(),
+                Doc::from_bytes(expected.as_bytes())
+            );
+        }
+    }
+
+    #[test]
     fn shell_output_replacement_resets_undo() {
         let ed = shell_done(
             Editor::default(),
@@ -206,7 +225,7 @@ d
 "
             .to_owned()),
         );
-        let (ed, _) = ed.undo(Vec::new());
+        let ed = ed.undo_command();
         assert_eq!(ed.message(), "No further undo information");
         assert_eq!(
             *ed.buffers().get_by_id(output_id(&ed)).text(),
@@ -310,7 +329,10 @@ more"
         let (ed, file) = Editor::default().add_buffer(
             "*init-log*",
             Doc::from_bytes(b"mine"),
-            Backing::file(path, DiskState::Unknown),
+            Backing::File {
+                path,
+                disk: DiskState::Unknown,
+            },
         );
         let ed = ed.with_buffer(file, Buffer::mark_modified);
 
@@ -329,7 +351,7 @@ more"
 
     #[test]
     fn reload_init_asks_the_shell() {
-        let (_, fx) = find("reload-init").unwrap()(Editor::default(), Vec::new());
+        let (_, fx) = step(Editor::default(), Event::Run("reload-init".into()));
         assert_eq!(fx, [Effect::ReloadInit]);
     }
 

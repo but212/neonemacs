@@ -2,11 +2,9 @@
 //! to a buffer goes through it, so the read-only check, undo, and anchor moves stay in one place.
 
 use super::{Buffer, Editor, LastCommand, Window};
-use crate::effect::Effects;
 use crate::undo::{Edit, RecordedEdit};
 use crate::width::{column, unit_width};
 use crate::{BufferId, Doc, Unit};
-use alloc::borrow::ToOwned;
 use alloc::vec::Vec;
 
 impl Editor {
@@ -26,7 +24,7 @@ impl Editor {
         let span = edit.span;
         let mut dropped_res = None;
         let undo_limit = self.settings.config.undo_limit();
-        self.buffers = self.buffers.with_buffer(id, |buf| {
+        self.buffers = self.buffers.update_trusted(id, |buf| {
             let (buf, dropped) = buf.apply_recorded(edit, undo_limit);
             dropped_res = dropped;
             buf
@@ -120,8 +118,46 @@ impl Editor {
     /// Ends the current undo group.
     #[must_use]
     pub fn boundary(self) -> Self {
+        self.close_undo_group().0
+    }
+
+    fn close_undo_group(mut self) -> (Self, usize) {
+        let id = self.window().buffer;
         let limit = self.settings.config.undo_limit();
-        self.with_current_buffer(|b| b.close_undo(limit))
+        let old_groups = self.buffer().undo().groups().len();
+        self.buffers = self.buffers.update_trusted(id, |b| b.close_undo(limit));
+        let groups = self.buffer().undo().groups().len();
+        let dropped = old_groups - groups;
+        if dropped > 0 {
+            self.rebase_undo_chain(dropped, groups);
+        }
+        (self, dropped)
+    }
+
+    pub(super) fn rebase_undo_chain(&mut self, dropped: usize, groups: usize) {
+        let rebase = |command| match command {
+            LastCommand::Undo { next, redo_count } => LastCommand::Undo {
+                next: next.saturating_sub(dropped),
+                redo_count: redo_count.min(groups),
+            },
+            LastCommand::Redo { next, remaining } => {
+                let (next, remaining) = next
+                    .checked_sub(dropped)
+                    .map_or((0, 0), |i| (i, remaining.min(i + 1)));
+                LastCommand::Redo { next, remaining }
+            }
+            other => other,
+        };
+        self.last = rebase(self.last);
+        self.prev = rebase(self.prev);
+    }
+
+    pub(super) fn clear_undo_chain(&mut self) {
+        for command in [&mut self.last, &mut self.prev] {
+            if matches!(command, LastCommand::Undo { .. } | LastCommand::Redo { .. }) {
+                *command = LastCommand::Other;
+            }
+        }
     }
 
     #[must_use]
@@ -184,7 +220,7 @@ impl Editor {
     fn apply_undo_group(mut self, id: BufferId, idx: usize) -> (Self, Option<usize>) {
         let (clean_epoch, inverses) = {
             let group = &self.buffer_by_id(id).undo().groups()[idx];
-            let inverses: Vec<_> = group.edits().iter().rev().cloned().collect();
+            let inverses: Vec<RecordedEdit> = group.edits().iter().rev().cloned().collect();
             (group.clean_epoch(), inverses)
         };
         let mut dropped = 0;
@@ -199,12 +235,15 @@ impl Editor {
                 break;
             }
         }
-        let mut ed = self.boundary();
+        if dropped > 0 {
+            self.rebase_undo_chain(dropped, self.buffer().undo().groups().len());
+        }
+        let (mut ed, closed_dropped) = self.close_undo_group();
         // The group opened on text equal to the saved one, so undoing all of it restores that text (I-41).
         if complete && clean_epoch == Some(ed.buffer_by_id(id).epoch()) {
-            ed = ed.with_buffer(id, Buffer::restore_clean);
+            ed.buffers = ed.buffers.update_trusted(id, Buffer::restore_clean);
         }
-        (ed, complete.then_some(dropped))
+        (ed, complete.then_some(dropped + closed_dropped))
     }
 
     /// Keeps an active undo/redo chain alive when `undo` or `redo` cannot advance.
@@ -221,8 +260,8 @@ impl Editor {
     /// Emacs-style undo. Consecutive undos walk back through the log; any other
     /// command starts the next undo from the newest group, which undoes the last undo.
     #[must_use]
-    pub fn undo(self, fx: Effects) -> (Self, Effects) {
-        let mut ed = self.boundary();
+    pub(crate) fn undo_command(self) -> Self {
+        let ed = self.boundary();
         let id = ed.window().buffer;
         let groups = ed.buffer_by_id(id).undo().groups().len();
         let (idx, prev_redo) = match ed.prev {
@@ -232,12 +271,13 @@ impl Editor {
             _ => (groups.checked_sub(1), 0),
         };
         let Some(idx) = idx else {
-            "No further undo information".clone_into(&mut ed.message);
-            return (ed.preserve_undo_chain(), fx);
+            return ed
+                .set_message("No further undo information")
+                .preserve_undo_chain();
         };
         let (ed, dropped) = ed.apply_undo_group(id, idx);
         let Some(dropped) = dropped else {
-            return (ed.preserve_undo_chain(), fx);
+            return ed.preserve_undo_chain();
         };
         let mut ed = ed;
         let len = ed.buffer_by_id(id).undo().groups().len();
@@ -245,13 +285,13 @@ impl Editor {
             next: idx.saturating_sub(dropped),
             redo_count: (prev_redo + 1).min(len),
         };
-        (ed, fx)
+        ed
     }
 
     /// Redoes undone groups from an active undo/redo chain without breaking it.
     #[must_use]
-    pub fn redo(self, fx: Effects) -> (Self, Effects) {
-        let mut ed = self.boundary();
+    pub(crate) fn redo_command(self) -> Self {
+        let ed = self.boundary();
         let id = ed.window().buffer;
         let groups = ed.buffer_by_id(id).undo().groups().len();
         let target = match ed.prev {
@@ -264,35 +304,37 @@ impl Editor {
             _ => None,
         };
         let Some((target, prev_rem)) = target else {
-            "No further redo information".clone_into(&mut ed.message);
-            return (ed.preserve_undo_chain(), fx);
+            return ed
+                .set_message("No further redo information")
+                .preserve_undo_chain();
         };
         let (ed, dropped) = ed.apply_undo_group(id, target);
         let Some(dropped) = dropped else {
-            return (ed.preserve_undo_chain(), fx);
+            return ed.preserve_undo_chain();
         };
         let mut ed = ed;
         let (next, remaining) = target
             .checked_sub(1 + dropped)
             .map_or((0, 0), |next| (next, (prev_rem - 1).min(next + 1)));
         ed.last = LastCommand::Redo { next, remaining };
-        (ed, fx)
+        ed
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::ToOwned;
     use alloc::format;
     use alloc::vec;
 
     use super::*;
     use crate::Backing;
-    use crate::DiskState;
+    use crate::DiskCheckpoint;
     use crate::config::Config;
     use crate::dispatch::command;
-    use crate::effect::Effect;
     use crate::effect::Event;
     use crate::effect::Event::ShellDone;
+    use crate::effect::{Effect, Effects};
     use crate::keymap::{Code, Key};
     use crate::step;
     use crate::switch_to;
@@ -305,7 +347,7 @@ mod tests {
     }
 
     fn undo(ed: Editor) -> Editor {
-        run_command(ed, Editor::undo)
+        run_command(ed, |e, fx| (e.undo_command(), fx))
     }
 
     #[test]
@@ -403,21 +445,28 @@ mod tests {
         }
     }
 
+    fn checkpoint(size: u64) -> DiskCheckpoint {
+        DiskCheckpoint {
+            mtime: core::time::Duration::ZERO,
+            size,
+        }
+    }
+
     /// A file-backed buffer that was just saved with `saved` as its text.
     fn saved(saved: &str) -> Editor {
         use crate::file::{Backing, DiskState, FilePath};
         Editor::new(Config::default()).with_current_buffer(|b| {
             b.with_text(Doc::from_bytes(saved.as_bytes()))
-                .set_backing(Backing::file(
-                    FilePath::resolve("", "f.txt"),
-                    DiskState::Unknown,
-                ))
-                .record_saved(DiskState::Unknown, 1 << 20)
+                .set_backing(Backing::File {
+                    path: FilePath::resolve("", "f.txt"),
+                    disk: DiskState::Unknown,
+                })
+                .record_saved(checkpoint(saved.len() as u64), 1 << 20)
         })
     }
 
     fn undo_fx(ed: Editor) -> (Editor, Effects) {
-        command(ed, Vec::new(), Editor::undo)
+        command(ed, |ed| (ed.undo_command(), Vec::new()))
     }
 
     #[test]
@@ -449,9 +498,32 @@ mod tests {
     }
 
     #[test]
+    fn undo_to_clean_preserves_prior_undo_storage() {
+        let ed = type_char(saved(""), 'a').boundary();
+        let ed = ed.with_current_buffer(|b| b.record_saved(checkpoint(1), 1 << 20));
+        let ed = type_char(ed, 'b').boundary();
+        let before = ed.buffer().undo().groups()[0].edits().as_ptr();
+        let ed = undo(ed);
+        assert!(!ed.buffer().modified());
+        assert_eq!(text(&ed), "a");
+        assert_eq!(ed.buffer().undo().groups()[0].edits().as_ptr(), before);
+    }
+
+    #[test]
+    fn editing_back_to_saved_bytes_does_not_make_a_buffer_clean() {
+        let ed = saved("A");
+        let (ed, applied) = ed.replace_range(0, 1, b"B");
+        assert!(applied);
+        let (ed, applied) = ed.replace_range(0, 1, b"A");
+        assert!(applied);
+        assert_eq!(text(&ed), "A");
+        assert!(ed.buffer().modified());
+    }
+
+    #[test]
     fn a_save_after_the_edit_makes_undo_modified() {
         let ed = type_char(saved(""), 'a');
-        let ed = ed.with_current_buffer(|b| b.record_saved(DiskState::Unknown, 1 << 20));
+        let ed = ed.with_current_buffer(|b| b.record_saved(checkpoint(1), 1 << 20));
         let ed = undo(ed);
         assert_eq!(text(&ed), "");
         assert!(ed.buffer().modified());
@@ -523,7 +595,7 @@ mod tests {
             assert_eq!(text(&ed), "é");
             assert_eq!(ed.buffer().undo().groups().len(), usize::from(limit == 3));
             if limit == 3 {
-                let (ed, _) = ed.undo(Vec::new());
+                let ed = ed.undo_command();
                 assert_eq!(ed.buffer().text(), &original);
             }
         }
@@ -550,7 +622,7 @@ mod tests {
             .0
             .boundary();
         assert_eq!(ed.buffer().undo().groups().len(), 1);
-        let (ed, _) = ed.undo(Vec::new());
+        let ed = ed.undo_command();
         assert_eq!(ed.buffer().text(), &original);
     }
 
@@ -563,7 +635,7 @@ mod tests {
                 .boundary()
         });
         assert_eq!(ed.buffer().undo().groups().len(), 2);
-        let (ed, _) = ed.undo(Vec::new());
+        let ed = ed.undo_command();
         assert_eq!(ed.buffer().text().byte_at(512), Some(b'c'));
     }
 
@@ -575,14 +647,14 @@ mod tests {
             .move_point(3);
         let ed = ed.delete_only(1, 2).boundary();
         assert_eq!(text(&ed), "é");
-        let (ed, _) = ed.undo(Vec::new());
+        let ed = ed.undo_command();
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(&original));
         assert_eq!(ed.window().point, 3);
         assert_eq!(ed.buffer().mark(), Some(3));
-        let (ed, _) = ed
+        let ed = ed
             .set_last(LastCommand::Other)
             .begin_command()
-            .undo(Vec::new());
+            .undo_command();
         assert_eq!(text(&ed), "é");
         assert_eq!(ed.window().point, 2);
         assert_eq!(ed.buffer().mark(), Some(2));
@@ -604,7 +676,7 @@ mod tests {
         let ed = editor_with("hello").with_current_buffer(|b| b.set_view_only(true));
         let (ed, applied) = ed.apply(Edit::insert(0, b"x".as_slice()));
         assert!(applied.is_none());
-        assert_eq!(ed.message, "Buffer is read-only");
+        assert_eq!(ed.message(), "Buffer is read-only");
     }
 
     #[test]
@@ -612,7 +684,7 @@ mod tests {
         let ed = editor_with("hello").with_current_buffer(|b| b.set_view_only(true));
         let ed = ed.delete_only(2, 2);
         assert_eq!(text(&ed), "hello");
-        assert_eq!(ed.message, "");
+        assert_eq!(ed.message(), "");
     }
 
     #[test]
@@ -711,6 +783,11 @@ mod tests {
             (8, "abcdefg", 1),
             (8, "가", 6),
             (4, "", 4),
+            (16, "", 16),
+            #[cfg(target_pointer_width = "64")]
+            (17, "가", 15),
+            #[cfg(target_pointer_width = "64")]
+            (255, "", 255),
         ] {
             let ed = Editor::new(
                 Config::default()
@@ -740,7 +817,7 @@ mod tests {
     }
 
     fn redo(ed: Editor) -> Editor {
-        run_command(ed, Editor::redo)
+        run_command(ed, |e, fx| (e.redo_command(), fx))
     }
 
     #[test]
@@ -910,7 +987,7 @@ mod tests {
                 remaining: 2,
             })
             .begin_command();
-        let (stale, _) = stale.redo(Vec::new());
+        let stale = stale.redo_command();
         assert_eq!(stale.message(), "No further redo information");
     }
 
@@ -935,11 +1012,40 @@ mod tests {
     }
 
     #[test]
+    fn save_rebases_undo_after_trimming() {
+        for destination in ["f.txt", "other.txt"] {
+            let mut ed = saved("");
+            for (i, byte) in b"abcd".iter().enumerate() {
+                ed = ed.apply(Edit::insert(i, [*byte])).0.boundary();
+            }
+            let ed = undo(ed).set_config(config_with_undo_limit(4));
+            assert_eq!(text(&ed), "abc");
+            assert_eq!(ed.buffer().undo().groups().len(), 5);
+            let request = crate::effect::WriteRequest::new(
+                ed.buffer().id(),
+                ed.buffer().backing().resolved_path().cloned(),
+                crate::FilePath::resolve("", destination),
+            );
+            let (ed, _) = ed.begin_write(request.clone(), Vec::new());
+            let revision = ed.buffer().write_revision();
+            let (ed, _) = step(
+                ed,
+                Event::Written {
+                    request,
+                    result: Ok((checkpoint(3), revision)),
+                },
+            );
+            assert_eq!(ed.buffer().undo().groups().len(), 4);
+            assert_eq!(text(&undo(ed)), "ab", "destination: {destination}");
+        }
+    }
+
+    #[test]
     fn record_saved_trims_oversized_open_undo_group() {
         let ed = saved("12345");
         let (ed, _) = ed.apply(Edit::delete(0, 5));
         assert_eq!(ed.buffer().undo().groups().len(), 1);
-        let ed = ed.with_current_buffer(|b| b.record_saved(DiskState::Unknown, 4));
+        let ed = ed.with_current_buffer(|b| b.record_saved(checkpoint(0), 4));
         assert_eq!(ed.buffer().undo().groups(), []);
         let ed = undo(ed);
         assert_eq!(ed.message(), "No further undo information");

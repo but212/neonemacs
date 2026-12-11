@@ -28,15 +28,20 @@ mod undo;
 pub mod width;
 mod window;
 
-pub use buffer::{Buffer, BufferId};
+pub use buffer::{Buffer, BufferId, BufferRevision};
 pub use commands::{is_builtin, record_init_error, request_open, switch_to, word_range};
-pub use config::{Config, Setting, ShellSpec, Toggles, Value};
-pub use editor::{CANCEL_MESSAGE, Confirm, Editor, LastCommand, Mode, Prefix, Window};
+pub use config::{Config, Setting, ShellSpec, Value};
+pub use editor::{
+    CANCEL_MESSAGE, Confirm, Editor, LastCommand, MatchKind, Mode, Prefix, Prompt, Purpose, Window,
+};
 pub use eol::{Eol, EolStreamDecoder, encode_doc_eol};
-pub use file::{Backing, DiskState, FilePath, ReadOutcome};
-pub use keymap::{AliasTarget, Code, Key, KeySeq, parse_key, parse_key_seq, parse_single_char};
+pub use file::{Backing, DiskCheckpoint, DiskState, FilePath, ReadOutcome};
+pub use keymap::{
+    AliasTarget, BindableKeySeq, Code, Key, KeySeq, parse_key, parse_key_seq, parse_single_char,
+};
 pub use syntax::{
-    LexState, SyntaxDef, SyntaxRegistry, TokenKind, highlight_line, highlight_line_with_state,
+    HighlightScratch, LexState, SyntaxDef, SyntaxRegistry, TokenKind, highlight_line,
+    highlight_line_with_state,
 };
 pub use undo::Edit;
 pub(crate) use weave_tree::CHUNK_CAP;
@@ -145,14 +150,17 @@ pub fn step(ed: Editor, event: Event) -> (Editor, Effects) {
         Event::Disk {
             target,
             path,
-            state,
-        } => commands::disk_checked(ed, target, path, state, fx),
-        Event::Written { id, path, result } => commands::written(ed, id, path, result, fx),
+            outcome,
+        } => commands::file::disk_inspected(ed, target, path, outcome, fx),
+        Event::Written { request, result } => (ed.finish_write(request, result), fx),
         Event::FileRead {
             target,
             path,
             result,
-        } => commands::file_read(ed, target, path, result, fx),
+        } => {
+            let (ed, effect) = commands::file_read(ed, target, path, result);
+            (ed, effect.into_iter().collect())
+        }
         Event::RecoveryProbed { id, result } => (commands::recovery_probed(ed, id, result), fx),
         Event::RecoveryCleanupFailed(error) => (ed.append_message(error), fx),
         Event::ShellDone(result) => (commands::shell_done(ed, result), fx),

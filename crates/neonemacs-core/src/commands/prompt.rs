@@ -16,43 +16,33 @@ use crate::{Doc, goto_line_offset};
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
-use alloc::string::ToString;
 use alloc::vec::Vec;
 
 pub fn prompt(ed: Editor, label: &str, purpose: Purpose) -> Editor {
-    ed.set_message(label)
-        .set_mode(Mode::Prompt(Prompt::new(label, purpose)))
+    ed.with_prompt(Prompt::new(label, purpose), None)
 }
 
-/// Every built-in command name and registered Lua command with the keys bound to it,
-/// for `M-x` completion (§4, §12).
-pub fn completions(ed: &Editor, prefix: &str) -> Vec<(String, String)> {
-    let names: alloc::collections::BTreeSet<&str> = BUILTINS
+/// Matching built-in and registered Lua command names, sorted and deduplicated for `M-x`.
+fn command_names<'a>(ed: &'a Editor, prefix: &str) -> Vec<&'a str> {
+    let mut names: Vec<&str> = BUILTINS
         .iter()
         .map(|(n, _)| *n)
-        .filter(|n| n.starts_with(prefix))
-        .chain(
-            ed.commands()
-                .iter()
-                .map(String::as_str)
-                .filter(|n| n.starts_with(prefix)),
-        )
+        .chain(ed.commands().iter().map(String::as_str))
+        .filter(|name| name.starts_with(prefix))
         .collect();
-
+    names.sort_unstable();
+    names.dedup();
     names
-        .into_iter()
-        .map(|n| (n.to_string(), ed.keymap().keys_for(n).join(", ")))
-        .collect()
 }
 
-fn candidates(ed: &Editor, purpose: &Purpose, input: &str) -> Vec<(String, String)> {
+fn candidates<'a>(ed: &'a Editor, purpose: &Purpose, input: &str) -> Vec<&'a str> {
     match purpose {
-        Purpose::ExecuteCommand => completions(ed, input),
+        Purpose::ExecuteCommand => command_names(ed, input),
         Purpose::SwitchBuffer | Purpose::KillBuffer => ed
             .buffers()
             .iter()
-            .filter(|b| b.name().starts_with(input))
-            .map(|b| (b.name().to_owned(), String::new()))
+            .map(Buffer::name)
+            .filter(|name| name.starts_with(input))
             .collect(),
         _ => Vec::new(),
     }
@@ -65,28 +55,30 @@ fn complete(ed: &Editor, mut p: Prompt) -> (Prompt, Option<String>) {
     let cands = candidates(ed, &p.purpose, &input);
     match cands.as_slice() {
         [] => (p, Some("No match".to_owned())),
-        [(name, _)] => {
-            p.before.clone_from(name);
+        [name] => {
+            (*name).clone_into(&mut p.before);
             p.after.clear();
             (p, None)
         }
         _ => {
-            let names: Vec<&str> = cands.iter().map(|(n, _)| n.as_str()).collect();
-            let common = common_prefix(&names);
+            let common = common_prefix(&cands);
             if common.len() > input.len() {
                 p.before = common;
                 p.after.clear();
             }
+            let show_keys = matches!(p.purpose, Purpose::ExecuteCommand);
             let list = cands
-                .iter()
-                .map(|(n, k)| {
-                    if k.is_empty() {
-                        n.clone()
-                    } else {
-                        format!("{n} ({k})")
+                .into_iter()
+                .map(|name| {
+                    if show_keys {
+                        let keys = ed.keymap().keys_for(name).join(", ");
+                        if !keys.is_empty() {
+                            return format!("{name} ({keys})");
+                        }
                     }
+                    name.to_owned()
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<String>>()
                 .join("  ");
             (p, Some(list))
         }
@@ -151,9 +143,7 @@ pub fn prompt_key(ed: Editor, key: Key, fx: Effects) -> (Editor, Effects) {
     } else if let Some(c) = key.text() {
         p.before.push(c);
     }
-    let msg = note.unwrap_or_else(|| p.echo());
-    let ed = ed.set_message(msg).set_mode(Mode::Prompt(p));
-    (ed, fx)
+    (ed.with_prompt(p, note), fx)
 }
 
 fn submit(ed: Editor, p: Prompt, fx: Effects) -> (Editor, Effects) {
@@ -163,7 +153,7 @@ fn submit(ed: Editor, p: Prompt, fx: Effects) -> (Editor, Effects) {
         Purpose::FindFile => find_file(ed, &input, fx),
         Purpose::WriteFile => write_file(ed, &input, fx),
         Purpose::SwitchBuffer => (switch_to_named(ed, &input), fx),
-        Purpose::KillBuffer => kill_named(ed, &input, fx),
+        Purpose::KillBuffer => (kill_named(ed, &input), fx),
         Purpose::GotoLine => (goto_line(ed, &input), fx),
         Purpose::ShellCommand => {
             let fx = run_shell(&ed, &input, fx);
@@ -180,14 +170,17 @@ fn submit(ed: Editor, p: Prompt, fx: Effects) -> (Editor, Effects) {
                 )
             }
         }
-        Purpose::QueryTo { kind, from } => command(ed, fx, |e, fx| {
-            let (e, result) = start_query_replace(e, &from, &input, kind);
-            let e = match result {
-                Ok(()) => e,
-                Err(msg) => e.set_message(msg),
-            };
-            (e, fx)
-        }),
+        Purpose::QueryTo { kind, from } => {
+            let (ed, ()) = command(ed, |ed| {
+                let (ed, result) = start_query_replace(ed, &from, &input, kind);
+                let ed = match result {
+                    Ok(()) => ed,
+                    Err(msg) => ed.set_message(msg),
+                };
+                (ed, ())
+            });
+            (ed, fx)
+        }
     }
 }
 
@@ -208,15 +201,15 @@ fn switch_to_named(ed: Editor, name: &str) -> Editor {
     }
 }
 
-fn kill_named(ed: Editor, name: &str, fx: Effects) -> (Editor, Effects) {
+fn kill_named(ed: Editor, name: &str) -> Editor {
     let id = if name.is_empty() {
         Some(ed.window().buffer)
     } else {
         ed.buffers().find_named(name).map(Buffer::id)
     };
     match id {
-        Some(id) => kill_buffer(ed, id, fx),
-        None => (ed.set_message(format!("No buffer named {name}")), fx),
+        Some(id) => kill_buffer(ed, id),
+        None => ed.set_message(format!("No buffer named {name}")),
     }
 }
 
@@ -230,8 +223,6 @@ fn goto_line(ed: Editor, input: &str) -> Editor {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
-
     use super::*;
     use crate::editor::Prefix;
     use crate::effect::Effect;
@@ -254,9 +245,10 @@ mod tests {
 
     #[test]
     fn mx_lists_candidates_with_their_keys() {
-        let ed = Editor::default();
-        assert!(completions(&ed, "und").contains(&("undo".to_owned(), "C-_".to_owned())));
-        assert_eq!(completions(&ed, "zzz"), [] as [(String, String); 0]);
+        let ed = Editor::default().register_command("undo-extra");
+        let ed = keys(typ(keys(ed, "M-x"), "und"), "TAB");
+        assert_eq!(prompt_of(&ed).input(), "undo");
+        assert_eq!(ed.message(), "undo (C-_)  undo-extra");
     }
 
     #[test]
@@ -337,13 +329,12 @@ mod tests {
         let ed = Editor::default()
             .register_command("forward-word")
             .register_command("fill-paragraph");
-        let cands = completions(&ed, "fill-");
-        assert_eq!(cands, vec![("fill-paragraph".to_string(), String::new())]);
+        assert_eq!(command_names(&ed, "fill-"), ["fill-paragraph"]);
 
-        let all = completions(&ed, "");
-        assert!(all.iter().any(|(name, _)| name == "forward-word"));
-        assert!(all.iter().any(|(name, _)| name == "fill-paragraph"));
-        assert!(all.iter().any(|(name, _)| name == "kill-region"));
+        let all = command_names(&ed, "");
+        assert!(all.contains(&"forward-word"));
+        assert!(all.contains(&"fill-paragraph"));
+        assert!(all.contains(&"kill-region"));
     }
 
     fn prompt_of(ed: &Editor) -> Prompt {
@@ -394,7 +385,7 @@ mod tests {
         // I-42: the user cannot end up with an unprotected buffer named *scratch*.
         let (ed, id) = Editor::default().add_buffer("other", Doc::default(), Backing::None);
         let ed = switch_to_named(ed, "other");
-        let (ed, _) = kill_named(ed, "*scratch*", Vec::new());
+        let ed = kill_named(ed, "*scratch*");
         let ed = switch_to_named(ed, "*scratch*");
         let found = ed.buffers().find_by_name("*scratch*").unwrap();
         assert!(found.backing().is_scratch());
@@ -409,17 +400,30 @@ mod tests {
         let (ed, file) = Editor::default().add_buffer(
             "*init-log*",
             Doc::default(),
-            Backing::file(path, DiskState::Unknown),
+            Backing::File {
+                path,
+                disk: DiskState::Unknown,
+            },
         );
         let ed = switch_to_named(ed, "*init-log*");
         assert_eq!(ed.window().buffer, file);
 
         let (ed, log) = ed.add_buffer("*init-log*", Doc::default(), Backing::None);
+        let p = Prompt {
+            label: "Switch to buffer: ".into(),
+            before: "*init".into(),
+            after: "-log*".into(),
+            purpose: Purpose::SwitchBuffer,
+        };
+        let (p, note) = complete(&ed, p);
+        assert_eq!((p.before.as_str(), p.after.as_str()), ("*init", "-log*"));
+        assert_eq!(note.as_deref(), Some("*init-log*  *init-log*"));
+
         let ed = switch_to_named(ed, "*init-log*");
         assert_eq!(ed.window().buffer, log);
 
         // `kill-buffer` resolves the name the same way.
-        let (ed, _) = kill_named(ed, "*init-log*", Vec::new());
+        let ed = kill_named(ed, "*init-log*");
         assert!(ed.buffers().iter().all(|b| b.id() != log));
         assert!(ed.buffers().iter().any(|b| b.id() == file));
     }
