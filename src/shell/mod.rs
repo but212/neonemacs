@@ -274,9 +274,10 @@ fn perform(
                 let guard = cell.borrow();
                 let ed = guard.as_ref().expect("editor is not in the cell (I-21)");
                 if !ed.is_write_pending(&request) {
-                    return None;
+                    Err("write is no longer pending".to_owned())
+                } else {
+                    save_requested_doc(ed, &request)
                 }
-                save_requested_doc(ed, &request)
             };
             Event::Written { request, result }
         }
@@ -803,5 +804,54 @@ mod tests {
                 ed.message()
             );
         }
+    }
+
+    #[test]
+    fn perform_answers_non_pending_write_file_with_error_event() {
+        use neonemacs_core::effect::{StatOutcome, StatTarget};
+        let dir = tempfile::tempdir().unwrap();
+        let path = neonemacs_core::FilePath::resolve(
+            "",
+            dir.path().join("unregistered.txt").to_str().unwrap(),
+        );
+        let (ed, _) = step(
+            Editor::default(),
+            Event::FileRead {
+                target: neonemacs_core::effect::ReadTarget::Open {
+                    line: None,
+                    show: true,
+                },
+                path: path.clone(),
+                result: Ok(neonemacs_core::ReadOutcome::Missing),
+            },
+        );
+        let id = ed.buffer().id();
+        let (ed, _) = step(ed, Event::Run("save-buffer".to_owned()));
+        let (_, fx) = step(
+            ed,
+            Event::Disk {
+                target: StatTarget::Save(id),
+                path,
+                outcome: StatOutcome::Missing,
+            },
+        );
+        let write_fx = fx
+            .into_iter()
+            .find(|effect| matches!(effect, Effect::WriteFile(_)))
+            .expect("expected WriteFile effect");
+        let request = match &write_fx {
+            Effect::WriteFile(req) => req.clone(),
+            _ => unreachable!(),
+        };
+        // Pass a fresh Editor where `request` is not pending.
+        let cell = Rc::new(RefCell::new(Some(Editor::default())));
+        let event = perform(&cell, write_fx, None, &RecoveryPolicy::Disabled);
+        assert_eq!(
+            event,
+            Some(Event::Written {
+                request,
+                result: Err("write is no longer pending".to_owned()),
+            })
+        );
     }
 }

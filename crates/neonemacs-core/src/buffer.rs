@@ -495,10 +495,10 @@ impl Buffer {
                 .retain(|&line, _| covers_line(ranges, line));
             missing
         } else {
-            ranges
-                .first()
-                .zip(ranges.last())
-                .map(|(first, last)| first.start..last.end)
+            let mut non_empty = ranges.iter().filter(|range| !range.is_empty());
+            non_empty
+                .next()
+                .map(|first| first.start..non_empty.next_back().unwrap_or(first).end)
         };
         (self, missing)
     }
@@ -1107,5 +1107,27 @@ mod tests {
     #[should_panic(expected = "live buffer")]
     fn buffer_pool_kill_unknown_panics() {
         let _ = BufferPool::new(Eol::Lf).kill(BufferId(999), Eol::Lf);
+    }
+
+    #[test]
+    fn prepare_syntax_viewport_ignores_empty_ranges_when_uncached() {
+        let def = crate::syntax::SyntaxDef::new(
+            "test",
+            alloc::vec!["rs".into()],
+            alloc::vec![],
+            Some("//".into()),
+            alloc::vec!["let".into()],
+            alloc::vec![],
+            false,
+        );
+        let buf = BufferPool::new(Eol::Lf)
+            .get_by_id(BufferId(0))
+            .clone()
+            .with_text(Doc::from_bytes(b"a\nb\nc\nd\ne\nf\n"));
+        let (buf, missing) = buf.prepare_syntax_viewport(&def, &[5..5]);
+        assert_eq!(missing, None);
+        let (buf, missing) = buf.prepare_syntax_viewport(&def, &[0..0, 2..4, 5..5]);
+        assert_eq!(missing, Some(2..4));
+        let _ = buf;
     }
 }

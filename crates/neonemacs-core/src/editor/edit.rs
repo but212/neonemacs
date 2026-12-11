@@ -2,7 +2,6 @@
 //! to a buffer goes through it, so the read-only check, undo, and anchor moves stay in one place.
 
 use super::{Buffer, Editor, LastCommand, Window};
-use crate::effect::Effects;
 use crate::undo::{Edit, RecordedEdit};
 use crate::width::{column, unit_width};
 use crate::{BufferId, Doc, Unit};
@@ -258,13 +257,6 @@ impl Editor {
         self
     }
 
-    /// Compatibility adapter: undo without changing the caller's pending effects.
-    /// Use [`crate::step`] to run `undo` with the full command lifecycle.
-    #[must_use]
-    pub fn undo(self, fx: Effects) -> (Self, Effects) {
-        (self.undo_command(), fx)
-    }
-
     /// Emacs-style undo. Consecutive undos walk back through the log; any other
     /// command starts the next undo from the newest group, which undoes the last undo.
     #[must_use]
@@ -294,13 +286,6 @@ impl Editor {
             redo_count: (prev_redo + 1).min(len),
         };
         ed
-    }
-
-    /// Compatibility adapter: redo without changing the caller's pending effects.
-    /// Use [`crate::step`] to run `redo` with the full command lifecycle.
-    #[must_use]
-    pub fn redo(self, fx: Effects) -> (Self, Effects) {
-        (self.redo_command(), fx)
     }
 
     /// Redoes undone groups from an active undo/redo chain without breaking it.
@@ -347,7 +332,7 @@ mod tests {
     use crate::DiskCheckpoint;
     use crate::config::Config;
     use crate::dispatch::command;
-    use crate::effect::Effect;
+    use crate::effect::{Effect, Effects};
     use crate::effect::Event;
     use crate::effect::Event::ShellDone;
     use crate::keymap::{Code, Key};
@@ -362,7 +347,7 @@ mod tests {
     }
 
     fn undo(ed: Editor) -> Editor {
-        run_command(ed, Editor::undo)
+        run_command(ed, |e, fx| (e.undo_command(), fx))
     }
 
     #[test]
@@ -481,7 +466,7 @@ mod tests {
     }
 
     fn undo_fx(ed: Editor) -> (Editor, Effects) {
-        command(ed, |ed| ed.undo(Vec::new()))
+        command(ed, |ed| (ed.undo_command(), Vec::new()))
     }
 
     #[test]
@@ -610,7 +595,7 @@ mod tests {
             assert_eq!(text(&ed), "é");
             assert_eq!(ed.buffer().undo().groups().len(), usize::from(limit == 3));
             if limit == 3 {
-                let (ed, _) = ed.undo(Vec::new());
+                let ed = ed.undo_command();
                 assert_eq!(ed.buffer().text(), &original);
             }
         }
@@ -637,7 +622,7 @@ mod tests {
             .0
             .boundary();
         assert_eq!(ed.buffer().undo().groups().len(), 1);
-        let (ed, _) = ed.undo(Vec::new());
+        let ed = ed.undo_command();
         assert_eq!(ed.buffer().text(), &original);
     }
 
@@ -650,7 +635,7 @@ mod tests {
                 .boundary()
         });
         assert_eq!(ed.buffer().undo().groups().len(), 2);
-        let (ed, _) = ed.undo(Vec::new());
+        let ed = ed.undo_command();
         assert_eq!(ed.buffer().text().byte_at(512), Some(b'c'));
     }
 
@@ -662,14 +647,14 @@ mod tests {
             .move_point(3);
         let ed = ed.delete_only(1, 2).boundary();
         assert_eq!(text(&ed), "é");
-        let (ed, _) = ed.undo(Vec::new());
+        let ed = ed.undo_command();
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(&original));
         assert_eq!(ed.window().point, 3);
         assert_eq!(ed.buffer().mark(), Some(3));
-        let (ed, _) = ed
+        let ed = ed
             .set_last(LastCommand::Other)
             .begin_command()
-            .undo(Vec::new());
+            .undo_command();
         assert_eq!(text(&ed), "é");
         assert_eq!(ed.window().point, 2);
         assert_eq!(ed.buffer().mark(), Some(2));
@@ -832,7 +817,7 @@ mod tests {
     }
 
     fn redo(ed: Editor) -> Editor {
-        run_command(ed, Editor::redo)
+        run_command(ed, |e, fx| (e.redo_command(), fx))
     }
 
     #[test]
@@ -1002,7 +987,7 @@ mod tests {
                 remaining: 2,
             })
             .begin_command();
-        let (stale, _) = stale.redo(Vec::new());
+        let stale = stale.redo_command();
         assert_eq!(stale.message(), "No further redo information");
     }
 

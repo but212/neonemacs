@@ -343,7 +343,7 @@ mod tests {
         let ed = toggle_eol(ed);
         assert_eq!(ed.buffer().eol(), Eol::Crlf);
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"a\nb\n"));
-        let (ed, _) = ed.undo(Vec::new());
+        let ed = ed.undo_command();
         assert_eq!(ed.buffer().eol(), Eol::Lf);
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"a\nb\n"));
     }

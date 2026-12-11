@@ -225,7 +225,7 @@ d
 "
             .to_owned()),
         );
-        let (ed, _) = ed.undo(Vec::new());
+        let ed = ed.undo_command();
         assert_eq!(ed.message(), "No further undo information");
         assert_eq!(
             *ed.buffers().get_by_id(output_id(&ed)).text(),

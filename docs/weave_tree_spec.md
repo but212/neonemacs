@@ -196,6 +196,16 @@ impl WeaveTree {
         range: Range<usize>,
         f: impl FnMut(&[u8]) -> core::ops::ControlFlow<B>,
     ) -> Result<core::ops::ControlFlow<B>, DocError>;
+    pub fn try_for_each_unit<B>(
+        &self,
+        range: Range<usize>,
+        f: impl FnMut(usize, Unit, usize) -> core::ops::ControlFlow<B>,
+    ) -> Result<core::ops::ControlFlow<B>, DocError>;
+    pub fn try_for_each_unit_rev<B>(
+        &self,
+        range: Range<usize>,
+        f: impl FnMut(usize, Unit, usize) -> core::ops::ControlFlow<B>,
+    ) -> Result<core::ops::ControlFlow<B>, DocError>;
 
     /// 단위 경계 스냅·이동 및 단발 디코딩 (D-01에 의해 단일 Unit은 ByteSlice 경계를 넘지 않아 단일 슬라이스 내부만 디코딩)
     /// - floor_boundary: total_bytes() 클램프 후 offset 이하 최대 유효 Unit 경계 (멱등)
@@ -214,7 +224,18 @@ impl WeaveTree {
     /// 원시 오프셋을 포함하는 저장 슬라이스의 시작 위치와 빌린 바이트; EOF 이상은 None.
     pub fn byte_slice_at(&self, offset: usize) -> Option<(usize, &[u8])>;
     pub fn total_bytes(&self) -> usize;
+    pub fn backing_bytes(&self) -> usize;
     pub fn is_boundary(&self, offset: usize) -> bool;
+    pub fn has_same_root(&self, other: &Self) -> bool;
+}
+
+/// 16 KiB `ByteSlice` 단위로 문서를 점진적으로 구축하는 상향식 빌더
+impl WeaveTreeBuilder {
+    pub fn new() -> Self;
+    pub fn push_bytes(self, bytes: &[u8]) -> Self;
+    pub fn try_push_bytes(self, bytes: &[u8]) -> Result<Self, DocError>;
+    pub fn finish(self) -> WeaveTree;
+    pub fn try_finish(self) -> Result<WeaveTree, DocError>;
 }
 ```
 
@@ -222,7 +243,7 @@ impl WeaveTree {
 
 ## 7. 가설 검증 결과 (Hypotheses & Benchmarks)
 
-* **`H1` (순수 CoW 기준선 vs `Arc::get_mut` 내부 최적화 — 검증 완료):** `Arc<Vec<u8>>` 전환 및 `strong_count == 1` 말단 정렬(`buf.truncate(range.end)` 후 `range.len() <= MAX_SLICE_BYTES`) 제자리 확장 + 스택 이음새 분석을 도입해 `criterion` 벤치마크(`crates/weave-tree/benches/weave_tree_bench.rs`)로 실측 검증하였다.
+* **`H1` (순수 CoW 기준선 vs `Arc::get_mut` 내부 최적화 — 검증 완료):** `Arc<Vec<u8>>` 전환 및 `strong_count == 1` 말단 정렬(`buf.truncate(slice.end)` 후 `slice.end + insert.len() <= MAX_SLICE_BYTES`) 제자리 확장 + 스택 이음새 분석을 도입해 `criterion` 벤치마크(`crates/weave-tree/benches/weave_tree_bench.rs`)로 실측 검증하였다.
   * *실측 결과:* 100 KiB 16연속 타이핑 **47.71 µs → 3.97 µs**(-92% 이상, 첫 분할 1.92 µs + 후속 제자리 확장 ~0.14 µs/자), 스크립트 3,000회 연속 삽입 **254.9 µs**(~85 ns/회), 삭제 후 재입력 **3.32 µs**, `Doc::clone()` 스냅샷 유지 중 편집 **1.83 µs**, 1 MiB 원거리 4점프 편집 **23.43 µs**, 64 KiB 붙여넣기 **11.99 µs**.
 * **`H2` (`CHUNK_CAP`, `MAX_SLICE_BYTES`, 팬아웃 — 과거 실측):** 현재 Criterion 타깃은 고정 입력에서 회귀를 비교하며, 아래 상수별 스윕과 슬라이스 말단 스캔은 재현하지 않는다. `MAX_SLICE_BYTES = 16` KiB, `CHUNK_CAP = 4` KiB, `MIN_FANOUT = 16`, `MAX_FANOUT = 32`에서 1 MiB `line_to_offset` **8.82 ns**, `offset_to_line` **29.52 ns**. 최악 조건(`memchr` 슬라이스 말단 스캔) 스윕: 4 KiB **213 ns**, 16 KiB **811 ns**, 64 KiB **3.27 µs**(`16 KiB`가 1 µs 미만 상한과 트리 깊이 균형을 만족). `CHUNK_CAP` CoW 이음새 병합 할당·복사 비용 스윕: 256 B **136.5 ns**, 1 KiB **3.11 µs**, 4 KiB **190.5 ns**로, 단편화 억제와 병합 비용 측면에서 `4 KiB`를 채택했다.
 
@@ -232,5 +253,5 @@ impl WeaveTree {
 
 * **구현 위치:** `crates/weave-tree/src/` (`lib.rs`, `utf8.rs`, `tree.rs`), `crates/neonemacs-core/src/lib.rs`에서 `Doc`, `DocBuilder`, `Replace`, `Unit`, `DocError` 및 공개 자유 함수(`unit_char`, `line_at`, `line_start`, `line_end`, `doc_range_bytes`)와 크레이트 내부 헬퍼(`pub(crate)`: `goto_line_offset`, `compact_small`) 제공.
 * **통합 상태:** 기존 갭버퍼(`text.rs`), 호환 심(`len`, `is_empty`, `snap_point`, `bytes`, `to_bytes`, `line_start`, `line_end`, `nth_line_start`, `count_lines`, `Editor::delete_range`, `Eol::encode`) 및 `WeaveTree::is_empty` 완전 제거. `Buffer`, `UndoLog`(`Edit::Replace(Replace)` 역패치 CoW 저장), `KillRing`(`Vec<Doc>` + `Doc::slice`), `Editor::apply`, `syntax::highlight_line(&Doc, Range)`(단일 슬라이스 무복사), `render`, `commands`, `search`, `width`, 및 `src/shell/`(`file::save_doc`, `registore::persist_with`)이 모두 네이티브 `weave_tree::WeaveTree` 기반 `Doc`·`Replace` 및 `try_for_each_slice` 스트리밍으로 전환됨(`assert_invariants()`는 핫패스 `O(N)` 방지를 위해 `weave_tree_proptest.rs`에서 명시 호출).
-* **구현 상태:** 순수 CoW 기준선 위에 단일 패스 $O(\log P)$ `split_at`, `H1` `Arc<Vec<u8>>` 기반 `Arc::get_mut` 제자리 확장(`<= CHUNK_CAP.min(1024)` 무이음새 순수 삽입), 스택 기반 이음새 검사가 적용됨(`criterion` 벤치마크 스위트 `crates/weave-tree/benches/weave_tree_bench.rs` 포함). `MAX_SLICE_BYTES = 16 KiB` + SIMD `memchr` 기반 `line_to_offset`/`offset_to_line`은 실측 수십 ns 수준이므로 별도 라인 인덱스 테이블 없이 유지(`H2`).
+* **구현 상태:** 순수 CoW 기준선 위에 단일 패스 $O(\log P)$ `split_at`, `H1` `Arc<Vec<u8>>` 기반 `Arc::get_mut` 제자리 편집(`<= 1024` B 무이음새 순수 삽입 및 슬라이스 말단·선두 삭제), 스택 기반 이음새 검사가 적용됨(`criterion` 벤치마크 스위트 `crates/weave-tree/benches/weave_tree_bench.rs` 포함). `MAX_SLICE_BYTES = 16 KiB` + SIMD `memchr` 기반 `line_to_offset`/`offset_to_line`은 실측 수십 ns 수준이므로 별도 라인 인덱스 테이블 없이 유지(`H2`).
 * **검증:** `#![forbid(unsafe_code)]`, `I-14`·`I-18`·`I-59`(두 크레이트를 검사하는 `crates/neonemacs-core/tests/purity.rs`), `D-01`~`D-05` 단위·`proptest` 스위트(`crates/neonemacs-core/tests/weave_tree_proptest.rs`), 워크스페이스 전체 테스트(`cargo test --workspace`) 및 `cargo clippy --workspace --all-targets -- -D warnings` 통과.

@@ -176,7 +176,7 @@ pub fn render_windows_with_scratch(
             &mut scratch.highlight,
         );
         let status_row = area.y + area.h.saturating_sub(1);
-        if status_row < rows && area.x < cols {
+        if area.h > 0 && status_row < rows && area.x < cols {
             let max_w = area.w.min(cols - area.x);
             let start = status_row * cols + area.x;
             write_status_text_into(buf, w.point, point_col, area.w, m, &mut scratch.status_buf);
@@ -1008,5 +1008,28 @@ mod tests {
         scratch.trim_to_cap();
         assert!(scratch.status_buf.is_empty());
         assert!(scratch.status_buf.capacity() <= LINE_SCAN_BYTES);
+    }
+
+    #[test]
+    fn zero_height_window_does_not_draw_modeline() {
+        let ed = Editor::new(Config::default());
+        let windows = vec![(
+            Window {
+                buffer: ed.buffer().id(),
+                point: 0,
+                top: 0,
+                left_col: 0,
+                height: 0,
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                w: 20,
+                h: 0,
+            },
+        )];
+        let mut grid = Vec::new();
+        render_windows_into(&ed, 20, 3, windows, &mut grid);
+        assert!(grid[0..20].iter().all(|c| *c == Cell::space()));
     }
 }

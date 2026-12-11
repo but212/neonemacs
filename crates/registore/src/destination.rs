@@ -175,9 +175,11 @@ impl SaveDestination<'_> {
                     ))
                 }
             }
-            (false, false) if !distinct_filenames(left, right) => Ok(DestinationMatch::Unknown(
-                DestinationUncertainty::PossibleAlias,
-            )),
+            (false, _) | (_, false) if !distinct_filenames(left, right) => {
+                Ok(DestinationMatch::Unknown(
+                    DestinationUncertainty::PossibleAlias,
+                ))
+            }
             _ => Ok(DestinationMatch::Distinct),
         }
     }
@@ -230,10 +232,6 @@ pub fn persist_checked(
     };
     let parent = non_empty_parent(&target)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target directory is missing"))?;
-    #[cfg(not(windows))]
-    let name = target
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target directory is missing"))?;
     let directory = open_ambient_dir(parent)?;
     let resolved = save_target_key(&target)?;
     let resolved_parent = non_empty_parent(&resolved.key)
@@ -251,15 +249,13 @@ pub fn persist_checked(
         parent_id,
         parent_dir: &directory,
     })?;
-    let permissions = fs::metadata(&resolved.key)
-        .ok()
-        .map(|meta| meta.permissions());
-    // The native Windows rename does not apply Win32 filename normalization.
-    #[cfg(windows)]
     let name = resolved
         .key
         .file_name()
         .ok_or_else(|| io::Error::other("save destination has no basename"))?;
+    let permissions = fs::metadata(&resolved.key)
+        .ok()
+        .map(|meta| meta.permissions());
     let check = || {
         check_visited_parent(parent)?;
         let current = save_target_key(path)
@@ -556,6 +552,41 @@ mod tests {
         assert!(matches!(
             destination.compare_path(Path::new("/")),
             Ok(DestinationMatch::Distinct)
+        ));
+    }
+
+    #[test]
+    fn missing_vs_existing_possible_alias_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = open_ambient_dir(dir.path()).unwrap();
+        let parent_id = FileId::of_dir(&directory).unwrap();
+
+        let target_missing = save_target_key(&dir.path().join("note.txt")).unwrap();
+        fs::write(dir.path().join("Note.txt"), b"visited").unwrap();
+        let destination = SaveDestination {
+            target: &target_missing,
+            parent_id,
+            parent_dir: &directory,
+        };
+        assert!(matches!(
+            destination.compare_path(&dir.path().join("Note.txt")),
+            Ok(DestinationMatch::Unknown(
+                DestinationUncertainty::PossibleAlias
+            ))
+        ));
+
+        let target_existing = save_target_key(&dir.path().join("Note.txt")).unwrap();
+        fs::remove_file(dir.path().join("Note.txt")).unwrap();
+        let destination = SaveDestination {
+            target: &target_existing,
+            parent_id,
+            parent_dir: &directory,
+        };
+        assert!(matches!(
+            destination.compare_path(&dir.path().join("note.txt")),
+            Ok(DestinationMatch::Unknown(
+                DestinationUncertainty::PossibleAlias
+            ))
         ));
     }
 }

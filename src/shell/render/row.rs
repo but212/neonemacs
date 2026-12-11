@@ -231,7 +231,7 @@ mod tests {
         line_cells_with_scratch(&mut cells, None, &text, 4..7, 0, M8, &[], &mut highlight);
         assert_eq!(
             cells,
-            [b'a', b'b', b'c'].map(|b| Cell::plain(CellGlyph::from_ascii(b)))
+            b"abc".map(|b| Cell::plain(CellGlyph::from_ascii(b)))
         );
     }
 

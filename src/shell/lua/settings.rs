@@ -162,8 +162,8 @@ mod tests {
         let (ed, _) = ed.apply(Edit::insert(1, b"b".as_slice()));
         let ed = ed.end_command();
 
-        let (ed, _) = ed.begin_command().undo(Vec::new());
-        let (ed, _) = ed.begin_command().undo(Vec::new());
+        let (ed, _) = step(ed, Event::Run("undo".to_owned()));
+        let (ed, _) = step(ed, Event::Run("undo".to_owned()));
         assert_eq!(ed.message(), "No further undo information");
     }
 

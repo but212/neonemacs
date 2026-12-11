@@ -350,7 +350,7 @@ mod tests {
         assert_eq!(ed.window().point, 7);
 
         // Single undo restores the entire word in one step
-        let (ed, _) = ed.undo(Vec::new());
+        let (ed, _) = step(ed, Event::Run("undo".to_owned()));
         assert_eq!(
             *ed.buffer().text(),
             Doc::from_bytes("  café BAR baz".as_bytes())

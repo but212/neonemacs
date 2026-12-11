@@ -8,10 +8,6 @@ use crate::{Doc, line_at};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-/// Former document-size cutoff (100 MiB). Rendering no longer uses it.
-#[deprecated(note = "syntax highlighting is budgeted per viewport, not by document size")]
-pub const HUGE_FILE_SYNTAX_BYTES: usize = 100 << 20;
-
 const SYNTAX_CACHE_BUDGET: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
