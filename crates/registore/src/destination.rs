@@ -175,11 +175,9 @@ impl SaveDestination<'_> {
                     ))
                 }
             }
-            (false, _) | (_, false) if !distinct_filenames(left, right) => {
-                Ok(DestinationMatch::Unknown(
-                    DestinationUncertainty::PossibleAlias,
-                ))
-            }
+            (false, _) | (_, false) if !distinct_filenames(left, right) => Ok(
+                DestinationMatch::Unknown(DestinationUncertainty::PossibleAlias),
+            ),
             _ => Ok(DestinationMatch::Distinct),
         }
     }

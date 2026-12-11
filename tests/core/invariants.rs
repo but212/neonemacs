@@ -380,7 +380,10 @@ fn with_text_clears_stale_undo() {
 
     assert_eq!(buf.undo().groups(), []);
 
-    let (switched_ed, fx) = neonemacs::core::step(replaced, neonemacs::core::effect::Event::Run("undo".to_owned()));
+    let (switched_ed, fx) = neonemacs::core::step(
+        replaced,
+        neonemacs::core::effect::Event::Run("undo".to_owned()),
+    );
     assert_eq!(switched_ed.message(), "No further undo information");
     assert_eq!(fx, [] as [neonemacs::core::effect::Effect; 0]);
 }

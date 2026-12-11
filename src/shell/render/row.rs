@@ -229,10 +229,7 @@ mod tests {
 
         cells.fill(Cell::space());
         line_cells_with_scratch(&mut cells, None, &text, 4..7, 0, M8, &[], &mut highlight);
-        assert_eq!(
-            cells,
-            b"abc".map(|b| Cell::plain(CellGlyph::from_ascii(b)))
-        );
+        assert_eq!(cells, b"abc".map(|b| Cell::plain(CellGlyph::from_ascii(b))));
     }
 
     #[test]
