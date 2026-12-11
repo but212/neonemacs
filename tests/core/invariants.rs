@@ -5,7 +5,7 @@ use neonemacs::core::Doc;
 use neonemacs::core::Edit;
 use neonemacs::core::Editor;
 use neonemacs::core::Eol;
-use neonemacs::core::effect::{Event, ReadTarget};
+use neonemacs::core::effect::{Effect, Event, ReadTarget};
 use neonemacs::core::{
     Backing, Code, DiskCheckpoint, DiskState, FilePath, Key, KeySeq, LexState, Mode, ReadOutcome,
     SyntaxDef, parse_key_seq, step, switch_to,
@@ -367,9 +367,9 @@ fn trimming_old_undo_groups_preserves_the_next_undo_target() {
 fn with_text_clears_stale_undo() {
     let ed = Editor::new(Config::default());
     let initial_text = Doc::from_bytes(b"line 1\nline 2\nline 3\n");
-    let (ed, id) = ed.add_buffer("test", initial_text, neonemacs::core::Backing::None);
+    let (ed, id) = ed.add_buffer("test", initial_text, Backing::None);
 
-    let ed = neonemacs::core::switch_to(ed, id);
+    let ed = switch_to(ed, id);
     let (ed, _) = ed.apply(Edit::insert(2, b"c".as_slice()));
 
     let replaced = ed.with_buffer(id, |b| {
@@ -380,10 +380,7 @@ fn with_text_clears_stale_undo() {
 
     assert_eq!(buf.undo().groups(), []);
 
-    let (switched_ed, fx) = neonemacs::core::step(
-        replaced,
-        neonemacs::core::effect::Event::Run("undo".to_owned()),
-    );
+    let (switched_ed, fx) = step(replaced, Event::Run("undo".to_owned()));
     assert_eq!(switched_ed.message(), "No further undo information");
-    assert_eq!(fx, [] as [neonemacs::core::effect::Effect; 0]);
+    assert_eq!(fx, [] as [Effect; 0]);
 }

@@ -1,7 +1,6 @@
 //! Buffer backing, and the buffer that a file read produces. Pure: the bytes come from the shell.
 
-use crate::Doc;
-use crate::eol::Eol;
+use crate::{Doc, Eol};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;

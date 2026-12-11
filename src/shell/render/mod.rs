@@ -688,8 +688,8 @@ mod tests {
     fn status_editor(eol: Eol) -> Editor {
         let config = Config::default()
             .set(
-                crate::core::Setting::DefaultEol,
-                crate::core::Value::Str(eol.label().to_ascii_lowercase()),
+                Setting::DefaultEol,
+                Value::Str(eol.label().to_ascii_lowercase()),
             )
             .unwrap();
         Editor::new(config)

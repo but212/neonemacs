@@ -1,9 +1,11 @@
 //! The edit pipeline (§7, I-01, I-06, I-09, I-38). `apply` is the single edit point: every change
 //! to a buffer goes through it, so the read-only check, undo, and anchor moves stay in one place.
 
-use super::{Buffer, Editor, LastCommand, Window};
+use super::{Editor, LastCommand};
+use crate::buffer::Buffer;
 use crate::undo::{Edit, RecordedEdit};
 use crate::width::{column, unit_width};
+use crate::window::Window;
 use crate::{BufferId, Doc, Unit};
 use alloc::vec::Vec;
 

@@ -31,13 +31,12 @@ mod window;
 pub use buffer::{Buffer, BufferId, BufferRevision};
 pub use commands::{is_builtin, record_init_error, request_open, switch_to, word_range};
 pub use config::{Config, Setting, ShellSpec, Value};
-pub use editor::{
-    CANCEL_MESSAGE, Confirm, Editor, LastCommand, MatchKind, Mode, Prefix, Prompt, Purpose, Window,
-};
+pub use editor::{CANCEL_MESSAGE, Confirm, Editor, LastCommand, MatchKind, Mode, Prompt, Purpose};
 pub use eol::{Eol, EolStreamDecoder, encode_doc_eol};
 pub use file::{Backing, DiskCheckpoint, DiskState, FilePath, ReadOutcome};
 pub use keymap::{
-    AliasTarget, BindableKeySeq, Code, Key, KeySeq, parse_key, parse_key_seq, parse_single_char,
+    AliasTarget, BindableKeySeq, Code, Key, KeySeq, Prefix, parse_key, parse_key_seq,
+    parse_single_char,
 };
 pub use syntax::{
     HighlightScratch, LexState, SyntaxDef, SyntaxRegistry, TokenKind, highlight_line,
@@ -46,6 +45,7 @@ pub use syntax::{
 pub use undo::Edit;
 pub(crate) use weave_tree::CHUNK_CAP;
 pub use weave_tree::{DocError, MAX_SLICE_BYTES, Unit};
+pub use window::Window;
 
 pub type Doc = weave_tree::WeaveTree;
 pub type DocBuilder = weave_tree::WeaveTreeBuilder;

@@ -1,11 +1,9 @@
-use std::hint::black_box;
-
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use neonemacs::core::render as core_render;
-use neonemacs::core::{Config, Editor};
+use neonemacs::core::{Config, Editor, render as core_render};
 use neonemacs::shell::render::{
     Cell, RenderScratch, render_windows_into, render_windows_with_scratch,
 };
+use std::hint::black_box;
 
 fn make_lines_bytes(total_bytes: usize, line_len: usize) -> Vec<u8> {
     let mut buf = Vec::with_capacity(total_bytes);

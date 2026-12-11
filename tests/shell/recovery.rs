@@ -2,15 +2,16 @@ use crate::common::{bootstrap, private_tempdir};
 use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
 };
-use neonemacs::core::{Backing, BufferId, Config, Doc, Editor, Eol, FilePath, Mode};
-use neonemacs::shell::RecoveryPolicy;
-use neonemacs::shell::SessionConfig;
-use neonemacs::shell::lua;
+use neonemacs::core::{
+    Backing, BufferId, Config, Doc, Editor, Eol, FilePath, Mode, Setting, Value,
+};
+use neonemacs::shell::file::disk_state;
 use neonemacs::shell::recovery::{
     RecoverySnapshot, parse_recovery_file, recovery_file_name, write_recovery_file,
 };
 use neonemacs::shell::session::ShellSession;
-use neonemacs::shell::startup::FileArg;
+use neonemacs::shell::startup::{FileArg, open_files};
+use neonemacs::shell::{RecoveryPolicy, SessionConfig, lua};
 use std::fs;
 use std::path::Path;
 use std::thread;
@@ -36,14 +37,11 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     cond()
 }
 
-fn make_file_session(
-    file_path: &Path,
-    rec_dir: &Path,
-) -> (ShellSession, neonemacs::core::BufferId) {
+fn make_file_session(file_path: &Path, rec_dir: &Path) -> (ShellSession, BufferId) {
     let lua = lua::new_state().unwrap();
     let ed = bootstrap(Editor::new(Config::default()), &lua);
     let fp = FilePath::resolve("", file_path.to_str().unwrap());
-    let disk = neonemacs::shell::file::disk_state(file_path);
+    let disk = disk_state(file_path);
     let ed = ed.with_current_buffer(|b| {
         b.set_name("note.txt")
             .set_backing(Backing::File { path: fp, disk })
@@ -173,7 +171,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
 
     let lua = lua::new_state().unwrap();
     let ed = bootstrap(Editor::new(Config::default()), &lua);
-    let ed = neonemacs::shell::startup::open_files(
+    let ed = open_files(
         ed,
         Some(&lua),
         &[
@@ -241,7 +239,7 @@ fn recovery_confirmation_keeps_snapshot_in_replaced_directory_and_reports_it() {
     };
     let original = write_recovery_file(rec_dir.path(), 0, &snap).unwrap();
     let lua = lua::new_state().unwrap();
-    let ed = neonemacs::shell::startup::open_files(
+    let ed = open_files(
         bootstrap(Editor::default(), &lua),
         Some(&lua),
         &[FileArg {
@@ -328,10 +326,7 @@ fn interactive_find_file_probes_session_recovery_dir_and_disabled_never_probes()
     // A session with Some(isolated_dir) probes isolated_dir on C-x C-f.
     let lua = lua::new_state().unwrap();
     let config = Config::default()
-        .set(
-            neonemacs::core::Setting::MaxFileSize,
-            neonemacs::core::Value::Int(7),
-        )
+        .set(Setting::MaxFileSize, Value::Int(7))
         .unwrap();
     let ed = bootstrap(Editor::new(config), &lua);
     let mut session = ShellSession::start(

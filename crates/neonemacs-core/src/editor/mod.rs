@@ -14,15 +14,14 @@ mod interaction;
 mod kill_ring;
 
 use crate::Doc;
-use crate::buffer::{BufferPool, BufferRevision};
+use crate::buffer::{Buffer, BufferId, BufferPool, BufferRevision};
 use crate::config::Config;
 use crate::effect::{Effect, Effects, RecoveredFile, WriteRequest};
 use crate::eol::Eol;
 use crate::file::{Backing, DiskCheckpoint, DiskState, FilePath};
-pub use crate::keymap::Prefix;
 use crate::keymap::{KeyAliases, Keymap};
 use crate::syntax::{SyntaxDef, SyntaxRegistry};
-use crate::window::WindowManager;
+use crate::window::{Window, WindowManager};
 pub use interaction::{
     Confirm, Direction, Isearch, LastCommand, MatchKind, Mode, Prompt, Purpose, QueryReplace,
     SearchProgress,
@@ -74,9 +73,6 @@ impl Settings {
         }
     }
 }
-
-pub use crate::buffer::{Buffer, BufferId};
-pub use crate::window::{Dir, Layout, Window};
 
 /// The echo-area message that cancelling (`C-g`, `Esc`) leaves. The shell reads it to tell that nothing
 /// else has replaced the spinner.
@@ -862,8 +858,9 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keymap::Key;
+    use crate::keymap::{Key, Prefix};
     use crate::test_support::{editor_with, press, text};
+    use crate::window::Dir;
     use crate::{Setting, Value, parse_key_seq};
     use alloc::borrow::ToOwned;
 

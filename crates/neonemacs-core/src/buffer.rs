@@ -9,12 +9,12 @@ use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
 use weave_tree::{DocError, MAX_SLICE_BYTES};
 
-use crate::eol::Eol;
-use crate::file::{Backing, DiskCheckpoint, DiskState};
+use crate::syntax::highlight_line_with_state;
 use crate::syntax::line_state::LineStateScan;
-use crate::syntax::{LexState, SyntaxDef, highlight_line_with_state};
-use crate::undo::{Edit, RecordedEdit, UndoLog};
-use crate::{Doc, Replace, line_at};
+use crate::undo::{RecordedEdit, UndoLog};
+use crate::{
+    Backing, DiskCheckpoint, DiskState, Doc, Edit, Eol, LexState, Replace, SyntaxDef, line_at,
+};
 
 /// The name of the buffer that always exists (I-08, I-42).
 pub const SCRATCH_NAME: &str = "*scratch*";

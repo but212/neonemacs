@@ -1,7 +1,7 @@
 //! Typed editor settings (docs/context.md §2.6, §4.4). Lua reads and writes them by name through
 //! `get` and `set`, and every value is checked on the way in (I-11).
 
-use crate::eol::Eol;
+use crate::Eol;
 use crate::width::Metrics;
 use alloc::borrow::ToOwned;
 use alloc::format;

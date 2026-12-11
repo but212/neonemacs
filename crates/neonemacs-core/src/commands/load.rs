@@ -1,8 +1,9 @@
 //! Opening and reading files: asking the shell to read and applying what it read (new buffer or
 //! revert) (docs/context.md §3.2, §4.2).
 
+use crate::buffer::{Buffer, BufferId};
 use crate::commands::basic::switch_to;
-use crate::editor::{Buffer, BufferId, Confirm, Editor};
+use crate::editor::{Confirm, Editor};
 use crate::effect::{Effect, Effects, ReadTarget, RecoveredFile};
 use crate::file::{Backing, DiskState, FilePath, ReadOutcome};
 use crate::{Doc, goto_line_offset};

@@ -17,20 +17,19 @@ pub use search::{isearch_key, query_key};
 pub use shell_output::{init_loaded, lua_done, record_init_error, shell_done};
 pub use text::word_range;
 
-use crate::commands::basic::{
+use crate::editor::{Direction, Editor, MatchKind, Purpose};
+use crate::effect::Effect;
+use crate::window::Dir;
+use basic::{
     backward_char, delete_backward_char, delete_char, delete_other_windows, forward_char,
     kill_region, kill_ring_save, move_beginning_of_line, move_end_of_line, next_line, other_window,
     previous_line, recenter, set_mark_command, split, view_mode, yank, yank_pop,
 };
-use crate::commands::file::{save_buffer, save_buffers_kill_emacs, toggle_eol};
-use crate::commands::load::revert_buffer;
-use crate::commands::prompt::prompt;
-use crate::commands::search::start_isearch;
-use crate::commands::text::{
-    capitalize_word, comment_dwim_cmd, downcase_word, fill_paragraph_cmd, upcase_word,
-};
-use crate::editor::{Dir, Direction, Editor, MatchKind, Purpose};
-use crate::effect::Effect;
+use file::{save_buffer, save_buffers_kill_emacs, toggle_eol};
+use load::revert_buffer;
+use prompt::prompt;
+use search::start_isearch;
+use text::{capitalize_word, comment_dwim_cmd, downcase_word, fill_paragraph_cmd, upcase_word};
 
 /// Function signature of a built-in command.
 pub type BuiltinFn = fn(Editor) -> (Editor, Option<Effect>);

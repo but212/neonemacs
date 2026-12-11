@@ -2,13 +2,14 @@
 //! They run against real files in a temporary directory.
 
 use crate::common::{keys, text, typ};
-use neonemacs::core::Config;
+
 use neonemacs::core::effect::{Effect, Event, StatTarget, WriteRequest};
-use neonemacs::core::request_open;
-use neonemacs::core::step;
-use neonemacs::core::{Backing, Eol, FilePath, Setting, Value};
-use neonemacs::core::{Code, Confirm, Editor, Key, Mode, Prefix, Window};
+use neonemacs::core::{
+    Backing, Code, Config, Confirm, DiskState, Doc, Editor, Eol, FilePath, Key, Mode, Prefix,
+    Setting, Value, Window, request_open, step, switch_to,
+};
 use neonemacs::shell::{RecoveryPolicy, file, perform_all};
+
 use std::fs;
 use std::path::Path;
 
@@ -406,10 +407,7 @@ fn save_as_beside_a_long_filename(existing: bool) {
     let scratch = ed.buffer().id();
     let ed = visit(ed, &visited);
     assert_eq!(ed.buffer().file_path(), Some(core_path(&visited).as_str()));
-    let ed = keys(
-        typ(neonemacs::core::switch_to(ed, scratch), "replace"),
-        "M-x",
-    );
+    let ed = keys(typ(switch_to(ed, scratch), "replace"), "M-x");
     let ed = keys(typ(ed, "write-file"), "RET");
     let ed = keys(typ(ed, target.to_str().unwrap()), "RET");
 
@@ -443,7 +441,7 @@ fn save_as_refuses_an_unproven_missing_alias_without_writing() {
         let ed = keys(typ(ed, "write-file"), "RET");
         keys(typ(ed, target.to_str().unwrap()), "RET")
     };
-    let ed = save_as(typ(neonemacs::core::switch_to(ed, scratch), "replace"));
+    let ed = save_as(typ(switch_to(ed, scratch), "replace"));
     assert!(!target.exists());
     assert!(ed.buffer().modified());
     assert_eq!(ed.buffer().file_path(), None);
@@ -503,15 +501,16 @@ fn save_as_does_not_create_a_missing_target_visited_through_a_link() {
     let ed = {
         // Windows may reject opening a dangling junction as a file. Retain its backing
         // in the editor as if the target disappeared after the buffer was opened.
+
         let (ed, id) = ed.add_buffer(
             "link.txt",
-            neonemacs::core::Doc::default(),
+            Doc::default(),
             Backing::File {
                 path: core_path(&alias),
-                disk: neonemacs::core::DiskState::Unknown,
+                disk: DiskState::Unknown,
             },
         );
-        neonemacs::core::switch_to(ed, id)
+        switch_to(ed, id)
     };
     assert_eq!(ed.buffer().file_path(), Some(core_path(&alias).as_str()));
     let owner = ed.buffer().id();
@@ -520,7 +519,7 @@ fn save_as_does_not_create_a_missing_target_visited_through_a_link() {
         let ed = keys(typ(ed, "write-file"), "RET");
         keys(typ(ed, real.to_str().unwrap()), "RET")
     };
-    let ed = save_as(typ(neonemacs::core::switch_to(ed, scratch), "replace"));
+    let ed = save_as(typ(switch_to(ed, scratch), "replace"));
     assert!(!real.exists());
     assert!(ed.buffer().modified());
     assert_eq!(ed.buffer().file_path(), None);
@@ -634,15 +633,15 @@ fn save_symlink_target_and_stat_disk_consistency() {
     // Save through link_file
     let state_after_save = file::save_doc(
         &link_file,
-        neonemacs::core::Eol::Lf,
-        &neonemacs::core::Doc::from_bytes(b"updated through symlink"),
+        Eol::Lf,
+        &Doc::from_bytes(b"updated through symlink"),
     )
     .unwrap();
     let stat_via_link = file::disk_state(&link_file);
     let stat_via_target = file::disk_state(&real_file);
 
     assert_eq!(
-        neonemacs::core::DiskState::from(state_after_save),
+        DiskState::from(state_after_save),
         stat_via_link,
         "The saved checkpoint must match disk_state(link)"
     );

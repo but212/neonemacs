@@ -1,14 +1,13 @@
 //! Literal and mini-regex search over a `Doc` (§9). A match never crosses a
 //! newline (A11). Literal search is a pattern made only of literal atoms.
 
+use crate::{CHUNK_CAP, Doc, unit_char};
 use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
 use weave_tree::DocError;
-
-use crate::{CHUNK_CAP, Doc, unit_char};
 
 // Edited documents can have slices as small as a byte. Bound the overlap copied at
 // each seam by the edit chunk size, not by the maximum size of a loaded slice.

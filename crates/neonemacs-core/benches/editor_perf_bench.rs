@@ -1,7 +1,6 @@
-use std::hint::black_box;
-
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use neonemacs_core::{Config, Editor};
+use std::hint::black_box;
 
 fn make_lines_bytes(total_bytes: usize, line_len: usize) -> Vec<u8> {
     let mut buf = Vec::with_capacity(total_bytes);

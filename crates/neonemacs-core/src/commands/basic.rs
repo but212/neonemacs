@@ -1,8 +1,9 @@
 //! Basic editing, cursor motion, buffer switching, and window layout commands (§3, §4, §5, §6).
 
-use crate::editor::{BufferId, Confirm, Dir, Editor, LastCommand, Window};
+use crate::buffer::BufferId;
+use crate::editor::{Confirm, Editor, LastCommand};
 use crate::width::{column, pos_and_column};
-use crate::window::WindowManager;
+use crate::window::{Dir, Window, WindowManager};
 use crate::{Doc, Edit, line_at, line_end, line_start};
 
 /// Helper for region lookup on `Editor`.

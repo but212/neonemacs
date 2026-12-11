@@ -3,12 +3,9 @@
 //! The core performs no I/O. Each `Effect` is answered by at most one `Event` (I-15).
 //! An interactive session handles `RunShell`, `ReloadInit`, and `Suspend` itself.
 
-use crate::Doc;
 use crate::buffer::{BufferId, BufferRevision};
-use crate::config::ShellSpec;
-use crate::eol::Eol;
 use crate::file::{DiskCheckpoint, FilePath, ReadOutcome};
-use crate::keymap::Key;
+use crate::{Doc, Eol, Key, ShellSpec};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;

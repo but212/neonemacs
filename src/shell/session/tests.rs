@@ -1,10 +1,11 @@
 use super::screen::print_styled_row;
 use super::*;
+use crate::core::effect::Event;
 use crate::core::{
-    Backing, Buffer, Config, DiskState, Doc, Editor, FilePath, ShellSpec, TokenKind,
+    Backing, Buffer, BufferId, Config, DiskState, Doc, Editor, Eol, FilePath, ShellSpec, TokenKind,
     doc_range_bytes, parse_key_seq,
 };
-use crate::shell::recovery::write_recovery_file;
+use crate::shell::recovery::{parse_recovery_file, recovery_file_name, write_recovery_file};
 use crate::shell::startup::InitSource;
 use crate::shell::{SessionConfig, lua, spawn_shell};
 use crossterm::event::{
@@ -12,8 +13,10 @@ use crossterm::event::{
     MouseEventKind,
 };
 use crossterm::queue;
-use crossterm::style::{Color, Print, ResetColor, SetForegroundColor};
+use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use std::{fs, thread};
 
 fn make_session() -> ShellSession {
     let lua = lua::new_state().unwrap();
@@ -214,9 +217,6 @@ fn multiline_shell_completion_preserves_unrelated_echo() {
 
 #[test]
 fn find_file_probes_configured_directory_even_without_a_worker() {
-    use crate::core::{BufferId, FilePath};
-    use std::fs;
-
     let dir = tempfile::tempdir().unwrap();
     let rec_dir = dir.path().join("recovery");
     fs::write(&rec_dir, b"not a directory").unwrap();
@@ -272,7 +272,6 @@ fn find_file_probes_configured_directory_even_without_a_worker() {
 
 #[test]
 fn print_styled_row_reverses_exactly_the_marked_cells() {
-    use crossterm::style::{Attribute, SetAttribute};
     let cell = |glyph: &str, reverse: bool| Cell {
         glyph: glyph.into(),
         style: TokenKind::Normal,
@@ -428,7 +427,6 @@ fn print_styled_row_aligns_wide_hangul_and_combining_marks_without_shifting_colo
 
 #[test]
 fn print_styled_row_preserves_reverse_across_syntax_to_normal_transitions() {
-    use crossterm::style::{Attribute, SetAttribute};
     let cell = |glyph: &str, style: TokenKind| Cell {
         glyph: glyph.into(),
         style,
@@ -745,7 +743,7 @@ fn suspend_key_and_full_redraw_behavior() {
 fn recovery_worker_start_failure_appends_a_notice() {
     let dir = tempfile::tempdir().unwrap();
     let not_a_dir = dir.path().join("file");
-    std::fs::write(&not_a_dir, b"").unwrap();
+    fs::write(&not_a_dir, b"").unwrap();
     let lua = lua::new_state().unwrap();
     let ed = Editor::new(Config::default()).set_message("Earlier startup notice");
     let session = ShellSession::start(
@@ -767,10 +765,6 @@ fn recovery_worker_start_failure_appends_a_notice() {
 
 #[test]
 fn idle_backup_reports_both_first_failures_after_a_prompt() {
-    use crate::core::{Backing, DiskState, FilePath};
-    use crate::shell::recovery::recovery_file_name;
-    use std::{fs, thread};
-
     let dir = tempfile::tempdir().unwrap();
     let rec_dir = dir.path().join("recovery");
     let mut ed = Editor::default();
@@ -837,10 +831,6 @@ fn idle_backup_reports_both_first_failures_after_a_prompt() {
 
 #[test]
 fn idle_backup_retries_an_unchanged_snapshot_after_a_write_failure() {
-    use crate::core::{Backing, DiskState, FilePath};
-    use crate::shell::recovery::{parse_recovery_file, recovery_file_name};
-    use std::{fs, thread};
-
     let state_dir = tempfile::tempdir().unwrap();
     let rec_dir = state_dir.path().join("recovery");
     let path = FilePath::resolve("", &state_dir.path().join("note.txt").to_string_lossy());
@@ -914,16 +904,11 @@ fn idle_backup_retries_an_unchanged_snapshot_after_a_write_failure() {
 
 #[test]
 fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
-    use crate::core::Eol;
-    use crate::core::effect::Event;
-    use crate::shell::recovery::parse_recovery_file;
-    use std::time::Duration;
-
     let state_dir = tempfile::tempdir().unwrap();
     let rec_dir = state_dir.path().join("recovery");
     let work_dir = tempfile::tempdir().unwrap();
     let file_path = work_dir.path().join("note.txt");
-    std::fs::write(&file_path, b"init\n").unwrap();
+    fs::write(&file_path, b"init\n").unwrap();
 
     let lua = lua::new_state().unwrap();
     let ed = lua::bootstrap(
@@ -963,10 +948,10 @@ fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
     session.tick();
     assert_eq!(session.tracked_backups.len(), 1);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut rec_file = None;
-    while std::time::Instant::now() < deadline {
-        if let Some(entry) = std::fs::read_dir(&rec_dir)
+    while Instant::now() < deadline {
+        if let Some(entry) = fs::read_dir(&rec_dir)
             .unwrap()
             .flatten()
             .find(|e| e.file_name().to_string_lossy().ends_with(".rec"))
@@ -974,27 +959,27 @@ fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
             rec_file = Some(entry.path());
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
     let rec_file = rec_file.expect("recovery file should be written");
-    let raw = std::fs::read(&rec_file).unwrap();
+    let raw = fs::read(&rec_file).unwrap();
     let (meta, _) = parse_recovery_file(&raw).unwrap();
     assert_eq!(meta.eol, Eol::Lf);
 
     // Changing EOL alone must enqueue a fresh backup
     (session.ed, _) = step(session.ed, Event::Run("toggle-eol".into()));
     session.tick();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        if let Ok(bytes) = std::fs::read(&rec_file)
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(bytes) = fs::read(&rec_file)
             && let Ok((m, _)) = parse_recovery_file(&bytes)
             && m.eol == Eol::Crlf
         {
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
-    let (meta2, _) = parse_recovery_file(&std::fs::read(&rec_file).unwrap()).unwrap();
+    let (meta2, _) = parse_recovery_file(&fs::read(&rec_file).unwrap()).unwrap();
     assert_eq!(meta2.eol, Eol::Crlf);
 
     // Marking buffer clean (as after save) removes tracked backup and deletes .rec file
@@ -1002,12 +987,12 @@ fn idle_backup_enqueues_on_change_and_clears_when_saved_or_killed() {
     session.sync_clean_and_killed_buffers();
     assert!(session.tracked_backups.is_empty());
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
         if !rec_file.exists() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
     assert!(!rec_file.exists());
 }

@@ -3,12 +3,11 @@
 //! where the shell performs the effects (I-14, I-15).
 
 use crate::config::Config;
-use crate::editor::{BufferId, Editor};
 use crate::effect::{Effects, Event};
 use crate::eol::Eol;
 use crate::file::{Backing, DiskState, FilePath};
 use crate::keymap::{Code, Key, parse_keys};
-use crate::{Doc, dispatch, doc_range_bytes, encode_doc_eol, step};
+use crate::{BufferId, Doc, Editor, dispatch, doc_range_bytes, encode_doc_eol, step};
 use alloc::string::String;
 use alloc::vec::Vec;
 

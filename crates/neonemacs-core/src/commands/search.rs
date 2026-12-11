@@ -2,11 +2,10 @@
 
 use crate::dispatch::{answer_char, handle_normal_key};
 use crate::editor::{
-    CANCEL_MESSAGE, Direction, Editor, Isearch, MatchKind, Mode, Prefix, QueryReplace,
-    SearchProgress,
+    CANCEL_MESSAGE, Direction, Editor, Isearch, MatchKind, Mode, QueryReplace, SearchProgress,
 };
 use crate::effect::Effects;
-use crate::keymap::{Code, Key};
+use crate::keymap::{Code, Key, Prefix};
 use crate::search::{self, Pattern};
 use crate::undo::Edit;
 use crate::{Doc, doc_range_bytes};

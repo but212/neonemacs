@@ -4,10 +4,12 @@
 //! Also the outcome of loading `init.lua`, whose errors go to `*init-log*` (§12).
 
 use crate::Doc;
+use crate::buffer::{Buffer, BufferId};
 use crate::commands::basic::split;
-use crate::editor::{Buffer, BufferId, Dir, Editor};
+use crate::editor::Editor;
 use crate::effect::{Effect, Effects, InitLoad};
 use crate::file::Backing;
+use crate::window::Dir;
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;

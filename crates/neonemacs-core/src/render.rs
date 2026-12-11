@@ -2,8 +2,9 @@
 //! `scroll` adjusts each window's `top` and `left_col` so point stays visible, and warms
 //! multi-line syntax state caches for the visible viewport.
 
-use crate::editor::{Dir, Editor, Layout, Window};
+use crate::editor::Editor;
 use crate::width::{Metrics, column};
+use crate::window::{Dir, Layout, Window};
 use crate::{Doc, line_at};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;

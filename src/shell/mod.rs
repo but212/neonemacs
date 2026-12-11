@@ -444,7 +444,8 @@ fn run_shell_capped(command: &str, shell: &ShellSpec, cap: usize) -> Result<Stri
 mod tests {
     use super::*;
     use crate::core::effect::{ReadTarget, StatOutcome, StatTarget};
-    use crate::core::{FilePath, ReadOutcome};
+    use crate::core::{Backing, Code, DiskState, Doc, FilePath, Key, ReadOutcome};
+    use std::fs;
 
     fn request_save_as(ed: Editor, path: FilePath) -> (Editor, WriteRequest) {
         let id = ed.buffer().id();
@@ -474,7 +475,7 @@ mod tests {
         let revision = ed.buffer().write_revision();
         let (ed, request) = request_save_as(ed, path.clone());
         let cell = Rc::new(RefCell::new(Some(ed)));
-        let perform = |effect| super::perform(&cell, effect, None, &RecoveryPolicy::Disabled);
+        let perform = |effect| perform(&cell, effect, None, &RecoveryPolicy::Disabled);
 
         let stat = perform(Effect::StatDisk {
             target: StatTarget::Save(id),
@@ -593,28 +594,22 @@ mod tests {
             },
         );
         assert!(effects.is_empty());
-        let (ed, effects) = step(
-            ed,
-            Event::Key(crate::core::Key::plain(crate::core::Code::Char('y'))),
-        );
+        let (ed, effects) = step(ed, Event::Key(Key::plain(Code::Char('y'))));
         let [Effect::WriteFile(request)] = effects.as_slice() else {
             panic!("expected a save-as write");
         };
         let request = request.clone();
         let (ed, owner) = ed.add_buffer(
             "saved.txt",
-            crate::core::Doc::from_bytes(b"keep"),
-            crate::core::Backing::File {
+            Doc::from_bytes(b"keep"),
+            Backing::File {
                 path,
                 disk: file::disk_state(&destination),
             },
         );
         let ed = perform_all(ed, None, effects, &RecoveryPolicy::Disabled);
-        assert_eq!(std::fs::read(&destination).unwrap(), b"keep");
-        assert_eq!(
-            ed.buffer_by_id(owner).text(),
-            &crate::core::Doc::from_bytes(b"keep")
-        );
+        assert_eq!(fs::read(&destination).unwrap(), b"keep");
+        assert_eq!(ed.buffer_by_id(owner).text(), &Doc::from_bytes(b"keep"));
         assert!(ed.buffer_by_id(id).modified());
         assert!(!ed.is_write_pending(&request));
     }
@@ -628,9 +623,9 @@ mod tests {
         let (ed, request) =
             request_save_as(ed, FilePath::resolve("", destination.to_str().unwrap()));
         let rebound = ed.clone().with_current_buffer(|b| {
-            b.set_backing(crate::core::Backing::File {
+            b.set_backing(Backing::File {
                 path: request.path().clone(),
-                disk: crate::core::DiskState::Unknown,
+                disk: DiskState::Unknown,
             })
         });
         for ed in [ed.kill_buffer_id(id), rebound] {
@@ -808,21 +803,17 @@ mod tests {
 
     #[test]
     fn perform_answers_non_pending_write_file_with_error_event() {
-        use neonemacs_core::effect::{StatOutcome, StatTarget};
         let dir = tempfile::tempdir().unwrap();
-        let path = neonemacs_core::FilePath::resolve(
-            "",
-            dir.path().join("unregistered.txt").to_str().unwrap(),
-        );
+        let path = FilePath::resolve("", dir.path().join("unregistered.txt").to_str().unwrap());
         let (ed, _) = step(
             Editor::default(),
             Event::FileRead {
-                target: neonemacs_core::effect::ReadTarget::Open {
+                target: ReadTarget::Open {
                     line: None,
                     show: true,
                 },
                 path: path.clone(),
-                result: Ok(neonemacs_core::ReadOutcome::Missing),
+                result: Ok(ReadOutcome::Missing),
             },
         );
         let id = ed.buffer().id();

@@ -2,14 +2,13 @@
 //! Tests edge cases, hostile key sequences, mode transitions, and boundary conditions.
 
 use crate::Doc;
-use crate::commands::BUILTINS;
-use crate::commands::find;
+use crate::commands::{BUILTINS, find};
 use crate::dispatch::run_named;
-use crate::editor::{Editor, Mode, Prefix, Window};
-use crate::search::Pattern;
-use crate::search::find_backward;
-use crate::search::find_forward;
+use crate::editor::{Editor, Mode};
+use crate::keymap::Prefix;
+use crate::search::{Pattern, find_backward, find_forward};
 use crate::test_support::{keys, set_mark, text, typ};
+use crate::window::Window;
 use alloc::vec::Vec;
 
 #[test]

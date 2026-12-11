@@ -4,11 +4,9 @@ use crate::common::bootstrap;
 use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
 };
-use neonemacs::core::Config;
-use neonemacs::core::Editor;
-use neonemacs::core::ShellSpec;
 use neonemacs::core::effect::Event;
 use neonemacs::core::parse_key;
+use neonemacs::core::{Code, Config, Editor, Key, ShellSpec};
 use neonemacs::shell::lua;
 use neonemacs::shell::session::ShellSession;
 use neonemacs::shell::{
@@ -48,14 +46,14 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
 
     for c in "shell-command\n".chars() {
         let code = if c == '\n' {
-            neonemacs::core::Code::Enter
+            Code::Enter
         } else {
-            neonemacs::core::Code::Char(c)
+            Code::Char(c)
         };
         let (e, _) = handle_interactive(
             ed,
             None,
-            Event::Key(neonemacs::core::Key::plain(code)),
+            Event::Key(Key::plain(code)),
             false,
             &RecoveryPolicy::Disabled,
         );
@@ -66,7 +64,7 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
         let (e, _) = handle_interactive(
             ed,
             None,
-            Event::Key(neonemacs::core::Key::plain(neonemacs::core::Code::Char(c))),
+            Event::Key(Key::plain(Code::Char(c))),
             false,
             &RecoveryPolicy::Disabled,
         );
@@ -77,7 +75,7 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
     let (final_ed, outcome) = handle_interactive(
         ed,
         None,
-        Event::Key(neonemacs::core::Key::plain(neonemacs::core::Code::Enter)),
+        Event::Key(Key::plain(Code::Enter)),
         false,
         &RecoveryPolicy::Disabled,
     );
@@ -102,14 +100,14 @@ fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
 
     for c in "shell-command\n".chars() {
         let code = if c == '\n' {
-            neonemacs::core::Code::Enter
+            Code::Enter
         } else {
-            neonemacs::core::Code::Char(c)
+            Code::Char(c)
         };
         let (e, _) = handle_interactive(
             ed,
             None,
-            Event::Key(neonemacs::core::Key::plain(code)),
+            Event::Key(Key::plain(code)),
             false,
             &RecoveryPolicy::Disabled,
         );
@@ -120,7 +118,7 @@ fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
         let (e, _) = handle_interactive(
             ed,
             None,
-            Event::Key(neonemacs::core::Key::plain(neonemacs::core::Code::Char(c))),
+            Event::Key(Key::plain(Code::Char(c))),
             false,
             &RecoveryPolicy::Disabled,
         );
@@ -131,7 +129,7 @@ fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
     let (rejected_ed, outcome) = handle_interactive(
         ed,
         None,
-        Event::Key(neonemacs::core::Key::plain(neonemacs::core::Code::Enter)),
+        Event::Key(Key::plain(Code::Enter)),
         true,
         &RecoveryPolicy::Disabled,
     );

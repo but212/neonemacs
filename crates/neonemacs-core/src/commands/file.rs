@@ -1,8 +1,9 @@
 //! File operations: the save check flow, writing, and confirmation (docs/context.md §3.1, §4.2).
 //! Reading and opening files is in `load`.
 
+use crate::buffer::{Buffer, BufferId};
 use crate::commands::load::revert_now;
-use crate::editor::{Buffer, BufferId, Confirm, Editor};
+use crate::editor::{Confirm, Editor};
 use crate::effect::{Effect, Effects, RecoveredFile, StatOutcome, StatTarget, WriteRequest};
 use crate::file::{DiskState, FilePath};
 use crate::undo::Edit;

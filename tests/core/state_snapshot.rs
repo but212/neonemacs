@@ -10,15 +10,16 @@ use neonemacs::core::effect::Event;
 use neonemacs::core::parse_key;
 use neonemacs::core::{Code, Key};
 use neonemacs::core::{Confirm, Editor, LastCommand, Mode, Prefix, Setting, Value, Window};
+use neonemacs::shell::lua::new_state;
 
 #[derive(Debug, PartialEq)]
 struct Snapshot {
-    buffers: Vec<(BufferId, neonemacs::core::Doc, bool)>,
+    buffers: Vec<(BufferId, Doc, bool)>,
     windows: Vec<Window>,
     current: Window,
     mode: Mode,
     message: String,
-    kill_ring: Vec<neonemacs::core::Doc>,
+    kill_ring: Vec<Doc>,
     last: LastCommand,
     prev: LastCommand,
     quit: bool,
@@ -77,17 +78,14 @@ fn mixed_session_snapshot() {
 #[test]
 fn kill_chain_across_commands() {
     // C-02: consecutive kills share one entry; a command between them starts a new one.
-    let lua = neonemacs::shell::lua::new_state().unwrap();
+    let lua = new_state().unwrap();
     let ed = bootstrap(Editor::default(), &lua);
     let ed = typ(ed, "aaa\nbbb\nccc").move_point(0);
     let c_k = parse_key("C-k").unwrap();
 
     let ed = handle(ed, Some(&lua), Event::Key(c_k));
     let ed = handle(ed, Some(&lua), Event::Key(c_k));
-    assert_eq!(
-        snapshot(&ed).kill_ring,
-        vec![neonemacs::core::Doc::from_bytes(b"aaa\n")]
-    );
+    assert_eq!(snapshot(&ed).kill_ring, vec![Doc::from_bytes(b"aaa\n")]);
     assert_eq!(text(&ed), "bbb\nccc");
 
     let ed = typ(ed, "x");
@@ -96,10 +94,7 @@ fn kill_chain_across_commands() {
     let ed = handle(ed, Some(&lua), Event::Key(c_k));
     let kill_ring = snapshot(&ed).kill_ring;
     assert_eq!(kill_ring.len(), 2);
-    assert_eq!(
-        kill_ring.last(),
-        Some(&neonemacs::core::Doc::from_bytes(b"bbb"))
-    );
+    assert_eq!(kill_ring.last(), Some(&Doc::from_bytes(b"bbb")));
     assert_eq!(text(&ed), "x\nccc");
 }
 

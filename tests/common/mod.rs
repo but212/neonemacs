@@ -3,7 +3,7 @@
 use mlua::Lua;
 use neonemacs::core::effect::Event;
 use neonemacs::core::{Code, Editor, Key, doc_range_bytes, parse_key, step};
-use neonemacs::shell::RecoveryPolicy;
+use neonemacs::shell::{RecoveryPolicy, perform_all};
 
 pub fn bootstrap(ed: Editor, lua: &Lua) -> Editor {
     neonemacs::shell::lua::bootstrap(ed, lua, &RecoveryPolicy::Disabled)
@@ -11,7 +11,7 @@ pub fn bootstrap(ed: Editor, lua: &Lua) -> Editor {
 
 pub fn handle(ed: Editor, lua: Option<&Lua>, event: Event) -> Editor {
     let (ed, effects) = step(ed, event);
-    neonemacs::shell::perform_all(ed, lua, effects, &RecoveryPolicy::Disabled)
+    perform_all(ed, lua, effects, &RecoveryPolicy::Disabled)
 }
 
 pub fn press(ed: Editor, key: Key) -> Editor {
