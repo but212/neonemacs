@@ -1124,7 +1124,7 @@ mod tests {
             .get_by_id(BufferId(0))
             .clone()
             .with_text(Doc::from_bytes(b"a\nb\nc\nd\ne\nf\n"));
-        let (buf, missing) = buf.prepare_syntax_viewport(&def, &[5..5]);
+        let (buf, missing) = buf.prepare_syntax_viewport(&def, core::slice::from_ref(&(5..5)));
         assert_eq!(missing, None);
         let (buf, missing) = buf.prepare_syntax_viewport(&def, &[0..0, 2..4, 5..5]);
         assert_eq!(missing, Some(2..4));
