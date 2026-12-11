@@ -132,8 +132,14 @@ fn scroll_window(text: &Doc, mut w: Window, area: Rect, m: Metrics) -> Window {
     let p = text.floor_boundary(w.point.min(total));
     let p_line = text.offset_to_line(p).expect("floor_boundary is valid");
     let top_line = line_at(text, w.top);
-    if p < w.top || p_line.saturating_sub(top_line) >= height.max(1) {
+    let visible_rows = height.max(1);
+    if p < w.top {
         w.top = text.line_to_offset(p_line).expect("p_line < total_lines");
+    } else if p_line.saturating_sub(top_line) >= visible_rows {
+        let new_top_line = p_line.saturating_sub(visible_rows - 1);
+        w.top = text
+            .line_to_offset(new_top_line)
+            .expect("new_top_line < total_lines");
     }
     let col = column(text, p, m);
     if col < w.left_col {

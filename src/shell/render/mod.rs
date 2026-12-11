@@ -730,7 +730,7 @@ mod tests {
         assert_eq!(f.cursor, (2, 0));
 
         let r = screen_rows("1\n2\n3\n4\n5", 8, 10, 4);
-        assert_eq!(r[0], "5         ");
+        assert_eq!(r[0], "4         ");
     }
 
     #[test]
