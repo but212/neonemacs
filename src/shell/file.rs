@@ -108,6 +108,26 @@ fn read_streamed(file: &mut File, n: u64) -> io::Result<(Doc, Option<Eol>)> {
     .map_err(|_| io::ErrorKind::OutOfMemory.into())
 }
 
+fn first_missing_dir(dir: &Path) -> Option<std::path::PathBuf> {
+    if dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+
+    let mut missing = None;
+    let mut cur = Some(dir);
+    while let Some(p) = cur.filter(|p| !p.as_os_str().is_empty()) {
+        if fs::symlink_metadata(p).is_ok() {
+            break;
+        }
+        missing = Some(p.to_path_buf());
+        cur = p.parent();
+    }
+    missing
+}
+
 /// Streams `doc` slices to `path` atomically, encoding line endings according to `eol`.
 /// Symlinks are followed; permissions are kept (A2).
 ///
@@ -115,23 +135,13 @@ fn read_streamed(file: &mut File, n: u64) -> io::Result<(Doc, Option<Eol>)> {
 /// Returns `io::Error` if canonicalization or atomic file writing fails, or if
 /// LF encoding would cause reopening the file to drop a literal CR from the document.
 /// Also returns an error if replacement succeeded but the resulting metadata is unavailable.
-pub fn save_doc(path: &Path, eol: Eol, doc: &Doc) -> io::Result<DiskCheckpoint> {
-    save_doc_checked(path, eol, doc, |_| Ok(()))
-}
-
-/// Streams encoded document bytes and converts the resulting metadata to a disk checkpoint.
-pub(crate) fn save_doc_checked(
+pub fn save_doc_checked(
     path: &Path,
     eol: Eol,
     doc: &Doc,
     validate: impl Fn(SaveDestination<'_>) -> io::Result<()>,
 ) -> io::Result<DiskCheckpoint> {
-    let meta = persist_checked(path, validate, |w| {
-        if eol == Eol::Crlf {
-            return encode_doc_eol(doc, eol, |chunk| w.write_all(chunk));
-        }
-
-        // LF writes the document verbatim, but reopening would consume any CR before LF.
+    if eol == Eol::Lf {
         let mut trailing_cr = false;
         encode_doc_eol(doc, eol, |chunk| {
             if let Some(&last) = chunk.last() {
@@ -145,9 +155,32 @@ pub(crate) fn save_doc_checked(
                 }
                 trailing_cr = last == b'\r';
             }
-            w.write_all(chunk)
-        })
-    })?;
+            Ok(())
+        })?;
+    }
+
+    let created_root = if !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+        && let Some(parent) = path.parent().filter(|&p| !p.as_os_str().is_empty())
+    {
+        let root = first_missing_dir(parent);
+        fs::create_dir_all(parent)?;
+        root
+    } else {
+        None
+    };
+
+    let meta = match persist_checked(path, validate, |w| {
+        encode_doc_eol(doc, eol, |chunk| w.write_all(chunk))
+    }) {
+        Ok(meta) => meta,
+        Err(err) => {
+            if let Some(root) = created_root {
+                let _ = fs::remove_dir_all(root);
+            }
+            return Err(err);
+        }
+    };
+
     let missing_metadata = || {
         io::Error::other(format!(
             "wrote {}, but disk metadata is unavailable",
@@ -188,7 +221,7 @@ mod tests {
             panic!("expected loaded file");
         };
         assert_eq!(doc, Doc::from_bytes(&bytes));
-        save_doc(&path, eol.unwrap_or(Eol::Lf), &doc).unwrap();
+        save_doc_checked(&path, eol.unwrap_or(Eol::Lf), &doc, |_| Ok(())).unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
@@ -203,11 +236,11 @@ mod tests {
         };
         assert_eq!(eol, Some(Eol::Lf));
         assert_eq!(doc, Doc::from_bytes(b"\r\n\n"));
-        let err = save_doc(&path, Eol::Lf, &doc).unwrap_err();
+        let err = save_doc_checked(&path, Eol::Lf, &doc, |_| Ok(())).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read(&path).unwrap(), bytes);
 
-        save_doc(&path, Eol::Crlf, &doc).unwrap();
+        save_doc_checked(&path, Eol::Crlf, &doc, |_| Ok(())).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"\r\r\n\r\n");
         let ReadOutcome::Loaded { doc: reopened, .. } = read_raw(&path, 64).unwrap() else {
             panic!("expected loaded file");
@@ -230,7 +263,7 @@ mod tests {
             .unwrap();
         assert_eq!(first, core::ops::ControlFlow::Break(split));
 
-        let err = save_doc(&path, Eol::Lf, &doc).unwrap_err();
+        let err = save_doc_checked(&path, Eol::Lf, &doc, |_| Ok(())).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!path.exists());
     }
@@ -267,7 +300,7 @@ mod tests {
     fn save_leaves_no_temp_file_and_reports_disk_state() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.txt");
-        let state = save_doc(&path, Eol::Lf, &Doc::from_bytes(b"hi")).unwrap();
+        let state = save_doc_checked(&path, Eol::Lf, &Doc::from_bytes(b"hi"), |_| Ok(())).unwrap();
         assert_eq!(state.size, 2);
         assert_eq!(inspect_disk(&path), StatOutcome::Present(state));
         let ReadOutcome::Loaded { checkpoint, .. } = read_raw(&path, 2).unwrap() else {
@@ -355,5 +388,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, b"hello");
+    }
+
+    #[test]
+    fn save_doc_checked_rolls_back_only_newly_created_directories_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        let sentinel = existing.join("keep.txt");
+        fs::write(&sentinel, b"keep").unwrap();
+
+        let target = existing.join("a/b/new.txt");
+        let err = save_doc_checked(&target, Eol::Lf, &Doc::from_bytes(b"data"), |_| {
+            Err(io::Error::other("injected validation failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+
+        assert!(!existing.join("a").exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn first_missing_dir_ignores_parent_dir_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let unnormalized = dir.path().join("a/../b");
+        assert_eq!(first_missing_dir(&unnormalized), None);
     }
 }

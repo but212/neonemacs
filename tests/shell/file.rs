@@ -314,7 +314,8 @@ fn written_records_disk_and_reports_wrote() {
     let ed = visit(Editor::default(), &path);
     let id = ed.window().buffer;
     let (ed, request) = request_own_write(typ(ed, "x"), &path);
-    let disk = file::save_doc(&path, ed.buffer().eol(), ed.buffer().text()).unwrap();
+    let disk =
+        file::save_doc_checked(&path, ed.buffer().eol(), ed.buffer().text(), |_| Ok(())).unwrap();
     let revision = ed.buffer().write_revision();
 
     let (ed, fx) = step(
@@ -631,10 +632,11 @@ fn save_symlink_target_and_stat_disk_consistency() {
     }
 
     // Save through link_file
-    let state_after_save = file::save_doc(
+    let state_after_save = file::save_doc_checked(
         &link_file,
         Eol::Lf,
         &Doc::from_bytes(b"updated through symlink"),
+        |_| Ok(()),
     )
     .unwrap();
     let stat_via_link = file::disk_state(&link_file);
@@ -650,4 +652,62 @@ fn save_symlink_target_and_stat_disk_consistency() {
         "StatDisk on link must match target file metadata"
     );
     assert_eq!(fs::read(&real_file).unwrap(), b"updated through symlink");
+}
+
+#[test]
+fn save_creates_missing_parent_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("a/b/c/new.txt");
+
+    let ed = visit(Editor::default(), &nested);
+    let ed = keys(typ(ed, "hello"), "C-x C-s");
+
+    assert_eq!(fs::read(&nested).unwrap(), b"hello");
+    assert!(!ed.buffer().modified());
+    assert_eq!(ed.buffer().backing().disk(), file::disk_state(&nested));
+}
+
+#[test]
+fn save_fails_gracefully_when_parent_is_a_regular_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    fs::write(&blocker, b"original").unwrap();
+
+    let blocked_target = blocker.join("sub/new.txt");
+    let err = file::save_doc_checked(&blocked_target, Eol::Lf, &Doc::from_bytes(b"x"), |_| Ok(()))
+        .unwrap_err();
+    assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+
+    let ed = keys(typ(Editor::default(), "unsaved"), "M-x");
+    let ed = keys(typ(ed, "write-file"), "RET");
+    let ed = keys(typ(ed, blocked_target.to_str().unwrap()), "RET");
+
+    assert!(ed.buffer().modified());
+    assert_eq!(ed.buffer().file_path(), None);
+    assert!(ed.message().starts_with("Cannot check "));
+    assert_eq!(fs::read(&blocker).unwrap(), b"original");
+}
+
+#[test]
+fn write_file_to_visited_missing_path_does_not_create_parent_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared_dir = dir.path().join("new_dir");
+    let shared_file = shared_dir.join("shared.txt");
+
+    let ed = Editor::default();
+    let scratch = ed.buffer().id();
+
+    let ed = visit(ed, &shared_file);
+    assert_eq!(
+        ed.buffer().file_path(),
+        Some(core_path(&shared_file).as_str())
+    );
+
+    let ed = keys(typ(switch_to(ed, scratch), "conflict"), "M-x");
+    let ed = keys(typ(ed, "write-file"), "RET");
+    let ed = keys(typ(ed, shared_file.to_str().unwrap()), "RET");
+
+    assert!(!shared_dir.exists());
+    assert!(ed.buffer().modified());
+    assert_eq!(ed.buffer().file_path(), None);
 }
