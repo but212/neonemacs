@@ -99,19 +99,21 @@ mod tests {
     use crate::core::parse_key;
     use crossterm::event::{KeyModifiers as M, MediaKeyCode, ModifierKeyCode};
 
-    fn norm(c: KeyCode, m: M) -> Key {
-        from_terminal(c, m).unwrap()
-    }
-
     #[test]
     fn normalize() {
         let undo = parse_key("C-_").unwrap();
-        assert_eq!(norm(KeyCode::Char('7'), M::CONTROL), undo);
-        assert_eq!(norm(KeyCode::Char('/'), M::CONTROL), undo);
-        assert_eq!(norm(KeyCode::Char('_'), M::CONTROL), undo);
+        assert_eq!(from_terminal(KeyCode::Char('7'), M::CONTROL).unwrap(), undo);
+        assert_eq!(from_terminal(KeyCode::Char('/'), M::CONTROL).unwrap(), undo);
+        assert_eq!(from_terminal(KeyCode::Char('_'), M::CONTROL).unwrap(), undo);
 
-        assert_eq!(norm(KeyCode::Char('x'), M::ALT), parse_key("M-x").unwrap());
-        assert_eq!(norm(KeyCode::Left, M::NONE), parse_key("left").unwrap());
+        assert_eq!(
+            from_terminal(KeyCode::Char('x'), M::ALT).unwrap(),
+            parse_key("M-x").unwrap()
+        );
+        assert_eq!(
+            from_terminal(KeyCode::Left, M::NONE).unwrap(),
+            parse_key("left").unwrap()
+        );
     }
 
     #[test]

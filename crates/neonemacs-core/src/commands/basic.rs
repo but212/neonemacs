@@ -329,12 +329,13 @@ mod tests {
         if i < 10 { 3 * i } else { 30 + 4 * (i - 10) }
     }
 
-    fn with_height(ed: Editor, height: u32) -> Editor {
-        ed.with_window(|w| Window { height, ..w })
-    }
-
-    fn top(ed: &Editor) -> usize {
-        ed.window().top
+    fn kill_ring_of(ed: Editor, entries: &[Doc]) -> Editor {
+        ed.with_kill_ring(|_| {
+            entries
+                .iter()
+                .cloned()
+                .fold(KillRing::new(), |kr, d| kr.push(d, 10))
+        })
     }
 
     #[test]
@@ -347,12 +348,12 @@ mod tests {
         let line = t
             .offset_to_line(t.floor_boundary(ed.window().point))
             .unwrap();
-        assert_eq!(top(&ed), t.line_to_offset(line).unwrap());
+        assert_eq!(ed.window().top, t.line_to_offset(line).unwrap());
     }
 
     #[test]
     fn recenter_puts_point_line_on_middle_row_and_clamps_to_start() {
-        let base = with_height(typ(Editor::default(), &numbered(30)), 10);
+        let base = typ(Editor::default(), &numbered(30)).with_window(|w| Window { height: 10, ..w });
         let ed = base.clone().with_window(|w| Window {
             point: ls(20),
             top: 0,
@@ -360,13 +361,13 @@ mod tests {
         });
         let before = ed.buffer().text().total_bytes();
         let ed = builtin(ed, "recenter");
-        assert_eq!(top(&ed), ls(15));
+        assert_eq!(ed.window().top, ls(15));
         assert_eq!(ed.window().point, ls(20));
         assert_eq!(ed.buffer().text().total_bytes(), before);
 
         let ed = base.with_window(|w| Window { point: 3 * 2, ..w });
         let ed = builtin(ed, "recenter");
-        assert_eq!(top(&ed), 0);
+        assert_eq!(ed.window().top, 0);
     }
 
     #[test]
@@ -424,15 +425,12 @@ mod tests {
     fn yank_pop_refuses_to_delete_bytes_outside_the_yank() {
         for (original, pos, inserted) in [(&[0xC3][..], 1, 0xA9), (&[0xA9][..], 0, 0xC3)] {
             let entries = vec![Doc::from_bytes(b"hello"), Doc::from_bytes(&[inserted])];
-            let ed = Editor::default()
-                .with_current_buffer(|b| b.with_text(Doc::from_bytes(original)))
-                .move_point(pos)
-                .with_kill_ring(|_| {
-                    entries
-                        .iter()
-                        .cloned()
-                        .fold(KillRing::new(), |kr, d| kr.push(d, 10))
-                });
+            let ed = kill_ring_of(
+                Editor::default()
+                    .with_current_buffer(|b| b.with_text(Doc::from_bytes(original)))
+                    .move_point(pos),
+                &entries,
+            );
             let ed = builtin(ed, "yank");
             assert_eq!(text(&ed), "é");
             let yank_point = ed.window().point;
@@ -447,14 +445,11 @@ mod tests {
     #[test]
     fn yank_and_yank_pop_on_view_only_leave_kill_ring_and_last_unmutated() {
         let initial_ring = [Doc::from_bytes(b"A"), Doc::from_bytes(b"B")];
-        let ed = Editor::default()
-            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc")).set_view_only(true))
-            .with_kill_ring(|_| {
-                initial_ring
-                    .iter()
-                    .cloned()
-                    .fold(KillRing::new(), |kr, d| kr.push(d, 10))
-            });
+        let ed = kill_ring_of(
+            Editor::default()
+                .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc")).set_view_only(true)),
+            &initial_ring,
+        );
 
         let ed = builtin(ed, "yank");
         assert_eq!(text(&ed), "abc");
@@ -470,14 +465,10 @@ mod tests {
         assert_eq!(ed.kill_ring().entries(), &initial_ring);
 
         // Even if buffer becomes read-only right after a successful yank, yank-pop must not rotate.
-        let ed = Editor::default()
-            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc")))
-            .with_kill_ring(|_| {
-                initial_ring
-                    .iter()
-                    .cloned()
-                    .fold(KillRing::new(), |kr, d| kr.push(d, 10))
-            });
+        let ed = kill_ring_of(
+            Editor::default().with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc"))),
+            &initial_ring,
+        );
         let ed = builtin(ed, "yank").with_current_buffer(|b| b.set_view_only(true));
         assert_eq!(text(&ed), "Babc");
         let ed = builtin(ed, "yank-pop");

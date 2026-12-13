@@ -192,9 +192,23 @@ mod tests {
 
     use super::*;
     use crate::config::{Config, Setting, Value};
-    use crate::eol::Eol;
+    use crate::eol::{Eol, EolStreamDecoder};
+    use crate::file::DiskCheckpoint;
     use crate::test_support::{encoded_bytes, file_buffer, typ};
     use crate::{Event, Mode, step};
+
+    fn loaded(checkpoint: Option<DiskCheckpoint>, raw: &[u8]) -> ReadOutcome {
+        let (doc, eol) = EolStreamDecoder::new()
+            .try_push_chunk(raw)
+            .unwrap()
+            .try_finish()
+            .unwrap();
+        ReadOutcome::Loaded {
+            doc,
+            checkpoint,
+            eol,
+        }
+    }
 
     fn apply_read(
         ed: Editor,
@@ -261,10 +275,7 @@ mod tests {
         use crate::effect::{StatOutcome, StatTarget};
 
         let path = FilePath::resolve("", "new.txt");
-        for (read, should_write) in [
-            (ReadOutcome::from_bytes(None, b"old"), false),
-            (ReadOutcome::Missing, true),
-        ] {
+        for (read, should_write) in [(loaded(None, b"old"), false), (ReadOutcome::Missing, true)] {
             let (ed, _) = apply_read(
                 Editor::default(),
                 ReadTarget::Open {
@@ -314,7 +325,7 @@ mod tests {
             (b"a\r\nb\r\n", Eol::Crlf, b"a\nb\n", b"a\r\nb\r\n"),
         ];
         for &(raw, expected_eol, expected_doc, expected_encoded) in cases {
-            let read = ReadOutcome::from_bytes(None, raw);
+            let read = loaded(None, raw);
             let target = ReadTarget::Open {
                 line: None,
                 show: false,
@@ -337,7 +348,7 @@ mod tests {
     fn revert_picks_up_line_endings_from_disk() {
         let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf);
         let id = ed.window().buffer;
-        let read = ReadOutcome::from_bytes(None, b"a\r\nb\r\n");
+        let read = loaded(None, b"a\r\nb\r\n");
         let (ed, _) = apply_read(
             ed,
             ReadTarget::Revert(id),
@@ -359,7 +370,7 @@ mod tests {
             ed,
             ReadTarget::Revert(id),
             path,
-            Ok(ReadOutcome::from_bytes(None, b"new\n")),
+            Ok(loaded(None, b"new\n")),
         );
         assert!(fx.is_empty());
         assert_eq!(ed.buffer(), &new_buffer);
@@ -369,7 +380,7 @@ mod tests {
     fn revert_reply_for_a_different_path_does_not_replace_the_buffer() {
         let ed = file_buffer(Editor::default(), b"current\n", Eol::Lf);
         let before = ed.buffer().clone();
-        let read = ReadOutcome::from_bytes(None, b"old\r\n");
+        let read = loaded(None, b"old\r\n");
         let (ed, fx) = apply_read(
             ed,
             ReadTarget::Revert(before.id()),
@@ -423,7 +434,7 @@ mod tests {
     fn successful_revert_reloads_text() {
         let ed = file_buffer(Editor::default(), b"a\nb\n", Eol::Lf);
         let id = ed.window().buffer;
-        let read = ReadOutcome::from_bytes(None, b"x\n");
+        let read = loaded(None, b"x\n");
         let (ed, fx) = apply_read(
             ed,
             ReadTarget::Revert(id),
@@ -458,7 +469,7 @@ mod tests {
 
         for result in [
             Err("read failed".to_owned()),
-            Ok(ReadOutcome::from_bytes(None, b"late")),
+            Ok(loaded(None, b"late")),
         ] {
             let (ed, fx) = apply_read(
                 ed.clone(),
@@ -542,7 +553,7 @@ mod tests {
             size: 4,
         };
         let disk = DiskState::Known(checkpoint);
-        let read = ReadOutcome::from_bytes(Some(checkpoint), b"disk");
+        let read = loaded(Some(checkpoint), b"disk");
         let (ed, fx) = apply_read(
             Editor::default(),
             ReadTarget::Open {

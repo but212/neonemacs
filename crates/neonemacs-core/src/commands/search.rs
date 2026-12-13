@@ -303,6 +303,10 @@ mod tests {
         ed
     }
 
+    fn query_replace(ed: Editor, pattern: &str, replacement: &str, kind: MatchKind) -> Editor {
+        run_command(ed, |e, fx| (start_query(e, pattern, replacement, kind), fx))
+    }
+
     #[test]
     fn isearch_moves_and_cancels_on_ctrl_g_and_esc() {
         for cancel in ["C-g", "ESC"] {
@@ -336,9 +340,7 @@ mod tests {
         for stop in ["ESC", "ㅂ", "Q"] {
             let ed = typ(with_jamo(), "foo foo");
             let ed = keys(ed, "C-a");
-            let ed = run_command(ed, |e, fx| {
-                (start_query(e, "foo", "qux", MatchKind::Literal), fx)
-            });
+            let ed = query_replace(ed, "foo", "qux", MatchKind::Literal);
             let ed = if stop == "ESC" {
                 keys(ed, "y ESC")
             } else {
@@ -351,9 +353,7 @@ mod tests {
         }
         let ed = typ(with_jamo(), "foo foo");
         let ed = keys(ed, "C-a");
-        let ed = run_command(ed, |e, fx| {
-            (start_query(e, "foo", "qux", MatchKind::Literal), fx)
-        });
+        let ed = query_replace(ed, "foo", "qux", MatchKind::Literal);
         let ed = typ(ed, "Y");
         assert_eq!(text(&ed), "qux foo");
         let ed = typ(ed, "ㅜ");
@@ -374,9 +374,7 @@ mod tests {
         // I-46: both unknown chars and non-character keys (arrow) hint without ending the session.
         let base = typ(Editor::default(), "foo");
         let base = keys(base, "C-a");
-        let base = run_command(base, |e, fx| {
-            (start_query(e, "foo", "qux", MatchKind::Literal), fx)
-        });
+        let base = query_replace(base, "foo", "qux", MatchKind::Literal);
         for key in [Key::plain(Code::Char('z')), Key::plain(Code::Up)] {
             let ed = press(base.clone(), key);
             assert!(matches!(ed.mode(), Mode::QueryReplace(_)));
@@ -441,9 +439,7 @@ mod tests {
     fn query_replace_answers_each_match() {
         let ed = typ(Editor::default(), "foo bar foo baz foo");
         let ed = keys(ed, "C-a");
-        let ed = run_command(ed, |e, fx| {
-            (start_query(e, "foo", "qux", MatchKind::Literal), fx)
-        });
+        let ed = query_replace(ed, "foo", "qux", MatchKind::Literal);
         let ed = keys(ed, "y");
         assert_eq!(text(&ed), "qux bar foo baz foo");
         let ed = keys(ed, "n");
@@ -464,9 +460,7 @@ mod tests {
     fn query_replace_empty_matches_terminate() {
         let ed = typ(Editor::default(), "ab");
         let ed = keys(ed, "C-a");
-        let ed = run_command(ed, |e, fx| {
-            (start_query(e, "x*", "-", MatchKind::Regex), fx)
-        });
+        let ed = query_replace(ed, "x*", "-", MatchKind::Regex);
         let ed = keys(ed, "!");
         assert_eq!(text(&ed), "-a-b-");
     }
@@ -510,25 +504,19 @@ mod tests {
     fn query_replace_regexp_bang_and_ampersand() {
         let ed = typ(Editor::default(), "a1 a2");
         let ed = keys(ed, "C-a");
-        let ed = run_command(ed, |e, fx| {
-            (start_query(e, "a[0-9]", "<&>", MatchKind::Regex), fx)
-        });
+        let ed = query_replace(ed, "a[0-9]", "<&>", MatchKind::Regex);
         let ed = keys(ed, "!");
         assert_eq!(text(&ed), "<a1> <a2>");
 
         let lit = typ(Editor::default(), "a1 a2");
         let lit = keys(lit, "C-a");
-        let lit = run_command(lit, |e, fx| {
-            (start_query(e, "a1", "<&>", MatchKind::Literal), fx)
-        });
+        let lit = query_replace(lit, "a1", "<&>", MatchKind::Literal);
         let lit = keys(lit, "!");
         assert_eq!(text(&lit), "<&> a2");
 
         let esc = typ(Editor::default(), "a1 a2");
         let esc = keys(esc, "C-a");
-        let esc = run_command(esc, |e, fx| {
-            (start_query(e, "a[0-9]", "\\&", MatchKind::Regex), fx)
-        });
+        let esc = query_replace(esc, "a[0-9]", "\\&", MatchKind::Regex);
         let esc = keys(esc, "!");
         assert_eq!(text(&esc), "& &");
     }
@@ -564,9 +552,7 @@ mod tests {
     fn query_replace_ctrl_g_keeps_one_group() {
         let ed = typ(Editor::default(), "foo foo foo");
         let ed = keys(ed, "C-a");
-        let ed = run_command(ed, |e, fx| {
-            (start_query(e, "foo", "qux", MatchKind::Literal), fx)
-        });
+        let ed = query_replace(ed, "foo", "qux", MatchKind::Literal);
         let ed = keys(ed, "y y C-g");
         assert_eq!(text(&ed), "qux qux foo");
         // Replacements made before C-g stay, and one undo restores them all.
@@ -594,9 +580,7 @@ mod tests {
         assert_eq!(ed.window().height, 10);
         assert_eq!(ed.window().top, 0);
 
-        let ed = run_command(ed, |e, fx| {
-            (start_query(e, "hit", "rep", MatchKind::Literal), fx)
-        });
+        let ed = query_replace(ed, "hit", "rep", MatchKind::Literal);
         assert_eq!(line_at(ed.buffer().text(), ed.window().point), 30);
         let ed = scroll_with_areas(ed, 80, 12).0;
         let top_line = line_at(ed.buffer().text(), ed.window().top);

@@ -141,10 +141,9 @@ pub(super) fn install_buffer_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::core::effect::Event;
-    use crate::core::{Backing, Config, Doc, Editor, Window, step};
-    use crate::shell::lua::tests::script;
-    use crate::shell::lua::{bootstrap, new_state};
-    use crate::shell::{RecoveryPolicy, perform_all};
+    use crate::core::{Backing, Config, Doc, Editor, Window};
+    use crate::shell::lua::new_state;
+    use crate::shell::lua::tests::{bootstrapped, perform_event, script};
 
     #[test]
     fn set_mark_and_query_from_lua_manage_active_region() {
@@ -290,12 +289,7 @@ mod tests {
 
     #[test]
     fn comment_prefix_message_and_command_sync() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, ed) = bootstrapped();
         let (ed, id) = ed.add_buffer("main.rs", Doc::default(), Backing::None);
         let ed = ed.with_window(|w| Window { buffer: id, ..w });
 
@@ -312,12 +306,7 @@ mod tests {
 
     #[test]
     fn test_count_lines_ffi_removed() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, ed) = bootstrapped();
         let (_ed, res) = script(
             &lua,
             ed,
@@ -330,19 +319,13 @@ mod tests {
 
     #[test]
     fn replace_is_single_undo_step_and_word_case_commands_work() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, ed) = bootstrapped();
         let ed =
             ed.with_current_buffer(|b| b.with_text(Doc::from_bytes("  café BAR baz".as_bytes())));
         let ed = ed.with_window(|w| Window { point: 0, ..w });
 
         // M-u: skips leading spaces, upcases "café" -> "CAFÉ", moves point to end of word
-        let (ed, fx) = step(ed, Event::Run("upcase-word".to_owned()));
-        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
+        let ed = perform_event(ed, Some(&lua), Event::Run("upcase-word".to_owned()));
         assert_eq!(
             *ed.buffer().text(),
             Doc::from_bytes("  CAFÉ BAR baz".as_bytes())
@@ -350,7 +333,7 @@ mod tests {
         assert_eq!(ed.window().point, 7);
 
         // Single undo restores the entire word in one step
-        let (ed, _) = step(ed, Event::Run("undo".to_owned()));
+        let ed = perform_event(ed, Some(&lua), Event::Run("undo".to_owned()));
         assert_eq!(
             *ed.buffer().text(),
             Doc::from_bytes("  café BAR baz".as_bytes())
@@ -358,8 +341,7 @@ mod tests {
 
         // M-l on "BAR"
         let ed = ed.with_window(|w| Window { point: 8, ..w });
-        let (ed, fx) = step(ed, Event::Run("downcase-word".to_owned()));
-        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
+        let ed = perform_event(ed, Some(&lua), Event::Run("downcase-word".to_owned()));
         assert_eq!(
             *ed.buffer().text(),
             Doc::from_bytes("  café bar baz".as_bytes())
@@ -368,8 +350,7 @@ mod tests {
 
         // M-c from middle of "baz" (at 'a')
         let ed = ed.with_window(|w| Window { point: 13, ..w });
-        let (ed, fx) = step(ed, Event::Run("capitalize-word".to_owned()));
-        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
+        let ed = perform_event(ed, Some(&lua), Event::Run("capitalize-word".to_owned()));
         assert_eq!(
             *ed.buffer().text(),
             Doc::from_bytes("  café bar bAz".as_bytes())
@@ -379,13 +360,11 @@ mod tests {
 
     #[test]
     fn upcase_word_handles_a_word_larger_than_the_lua_heap() {
-        let lua = new_state().unwrap();
+        let (lua, ed) = bootstrapped();
         let len = 17 << 20;
         let doc = Doc::from_bytes(&vec![b'a'; len]);
-        let ed = bootstrap(Editor::default(), &lua, &RecoveryPolicy::Disabled)
-            .with_current_buffer(|b| b.with_text(doc));
-        let (ed, fx) = step(ed, Event::Run("upcase-word".to_owned()));
-        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
+        let ed = ed.with_current_buffer(|b| b.with_text(doc));
+        let ed = perform_event(ed, Some(&lua), Event::Run("upcase-word".to_owned()));
         assert_eq!(ed.message(), "");
         assert_eq!(ed.window().point, len);
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(&vec![b'A'; len]));
@@ -393,20 +372,14 @@ mod tests {
 
     #[test]
     fn word_case_commands_respect_read_only_and_buffer_end() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, ed) = bootstrapped();
         let ed = ed.with_current_buffer(|b| {
             b.with_text(Doc::from_bytes(b"hello   "))
                 .set_view_only(true)
         });
         let ed = ed.with_window(|w| Window { point: 0, ..w });
 
-        let (ed, fx) = step(ed, Event::Run("upcase-word".to_owned()));
-        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
+        let ed = perform_event(ed, Some(&lua), Event::Run("upcase-word".to_owned()));
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"hello   "));
         assert_eq!(ed.window().point, 0);
         assert_eq!(ed.message(), "Buffer is read-only");
@@ -414,8 +387,7 @@ mod tests {
         // Writable buffer at trailing whitespace -> no-op
         let ed = ed.with_current_buffer(|b| b.set_view_only(false));
         let ed = ed.with_window(|w| Window { point: 5, ..w });
-        let (ed, fx) = step(ed, Event::Run("upcase-word".to_owned()));
-        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
+        let ed = perform_event(ed, Some(&lua), Event::Run("upcase-word".to_owned()));
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"hello   "));
         assert_eq!(ed.window().point, 5);
     }

@@ -122,15 +122,6 @@ pub fn parse_single_char(s: &str) -> Option<char> {
     }
 }
 
-/// Parses key tokens such as `"C-x C-f"`, `"M-x"`, `"C-SPC"`, or `"left"`.
-///
-/// # Errors
-/// Returns an error message if any token cannot be recognized as a valid key.
-#[cfg(test)]
-pub fn parse_keys(s: &str) -> Result<Vec<Key>, String> {
-    s.split_whitespace().map(parse_key).collect()
-}
-
 /// A single key or a key following `C-x`, not necessarily bindable (I-12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeySeq {
@@ -434,29 +425,29 @@ impl Keymap {
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
-    use alloc::vec;
 
     use super::*;
 
     #[test]
     fn parses_sequences_and_rejects_garbage() {
         assert_eq!(
-            parse_keys("C-x C-f").unwrap(),
-            vec![
-                Key {
-                    code: Code::Char('x'),
-                    ctrl: true,
-                    meta: false
-                },
-                Key {
-                    code: Code::Char('f'),
-                    ctrl: true,
-                    meta: false
-                }
-            ]
+            parse_key("C-x").unwrap(),
+            Key {
+                code: Code::Char('x'),
+                ctrl: true,
+                meta: false
+            }
         );
-        assert!(parse_keys("C-left").is_err());
-        assert!(parse_keys("nope").is_err());
+        assert_eq!(
+            parse_key("C-f").unwrap(),
+            Key {
+                code: Code::Char('f'),
+                ctrl: true,
+                meta: false
+            }
+        );
+        assert!(parse_key("C-left").is_err());
+        assert!(parse_key("nope").is_err());
         assert!(parse_key_seq("").is_err());
         assert!(parse_key_seq("a b").is_err());
         assert!(parse_key_seq("C-x C-f C-s").is_err());
@@ -501,10 +492,6 @@ mod tests {
         assert_eq!(map.unbind(&missing).lookup(&missing), None);
     }
 
-    fn target(s: &str) -> AliasTarget {
-        AliasTarget::parse(s).unwrap()
-    }
-
     #[test]
     fn alias_target_parses_one_ascii_graphic_character() {
         for ok in ["a", "Z", "!", "~", "0"] {
@@ -519,9 +506,9 @@ mod tests {
     fn key_aliases_alias_replace_and_unalias() {
         let a = KeyAliases::default();
         assert_eq!(a.get('н'), None);
-        let a = a.alias('н', target("y"));
+        let a = a.alias('н', AliasTarget::parse("y").unwrap());
         assert_eq!(a.get('н'), Some('y'));
-        let a = a.alias('н', target("n"));
+        let a = a.alias('н', AliasTarget::parse("n").unwrap());
         assert_eq!(a.get('н'), Some('n'));
         let a = a.unalias('н');
         assert_eq!(a.get('н'), None);
@@ -530,8 +517,8 @@ mod tests {
 
     #[test]
     fn rewrite_swaps_the_character_and_keeps_modifiers() {
-        let a = KeyAliases::default().alias('ㅠ', target("b"));
-        let key = |s: &str| parse_keys(s).unwrap()[0];
+        let a = KeyAliases::default().alias('ㅠ', AliasTarget::parse("b").unwrap());
+        let key = |s: &str| parse_key(s).unwrap();
         assert_eq!(a.rewrite(key("ㅠ")), Some(key("b")));
         assert_eq!(a.rewrite(key("M-ㅠ")), Some(key("M-b")));
         assert_eq!(

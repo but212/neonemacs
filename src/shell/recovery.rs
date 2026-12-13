@@ -947,16 +947,7 @@ mod tests {
         assert!(!is_pid_alive(0));
         assert!(is_pid_alive(std::process::id()));
 
-        let mut child = if cfg!(windows) {
-            std::process::Command::new("cmd")
-                .args(["/C", "exit", "0"])
-                .spawn()
-                .unwrap()
-        } else {
-            std::process::Command::new("true").spawn().unwrap()
-        };
-        let dead_pid = child.id();
-        let _ = child.wait().unwrap();
+        let dead_pid = crate::shell::dead_pid();
         assert!(!is_pid_alive(dead_pid));
 
         let dir = private_tempdir();

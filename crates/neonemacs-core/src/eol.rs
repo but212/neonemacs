@@ -168,15 +168,6 @@ mod tests {
     use super::*;
     use crate::Unit;
 
-    fn decode(raw: &[u8], default: Eol) -> (Eol, Doc) {
-        let (doc, eol) = EolStreamDecoder::new()
-            .try_push_chunk(raw)
-            .unwrap()
-            .try_finish()
-            .unwrap();
-        (eol.unwrap_or(default), doc)
-    }
-
     #[test]
     fn decode_detects_eol_and_normalizes_line_endings() {
         let cases: &[(&[u8], Eol, Eol, &[u8])] = &[
@@ -199,8 +190,16 @@ mod tests {
             (b"a\rb\r\n", Eol::Lf, Eol::Crlf, b"a\rb\n"),
         ];
         for &(raw, default_eol, expected_eol, expected_bytes) in cases {
-            let (eol, doc) = decode(raw, default_eol);
-            assert_eq!(eol, expected_eol, "raw={raw:?} default={default_eol:?}");
+            let (doc, eol) = EolStreamDecoder::new()
+                .try_push_chunk(raw)
+                .unwrap()
+                .try_finish()
+                .unwrap();
+            assert_eq!(
+                eol.unwrap_or(default_eol),
+                expected_eol,
+                "raw={raw:?} default={default_eol:?}"
+            );
             assert_eq!(
                 doc,
                 Doc::from_bytes(expected_bytes),

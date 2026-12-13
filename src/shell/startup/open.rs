@@ -166,16 +166,7 @@ mod tests {
         let bad_dir = dir.path().join("subdir");
         fs::create_dir_all(&bad_dir).unwrap();
 
-        let mut child = if cfg!(windows) {
-            std::process::Command::new("cmd")
-                .args(["/C", "exit", "0"])
-                .spawn()
-                .unwrap()
-        } else {
-            std::process::Command::new("true").spawn().unwrap()
-        };
-        let dead_pid = child.id();
-        let _ = child.wait().unwrap();
+        let dead_pid = crate::shell::dead_pid();
 
         let resolved = FilePath::resolve("", good.to_str().unwrap());
         write_recovery_file(

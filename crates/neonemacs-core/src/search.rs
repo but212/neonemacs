@@ -966,6 +966,15 @@ mod tests {
         assert_eq!(expand_replacement("\\&", b"x"), b"&");
     }
 
+    fn split_doc_at(doc: Doc, gap: usize) -> Doc {
+        doc.replace(gap, 0, b"X")
+            .unwrap()
+            .0
+            .replace(gap, 1, b"")
+            .unwrap()
+            .0
+    }
+
     #[test]
     fn literal_search_preserves_decoded_units_at_every_gap_position() {
         let cases: &[(&[u8], &str)] = &[
@@ -980,13 +989,7 @@ mod tests {
                 if !doc.is_boundary(gap) {
                     continue;
                 }
-                let t = doc
-                    .replace(gap, 0, b"X")
-                    .unwrap()
-                    .0
-                    .replace(gap, 1, b"")
-                    .unwrap()
-                    .0;
+                let t = split_doc_at(doc, gap);
                 for pat in [Pattern::literal(needle), Pattern::regex(needle).unwrap()] {
                     for fold in [false, true] {
                         assert_eq!(pat.match_at(&t, 0, fold), Some(bytes.len()));
@@ -1024,13 +1027,7 @@ mod tests {
                 if !doc.is_boundary(gap) {
                     continue;
                 }
-                let t = doc
-                    .replace(gap, 0, b"X")
-                    .unwrap()
-                    .0
-                    .replace(gap, 1, b"")
-                    .unwrap()
-                    .0;
+                let t = split_doc_at(doc, gap);
                 for from in 0..=bytes.len() + 1 {
                     assert_eq!(
                         find_forward(&t, &pat, from, false),
@@ -1143,21 +1140,10 @@ mod tests {
     #[test]
     fn literal_and_bol_search_across_gap_and_edge_cases() {
         // Insert in the middle so a tree seam splits "needle" right across slices.
-        let t = Doc::from_bytes(b"aaaneedlebbb\n^line2\nneedleccc");
-        let t = t
-            .replace(3, 0, b"X")
-            .unwrap()
-            .0
-            .replace(3, 1, b"")
-            .unwrap()
-            .0;
-        let t = t
-            .replace(6, 0, b"Y")
-            .unwrap()
-            .0
-            .replace(6, 1, b"")
-            .unwrap()
-            .0;
+        let t = split_doc_at(
+            split_doc_at(Doc::from_bytes(b"aaaneedlebbb\n^line2\nneedleccc"), 3),
+            6,
+        );
         let pat = Pattern::literal("needle");
         assert_eq!(find_forward(&t, &pat, 0, false), Some((3, 9)));
         assert_eq!(find_forward(&t, &pat, 4, false), Some((20, 26)));

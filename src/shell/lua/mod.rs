@@ -11,7 +11,7 @@ mod command;
 mod settings;
 mod syntax;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::core::Editor;
 use crate::shell::{RecoveryPolicy, run_source, with_editor_cell};

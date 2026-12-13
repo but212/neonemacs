@@ -336,7 +336,7 @@ mod tests {
     use crate::dispatch::command;
     use crate::effect::Event;
     use crate::effect::Event::ShellDone;
-    use crate::effect::{Effect, Effects};
+    use crate::effect::Effect;
     use crate::keymap::{Code, Key};
     use crate::step;
     use crate::switch_to;
@@ -407,13 +407,15 @@ mod tests {
         assert_eq!(text(&ed), "");
     }
 
+    fn close_group(ed: Editor) -> Editor {
+        run_command(ed, |e, fx| (e, fx))
+    }
+
     #[test]
     fn undo_chains_walk_back_and_non_undo_breaks_chain() {
         let base = editor_with("");
-        let base = type_char(base, 'a');
-        let base = run_command(base, |e, fx| (e, fx));
-        let base = type_char(base, 'b');
-        let base = run_command(base, |e, fx| (e, fx));
+        let base = close_group(type_char(base, 'a'));
+        let base = close_group(type_char(base, 'b'));
         let after_first = undo(base);
         assert_eq!(text(&after_first), "a");
 
@@ -421,7 +423,7 @@ mod tests {
         assert_eq!(text(&undo(after_first.clone())), "");
 
         // An intervening command breaks the undo chain, so the next undo redoes.
-        let broken = run_command(after_first, |e, fx| (e, fx));
+        let broken = close_group(after_first);
         assert_eq!(text(&undo(broken)), "ab");
     }
 
@@ -467,12 +469,9 @@ mod tests {
         })
     }
 
-    fn undo_fx(ed: Editor) -> (Editor, Effects) {
-        command(ed, |ed| (ed.undo_command(), Vec::new()))
-    }
-
     #[test]
     fn undoing_an_undo_returns_to_clean_through_the_original_group() {
+        let undo_fx = |ed| command(ed, |ed| (ed.undo_command(), Vec::<Effect>::new()));
         let ed = type_char(saved(""), 'a');
         assert!(ed.buffer().modified());
         let (ed, fx) = undo_fx(ed);
@@ -770,13 +769,6 @@ mod tests {
         assert_eq!(ed.kill_ring().entries(), &[Doc::from_bytes(b"b")]);
     }
 
-    fn soft_tabs(s: &str) -> Editor {
-        let config = Config::default()
-            .set(Setting::ExpandTabs, Value::Bool(true))
-            .unwrap();
-        Editor::new(config).with_current_buffer(|b| b.with_text(Doc::from_bytes(s.as_bytes())))
-    }
-
     #[test]
     fn expand_tabs_inserts_spaces_to_next_stop_as_one_undo_step() {
         for (tab_width, before, spaces) in [
@@ -814,7 +806,10 @@ mod tests {
     fn tab_is_literal_when_expand_tabs_is_off_and_other_chars_are_unchanged() {
         let ed = type_char(editor_with(""), '\t');
         assert_eq!(text(&ed), "\t");
-        let ed = type_char(soft_tabs(""), 'x');
+        let config = Config::default()
+            .set(Setting::ExpandTabs, Value::Bool(true))
+            .unwrap();
+        let ed = type_char(Editor::new(config), 'x');
         assert_eq!(text(&ed), "x");
     }
 
@@ -825,10 +820,8 @@ mod tests {
     #[test]
     fn redo_restores_consecutive_undos_in_order_and_stops_at_limit() {
         let ed = editor_with("");
-        let ed = type_char(ed, 'a');
-        let ed = run_command(ed, |e, fx| (e, fx));
-        let ed = type_char(ed, 'b');
-        let ed = run_command(ed, |e, fx| (e, fx));
+        let ed = close_group(type_char(ed, 'a'));
+        let ed = close_group(type_char(ed, 'b'));
         let ed = type_char(ed, 'c');
 
         let ed = undo(ed);
@@ -856,8 +849,7 @@ mod tests {
     #[test]
     fn undo_after_redo_reverses_last_redo_and_broken_chain_rejects_redo() {
         let ed = editor_with("");
-        let ed = type_char(ed, 'a');
-        let ed = run_command(ed, |e, fx| (e, fx));
+        let ed = close_group(type_char(ed, 'a'));
         let ed = type_char(ed, 'b');
 
         let ed = undo(undo(ed));
@@ -898,10 +890,8 @@ mod tests {
     fn redo_handles_undo_limit_trimming_without_panic() {
         let ed = Editor::new(config_with_undo_limit(4))
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"")));
-        let ed = type_char(ed, 'a');
-        let ed = run_command(ed, |e, fx| (e, fx));
-        let ed = type_char(ed, 'b');
-        let ed = run_command(ed, |e, fx| (e, fx));
+        let ed = close_group(type_char(ed, 'a'));
+        let ed = close_group(type_char(ed, 'b'));
         let ed = type_char(ed, 'c');
 
         let ed = undo(undo(undo(ed)));
@@ -945,15 +935,19 @@ mod tests {
         assert_eq!(ed.last(), LastCommand::Other);
     }
 
-    #[test]
-    fn undo_after_shell_done_replacement_does_not_panic() {
-        let (ed, _) = step(editor_with(""), ShellDone(Ok("init1\ninit2\n".to_owned())));
+    fn switch_to_shell_output(ed: Editor, output: &str) -> Editor {
+        let (ed, _) = step(ed, ShellDone(Ok(output.to_owned())));
         let out_id = ed
             .buffers()
             .find_by_name("*Shell Command Output*")
             .expect("output buffer")
             .id();
-        let ed = switch_to(ed, out_id);
+        switch_to(ed, out_id)
+    }
+
+    #[test]
+    fn undo_after_shell_done_replacement_does_not_panic() {
+        let ed = switch_to_shell_output(editor_with(""), "init1\ninit2\n");
         let ed = keys(typ(ed, "a"), "C-a");
         let ed = keys(typ(ed, "b"), "C-a");
         let ed = typ(ed, "c");
@@ -966,13 +960,7 @@ mod tests {
 
     #[test]
     fn redo_bounds_safety_after_replacement() {
-        let (ed, _) = step(editor_with(""), ShellDone(Ok("init1\ninit2\n".to_owned())));
-        let out_id = ed
-            .buffers()
-            .find_by_name("*Shell Command Output*")
-            .expect("output buffer")
-            .id();
-        let ed = switch_to(ed, out_id);
+        let ed = switch_to_shell_output(editor_with(""), "init1\ninit2\n");
         let ed = keys(typ(ed, "a"), "C-a");
         let ed = keys(typ(ed, "b"), "C-a");
         let ed = typ(ed, "c");
@@ -999,13 +987,7 @@ mod tests {
             kr.push(Doc::from_bytes(b"first"), 120)
                 .push(Doc::from_bytes(b"second"), 120)
         });
-        let (ed, _) = step(ed, ShellDone(Ok("init1\ninit2\n".to_owned())));
-        let out_id = ed
-            .buffers()
-            .find_by_name("*Shell Command Output*")
-            .expect("output buffer")
-            .id();
-        let ed = switch_to(ed, out_id);
+        let ed = switch_to_shell_output(ed, "init1\ninit2\n");
         let ed = keys(ed, "C-y");
         let (ed, _) = step(ed, ShellDone(Ok("line1\nline2\n".to_owned())));
         let (ed, _) = step(ed, Event::Run("yank-pop".to_owned()));
