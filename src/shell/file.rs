@@ -488,4 +488,20 @@ mod tests {
         assert!(!root.exists());
         assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
     }
+
+    #[test]
+    fn save_doc_checked_rolls_back_created_directories_across_cur_dir_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+
+        let target = existing.join("a").join(".").join("b").join("new.txt");
+        let err = save_doc_checked(&target, Eol::Lf, &Doc::from_bytes(b"data"), |_| {
+            Err(io::Error::other("injected validation failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+
+        assert!(!existing.join("a").exists());
+    }
 }
