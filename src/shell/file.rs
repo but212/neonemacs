@@ -128,6 +128,21 @@ fn first_missing_dir(dir: &Path) -> Option<std::path::PathBuf> {
     missing
 }
 
+fn rollback_dirs(parent: &Path, root: &Path) {
+    let mut cur = Some(parent);
+    while let Some(dir) = cur {
+        match fs::remove_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => break,
+        }
+        if dir == root {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
 /// Streams `doc` slices to `path` atomically, encoding line endings according to `eol`.
 /// Symlinks are followed; permissions are kept (A2).
 ///
@@ -163,8 +178,13 @@ pub fn save_doc_checked(
         && let Some(parent) = path.parent().filter(|&p| !p.as_os_str().is_empty())
     {
         let root = first_missing_dir(parent);
-        fs::create_dir_all(parent)?;
-        root
+        if let Err(err) = fs::create_dir_all(parent) {
+            if let Some(root) = root.as_deref() {
+                rollback_dirs(parent, root);
+            }
+            return Err(err);
+        }
+        root.map(|root| (parent, root))
     } else {
         None
     };
@@ -174,8 +194,8 @@ pub fn save_doc_checked(
     }) {
         Ok(meta) => meta,
         Err(err) => {
-            if let Some(root) = created_root {
-                let _ = fs::remove_dir_all(root);
+            if let Some((parent, root)) = created_root {
+                rollback_dirs(parent, &root);
             }
             return Err(err);
         }
@@ -414,5 +434,58 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let unnormalized = dir.path().join("a/../b");
         assert_eq!(first_missing_dir(&unnormalized), None);
+    }
+
+    #[test]
+    fn save_doc_checked_preserves_committed_file_on_post_rename_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a/b/new.txt");
+        let calls = std::cell::Cell::new(0);
+
+        let err = save_doc_checked(&target, Eol::Lf, &Doc::from_bytes(b"data"), |_| {
+            let n = calls.replace(calls.get() + 1);
+            if n == 2 {
+                Err(io::Error::other("post-rename validation failure"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(fs::read(&target).unwrap(), b"data");
+    }
+
+    #[test]
+    fn save_doc_checked_preserves_non_empty_created_parent_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a/b/new.txt");
+        let concurrent = dir.path().join("a/other.txt");
+
+        let err = save_doc_checked(&target, Eol::Lf, &Doc::from_bytes(b"data"), |_| {
+            fs::write(&concurrent, b"keep").unwrap();
+            Err(io::Error::other("injected validation failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+
+        assert!(!dir.path().join("a/b").exists());
+        assert_eq!(fs::read(&concurrent).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn rollback_dirs_cleans_partial_prefix_when_leaf_was_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        let sentinel = existing.join("keep.txt");
+        fs::write(&sentinel, b"keep").unwrap();
+
+        let root = existing.join("a");
+        fs::create_dir(&root).unwrap();
+        let parent = root.join("b");
+        rollback_dirs(&parent, &root);
+
+        assert!(!root.exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
     }
 }

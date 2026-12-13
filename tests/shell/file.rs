@@ -684,7 +684,11 @@ fn save_fails_gracefully_when_parent_is_a_regular_file() {
 
     assert!(ed.buffer().modified());
     assert_eq!(ed.buffer().file_path(), None);
-    assert!(ed.message().starts_with("Cannot check "));
+    if cfg!(windows) {
+        assert!(ed.message().starts_with("Save failed: "));
+    } else {
+        assert!(ed.message().starts_with("Cannot check "));
+    }
     assert_eq!(fs::read(&blocker).unwrap(), b"original");
 }
 
