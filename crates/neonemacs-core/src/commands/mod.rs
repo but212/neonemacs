@@ -136,7 +136,6 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
         "split-window-right",
         state_only!(|ed| split(ed, Dir::Right)),
     ),
-    ("suspend-emacs", |ed| (ed, Some(Effect::Suspend))),
     (
         "switch-to-buffer",
         state_only!(|ed| prompt(ed, "Switch to buffer: ", Purpose::SwitchBuffer)),
@@ -177,7 +176,12 @@ mod tests {
         use crate::test_support::editor_with;
         use alloc::vec;
 
-        let pending = vec![Effect::Suspend, Effect::ReloadInit];
+        let pending = vec![
+            Effect::RunLua {
+                name: "pending".into(),
+            },
+            Effect::ReloadInit,
+        ];
         let (ed, fx) = run_named(editor_with("가"), "forward-char", pending.clone());
         assert_eq!(ed.window().point, "가".len());
         assert_eq!(fx, pending);
@@ -194,9 +198,19 @@ mod tests {
         use crate::dispatch::run_named;
         use alloc::vec;
 
-        let pending = vec![Effect::Suspend, Effect::Suspend];
-        let (_, fx) = run_named(Editor::default(), "reload-init", pending);
-        assert_eq!(fx, [Effect::Suspend, Effect::Suspend, Effect::ReloadInit]);
+        let pending = vec![
+            Effect::RunLua {
+                name: "pending".into(),
+            },
+            Effect::RunLua {
+                name: "pending2".into(),
+            },
+        ];
+        let (_, fx) = run_named(Editor::default(), "reload-init", pending.clone());
+        assert_eq!(
+            fx,
+            [pending[0].clone(), pending[1].clone(), Effect::ReloadInit]
+        );
     }
 
     #[test]

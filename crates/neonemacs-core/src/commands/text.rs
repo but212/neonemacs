@@ -391,7 +391,12 @@ mod tests {
     #[test]
     fn text_builtins_edit_text_and_preserve_pending_effects() {
         let base = demo_editor();
-        let pending = [Effect::ReloadInit, Effect::Suspend];
+        let pending = [
+            Effect::ReloadInit,
+            Effect::RunLua {
+                name: "pending".into(),
+            },
+        ];
         for (name, input, expected) in [
             ("upcase-word", "ß", "SS"),
             ("downcase-word", "ΟΣ", "ος"),

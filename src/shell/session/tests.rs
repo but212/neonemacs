@@ -475,7 +475,7 @@ fn print_styled_row_preserves_reverse_across_syntax_to_normal_transitions() {
 }
 
 #[test]
-fn drain_events_stops_immediately_on_quit_and_suspend() {
+fn drain_events_stops_immediately_on_quit() {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
@@ -504,29 +504,6 @@ fn drain_events_stops_immediately_on_quit_and_suspend() {
         "trailing queued key must remain unread"
     );
     assert_eq!(*session.ed.buffer().text(), Doc::from_bytes(b""));
-
-    #[cfg(unix)]
-    {
-        let mut session = make_session();
-        let queued = RefCell::new(VecDeque::from([
-            press(KeyCode::Char('z'), KeyModifiers::CONTROL),
-            press(KeyCode::Char('b'), KeyModifiers::NONE),
-        ]));
-        let mut polls = 0usize;
-        session
-            .drain_events_with(
-                || Ok(queued.borrow_mut().pop_front().unwrap()),
-                || {
-                    polls += 1;
-                    Ok(!queued.borrow().is_empty())
-                },
-            )
-            .unwrap();
-        assert!(session.pending_suspend);
-        assert_eq!(polls, 0, "must not poll again after suspend key");
-        assert_eq!(queued.borrow().len(), 1);
-        assert_eq!(*session.ed.buffer().text(), Doc::from_bytes(b""));
-    }
 }
 
 #[test]
@@ -719,7 +696,7 @@ fn reload_init_from_lua_is_refused() {
 }
 
 #[test]
-fn suspend_key_and_full_redraw_behavior() {
+fn clearing_prev_cells_triggers_full_redraw() {
     let mut session = make_session();
     let mut out = Vec::new();
     session.render_sized(&mut out, 20, 4).unwrap();
@@ -732,12 +709,6 @@ fn suspend_key_and_full_redraw_behavior() {
         !out.is_empty(),
         "clearing prev_cells must trigger a full redraw"
     );
-
-    session.handle_event(&press(KeyCode::Char('z'), KeyModifiers::CONTROL));
-    #[cfg(unix)]
-    assert!(session.pending_suspend);
-    #[cfg(not(unix))]
-    assert_eq!(session.ed.message(), "Suspend is only supported on Unix");
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! What the core asks the shell to do (`Effect`) and what the shell reports back (`Event`).
 //!
 //! The core performs no I/O. Each `Effect` is answered by at most one `Event` (I-15).
-//! An interactive session handles `RunShell`, `ReloadInit`, and `Suspend` itself.
+//! An interactive session handles `RunShell` and `ReloadInit` itself.
 
 use crate::buffer::{BufferId, BufferRevision};
 use crate::file::{DiskCheckpoint, FilePath, ReadOutcome};
@@ -45,8 +45,6 @@ pub enum Effect {
     },
     /// Reads `init.lua` again and replaces the settings and the Lua state with the result (I-58).
     ReloadInit,
-    /// Suspends the interactive terminal session (`SIGTSTP` on Unix).
-    Suspend,
 }
 
 /// The source binding and destination of a validated write. The host returns this request

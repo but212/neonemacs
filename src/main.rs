@@ -12,8 +12,8 @@ use std::io::{self, Write};
 fn run(files: &[FileArg]) -> io::Result<()> {
     let session = start_session(&env::current_dir()?, init_source(), files)
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let mut guard = TerminalGuard::enter()?;
-    session.run(&mut io::stdout(), &mut guard)
+    let _guard = TerminalGuard::enter()?;
+    session.run(&mut io::stdout())
 }
 
 fn main() {

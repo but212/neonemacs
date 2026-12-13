@@ -38,20 +38,6 @@ impl TerminalGuard {
         Ok(Self)
     }
 
-    /// Temporarily leaves raw mode and the alternate screen to suspend (`SIGTSTP`), then re-enters.
-    ///
-    /// # Errors
-    /// Returns `io::Error` if raising `SIGTSTP` or re-entering raw mode / the alternate screen fails.
-    #[cfg(unix)]
-    pub fn suspend(&mut self) -> io::Result<()> {
-        restore_terminal();
-        let res =
-            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TSTP)
-                .map_err(io::Error::from);
-        enter_terminal()?;
-        res
-    }
-
     fn install_panic_hook() {
         static PANIC_HOOK: Once = Once::new();
         PANIC_HOOK.call_once(|| {

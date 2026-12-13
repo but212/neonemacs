@@ -28,7 +28,7 @@ The system partitions strictly into a pure functional core and an imperative she
   - Scripting: embedded Lua 5.4 runtime and bundled script evaluation (`lua/`).
   - Startup orchestration: command-line flag parsing and initial editor construction (`startup/`).
 - **Effect & Event contracts**:
-  - `Effect`: `StatDisk`, `WriteFile`, `ReadFile`, `ProbeRecovery`, `DeleteRecovery`, `RunShell`, `RunLua`, `ReloadInit`, `Suspend`.
+  - `Effect`: `StatDisk`, `WriteFile`, `ReadFile`, `ProbeRecovery`, `DeleteRecovery`, `RunShell`, `RunLua`, `ReloadInit`.
   - `Event`: `Key`, `Run`, `Disk`, `Written`, `FileRead`, `RecoveryProbed`, `RecoveryCleanupFailed`, `ShellDone`, `LuaDone`, `InitLoaded`.
 - **`Editor` internal state** (`crates/neonemacs-core/src/editor/`, rooted at `mod.rs`; private to `editor`, I-32):
   - Document & interaction fields directly on `Editor`: `BufferPool`, `WindowManager`, `KillRing`, `Mode`, `last`/`prev` `LastCommand`, echo-area message buffer, `quit` flag, `pending_recoveries`.
@@ -206,7 +206,7 @@ This table consolidates all operational and structural invariants governing `neo
 | **I-12** | Key bindings are single keys or `C-x` two-key sequences. The sequences `C-g`, `C-x`, `ESC`, and `C-x C-g` can be parsed but cannot be registered as bindings. A Lua `bind` of a reserved sequence returns an error, subject to I-54 when it propagates from `init.lua`. | Type (`KeySeq`, `BindableKeySeq`) + Parser boundary (`parse_key_seq`) + shared routing (`Prefix::lookup_key`) |
 | **I-13** | *Retired*: Merged into I-04 and I-06. | - |
 | **I-14** | `neonemacs-core` never imports I/O crates (`crossterm`, `mlua`); usage of `std::fs` and `std::process` is strictly forbidden. | Crate graph (`Cargo.toml`) + text scan (`tests/purity.rs`) |
-| **I-15** | Every `Effect` is answered by at most one `Event`. Each issued `WriteFile` requires a `Written` reply, even when the host skips or cancels the write. Interactive `RunShell`, `ReloadInit`, and `Suspend` are handed to `ShellSession`; concurrent `RunShell` rejection yields no event. | Type (`shell::perform`) + Runtime (`handle_interactive`, `Editor::finish_write`) |
+| **I-15** | Every `Effect` is answered by at most one `Event`. Each issued `WriteFile` requires a `Written` reply, even when the host skips or cancels the write. Interactive `RunShell` and `ReloadInit` are handed to `ShellSession`; concurrent `RunShell` rejection yields no event. | Type (`shell::perform`) + Runtime (`handle_interactive`, `Editor::finish_write`) |
 | **I-16** | *Retired*: Removed along with persistent undo. | - |
 | **I-17** | *Retired*: Renumbered as I-21. | - |
 | **I-18** | In `neonemacs-core` and `weave-tree`, internal function and inherent method parameters may use `&mut` for local work. Unrestricted `pub` signatures, trait declarations and implementations, return types, type aliases, and fields must not expose `&mut`. | Syntax-based purity scan (`crates/neonemacs-core/tests/purity.rs`) |

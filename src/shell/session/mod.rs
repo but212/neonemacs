@@ -11,7 +11,7 @@ use crate::core::{BufferId, Doc, Editor, Eol, Mode};
 use crate::shell::recovery::{RecoverySnapshot, RecoveryWorker};
 use crate::shell::render::{Cell, RenderScratch};
 use crate::shell::startup::{InitSource, configure, init_source};
-use crate::shell::terminal::{TerminalGuard, from_terminal};
+use crate::shell::terminal::from_terminal;
 use crate::shell::{
     BUSY_MESSAGE, BUSY_NOTICE, RUNNING, RecoveryPolicy, SessionConfig, ShellOutcome,
     handle_interactive, perform_all,
@@ -110,8 +110,6 @@ pub struct ShellSession {
     prev_cells: Vec<Cell>,
     render_scratch: RenderScratch,
     screen_size: (usize, usize),
-    #[cfg(unix)]
-    pending_suspend: bool,
     recovery_probe: RecoveryPolicy,
     recovery: Option<RecoveryWorker>,
     tracked_backups: BTreeMap<BufferId, TrackedBackup>,
@@ -153,8 +151,6 @@ impl ShellSession {
             prev_cells: Vec::new(),
             render_scratch: RenderScratch::new(),
             screen_size: (0, 0),
-            #[cfg(unix)]
-            pending_suspend: false,
             recovery_probe,
             recovery,
             tracked_backups: BTreeMap::new(),
@@ -184,17 +180,6 @@ impl ShellSession {
         };
         let (ed, fx) = step(ed, CoreEvent::InitLoaded(load));
         self.ed = perform_all(ed, Some(&self.lua), fx, &self.recovery_probe);
-    }
-
-    const fn should_stop_draining(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.is_quit() || self.pending_suspend
-        }
-        #[cfg(not(unix))]
-        {
-            self.is_quit()
-        }
     }
 
     #[must_use]
@@ -228,7 +213,6 @@ impl ShellSession {
                     }
                 }
                 ShellOutcome::ReloadInit => self.reload_init(init_source()),
-                ShellOutcome::Suspend => self.request_suspend(),
                 ShellOutcome::None => {}
             }
             self.sync_clean_and_killed_buffers();
@@ -356,26 +340,6 @@ impl ShellSession {
         self.maybe_enqueue_idle_backups();
     }
 
-    fn request_suspend(&mut self) {
-        #[cfg(unix)]
-        {
-            self.pending_suspend = true;
-        }
-        #[cfg(not(unix))]
-        {
-            update_editor(&mut self.ed, |ed| {
-                ed.set_message("Suspend is only supported on Unix")
-            });
-        }
-    }
-
-    #[cfg(unix)]
-    fn suspend(&mut self, guard: &mut TerminalGuard) -> io::Result<()> {
-        guard.suspend()?;
-        self.prev_cells.clear();
-        Ok(())
-    }
-
     pub(super) fn drain_events_with(
         &mut self,
         mut read_ev: impl FnMut() -> io::Result<TermEvent>,
@@ -387,7 +351,7 @@ impl ShellSession {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
                 Err(e) => return Err(e),
             }
-            if self.should_stop_draining() {
+            if self.is_quit() {
                 break;
             }
             match has_more() {
@@ -404,17 +368,8 @@ impl ShellSession {
     ///
     /// # Errors
     /// Returns `io::Error` if terminal rendering, event polling, or reading fails.
-    pub fn run(
-        mut self,
-        out: &mut impl Write,
-        #[cfg_attr(not(unix), allow(unused_variables))] guard: &mut TerminalGuard,
-    ) -> io::Result<()> {
+    pub fn run(mut self, out: &mut impl Write) -> io::Result<()> {
         loop {
-            #[cfg(unix)]
-            if self.pending_suspend {
-                self.pending_suspend = false;
-                self.suspend(guard)?;
-            }
             self.render(out)?;
             if self.is_quit() {
                 if let Some(worker) = self.recovery.take() {
