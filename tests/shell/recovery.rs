@@ -131,9 +131,10 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
     let rec_dir = state_dir.path();
 
     // Two orphan .rec files for crash_a.txt (older + newer) and one for crash_b.txt.
+    // Use > i32::MAX PIDs so `is_pid_alive` never collides with sibling test processes.
     let rec_a1 = write_recovery_file(
         rec_dir,
-        std::process::id().wrapping_add(1),
+        u32::MAX - 2,
         &RecoverySnapshot {
             buffer_id: BufferId(1),
             path: Some(resolved_a.as_str().to_owned()),
@@ -145,7 +146,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
     .unwrap();
     let rec_a2 = write_recovery_file(
         rec_dir,
-        std::process::id().wrapping_add(2),
+        u32::MAX - 1,
         &RecoverySnapshot {
             buffer_id: BufferId(1),
             path: Some(resolved_a.as_str().to_owned()),
@@ -157,7 +158,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
     .unwrap();
     let rec_b = write_recovery_file(
         rec_dir,
-        std::process::id().wrapping_add(3),
+        u32::MAX,
         &RecoverySnapshot {
             buffer_id: BufferId(2),
             path: Some(resolved_b.as_str().to_owned()),
@@ -311,7 +312,7 @@ fn interactive_find_file_probes_session_recovery_dir_and_disabled_never_probes()
     let resolved = FilePath::resolve("", target_str);
     write_recovery_file(
         isolated_dir.path(),
-        std::process::id().wrapping_add(11),
+        u32::MAX - 3,
         &RecoverySnapshot {
             buffer_id: BufferId(1),
             path: Some(resolved.as_str().to_owned()),

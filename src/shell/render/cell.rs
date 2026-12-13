@@ -131,21 +131,6 @@ impl PartialEq<String> for CellGlyph {
     }
 }
 
-impl From<&str> for CellGlyph {
-    fn from(s: &str) -> Self {
-        if s.len() <= 4 {
-            let mut buf = [0u8; 4];
-            buf[..s.len()].copy_from_slice(s.as_bytes());
-            Self(CellGlyphInner::Inline {
-                len: u8::try_from(s.len()).expect("inline len <= 4"),
-                buf,
-            })
-        } else {
-            Self(CellGlyphInner::Heap(String::from(s)))
-        }
-    }
-}
-
 /// A single terminal cell containing display glyph and syntax style (I-22).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
