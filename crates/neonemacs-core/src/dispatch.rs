@@ -235,7 +235,10 @@ mod tests {
 
     #[test]
     fn ctl_x_prefix_resolves_through_an_alias() {
-        let ed = press(press(hangul(), Key::ctrl('x')), Key::plain(Code::Char('ㅠ')));
+        let ed = press(
+            press(hangul(), Key::ctrl('x')),
+            Key::plain(Code::Char('ㅠ')),
+        );
         assert!(
             matches!(ed.mode(), Mode::Prompt(_)),
             "C-x ㅠ ran switch-to-buffer"
@@ -284,7 +287,10 @@ mod tests {
 
     #[test]
     fn unbound_alias_reports_the_original_key() {
-        let ed = press(press(hangul(), Key::ctrl('x')), Key::plain(Code::Char('ㅊ')));
+        let ed = press(
+            press(hangul(), Key::ctrl('x')),
+            Key::plain(Code::Char('ㅊ')),
+        );
         assert_eq!(ed.message(), "C-x ㅊ is undefined");
         let ed = hangul().with_key_aliases(|a| a.alias('ㅊ', to("c")));
         let ed = press(press(ed, Key::ctrl('x')), Key::plain(Code::Char('ㅊ')));

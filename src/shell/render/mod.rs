@@ -726,8 +726,12 @@ mod tests {
 
     #[test]
     fn prompt_cursor_scroll_and_note_message_behavior() {
-        let open_find_file =
-            || send_keys(Editor::new(Config::default()), &[Key::ctrl('x'), Key::ctrl('f')]);
+        let open_find_file = || {
+            send_keys(
+                Editor::new(Config::default()),
+                &[Key::ctrl('x'), Key::ctrl('f')],
+            )
+        };
 
         let ed = send_keys(
             open_find_file(),

@@ -267,7 +267,11 @@ mod tests {
         let ed = perform_event(ed, None, Event::Key(Key::plain(Code::Char('ㅠ'))));
         assert!(matches!(ed.mode(), Mode::Prompt(_)), "C-x ㅠ ran C-x b");
         let (_, ed) = bootstrapped();
-        let ed = perform_event(ed, None, Event::Key(Key::plain(Code::Char('ㅌ')).with_meta()));
+        let ed = perform_event(
+            ed,
+            None,
+            Event::Key(Key::plain(Code::Char('ㅌ')).with_meta()),
+        );
         assert!(matches!(ed.mode(), Mode::Prompt(_)), "Alt+ㅌ ran M-x");
     }
 

@@ -353,7 +353,8 @@ mod tests {
 
     #[test]
     fn recenter_puts_point_line_on_middle_row_and_clamps_to_start() {
-        let base = typ(Editor::default(), &numbered(30)).with_window(|w| Window { height: 10, ..w });
+        let base =
+            typ(Editor::default(), &numbered(30)).with_window(|w| Window { height: 10, ..w });
         let ed = base.clone().with_window(|w| Window {
             point: ls(20),
             top: 0,

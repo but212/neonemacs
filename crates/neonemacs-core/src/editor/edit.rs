@@ -334,9 +334,9 @@ mod tests {
     use crate::DiskCheckpoint;
     use crate::config::Config;
     use crate::dispatch::command;
+    use crate::effect::Effect;
     use crate::effect::Event;
     use crate::effect::Event::ShellDone;
-    use crate::effect::Effect;
     use crate::keymap::{Code, Key};
     use crate::step;
     use crate::switch_to;

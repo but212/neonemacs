@@ -344,7 +344,10 @@ mod tests {
         assert!(!is_recovery_file_name(Path::new("10-1-00.txt")));
         assert!(!is_recovery_file_name(Path::new(".rec")));
 
-        assert!(is_pid_recovery_file_name(OsStr::new("777-1-00.rec"), "777-"));
+        assert!(is_pid_recovery_file_name(
+            OsStr::new("777-1-00.rec"),
+            "777-"
+        ));
         assert!(!is_pid_recovery_file_name(
             OsStr::new("777-1-00.txt"),
             "777-"

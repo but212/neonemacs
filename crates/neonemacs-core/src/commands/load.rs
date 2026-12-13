@@ -366,12 +366,7 @@ mod tests {
         let path = ed.buffer().backing().resolved_path().unwrap().clone();
         let ed = ed.kill_buffer_id(id);
         let new_buffer = ed.buffer().clone();
-        let (ed, fx) = apply_read(
-            ed,
-            ReadTarget::Revert(id),
-            path,
-            Ok(loaded(None, b"new\n")),
-        );
+        let (ed, fx) = apply_read(ed, ReadTarget::Revert(id), path, Ok(loaded(None, b"new\n")));
         assert!(fx.is_empty());
         assert_eq!(ed.buffer(), &new_buffer);
     }
@@ -467,10 +462,7 @@ mod tests {
         assert_eq!(ed.buffers().len(), count);
         assert_eq!(fx, [] as [Effect; 0]);
 
-        for result in [
-            Err("read failed".to_owned()),
-            Ok(loaded(None, b"late")),
-        ] {
+        for result in [Err("read failed".to_owned()), Ok(loaded(None, b"late"))] {
             let (ed, fx) = apply_read(
                 ed.clone(),
                 ReadTarget::Open {

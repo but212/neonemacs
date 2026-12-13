@@ -51,8 +51,7 @@ pub(super) fn find_latest_recovery_in(
         let entry = entry?;
         let name = entry.file_name();
         let name_path = Path::new(&name);
-        if !is_recovery_file_name(name_path)
-            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        if !is_recovery_file_name(name_path) || !entry.file_type().is_ok_and(|kind| kind.is_file())
         {
             continue;
         }
