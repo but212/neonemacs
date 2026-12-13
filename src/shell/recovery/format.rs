@@ -1,7 +1,7 @@
 //! Pure `.rec` crash-recovery format, naming, and size-validation logic.
 
 use crate::core::{BufferId, Doc, Eol};
-use std::io;
+use std::io::{self, Read};
 
 pub const REC_MAGIC: &[u8; 8] = b"NEONREC1";
 pub const REC_HEADER_PREFIX_LEN: usize = REC_MAGIC.len() + 4;
@@ -212,10 +212,42 @@ pub fn encoded_body_len(snap: &RecoverySnapshot) -> u64 {
     (snap.doc.total_bytes() as u64).saturating_add(lf_count as u64)
 }
 
+/// Reads and validates a `.rec` header from `reader`, returning metadata and total header byte length.
+///
+/// # Errors
+/// Returns `io::ErrorKind::UnexpectedEof` if truncated, `io::ErrorKind::OutOfMemory` if the
+/// header buffer cannot be allocated, or `io::ErrorKind::InvalidData` if malformed.
+pub fn read_recovery_header(reader: &mut impl Read) -> io::Result<(RecoveryMeta, u64)> {
+    let mut prefix = [0; REC_HEADER_PREFIX_LEN];
+    reader.read_exact(&mut prefix)?;
+    let header_len = parse_header_prefix(&prefix)?;
+    let mut header_bytes = Vec::new();
+    header_bytes
+        .try_reserve_exact(header_len)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    header_bytes.resize(header_len, 0);
+    reader.read_exact(&mut header_bytes)?;
+    let meta = parse_recovery_header(&header_bytes)?;
+    Ok((meta, (REC_HEADER_PREFIX_LEN + header_len) as u64))
+}
+
+/// Parses a `.rec` recovery file slice into its metadata header and raw encoded body slice.
+///
+/// # Errors
+/// Returns `io::ErrorKind::UnexpectedEof` if truncated, or `io::ErrorKind::InvalidData` if the
+/// magic, header length, or fields are malformed.
+#[doc(hidden)]
+pub fn parse_recovery_file(bytes: &[u8]) -> io::Result<(RecoveryMeta, &[u8])> {
+    let (meta, header_len) = read_recovery_header(&mut io::Cursor::new(bytes))?;
+    Ok((
+        meta,
+        &bytes[usize::try_from(header_len).unwrap_or(bytes.len())..],
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::recovery::parse_recovery_file;
 
     #[test]
     fn fnv1a_64_and_escape_cr_and_short_header_roundtrip() {
