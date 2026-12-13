@@ -86,8 +86,8 @@ pub fn call_lua(lua: &Lua, name: &str) -> mlua::Result<()> {
 mod tests {
     use super::COMMANDS;
     use crate::core::{Code, Config, Editor, Key, effect::Event, request_open, step};
-    use crate::shell::lua::tests::script;
-    use crate::shell::lua::{bootstrap, new_state};
+    use crate::shell::lua::new_state;
+    use crate::shell::lua::tests::{bootstrapped, script};
     use crate::shell::{RecoveryPolicy, perform_all};
     use mlua::{Function, Table};
     use std::fs;
@@ -194,12 +194,7 @@ mod tests {
 
     #[test]
     fn test_pruned_commands_unregistered() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (_, ed) = bootstrapped();
         let pruned = [
             "what-cursor-position",
             "what-line",
@@ -234,12 +229,7 @@ mod tests {
 
     #[test]
     fn lua_cannot_redefine_a_builtin_command() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, ed) = bootstrapped();
         let (ed, result) = script(&lua, ed, r#"command("forward-char", function() end)"#);
         assert!(result.is_err());
         assert!(!ed.commands().contains("forward-char"));
@@ -247,12 +237,7 @@ mod tests {
 
     #[test]
     fn test_kill_line_and_exchange_point_and_mark_override_allowed() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, ed) = bootstrapped();
 
         // Unlike BUILTINS which are protected from Lua redefinition,
         // bundled text.lua commands can be cleanly overridden in user init.lua
@@ -279,12 +264,7 @@ mod tests {
 
     #[test]
     fn sequential_run_calls_restore_recursion_depth() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, ed) = bootstrapped();
         let (ed, res) = script(
             &lua,
             ed,

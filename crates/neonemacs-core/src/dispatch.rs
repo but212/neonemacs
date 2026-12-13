@@ -166,10 +166,6 @@ mod tests {
             .with_key_aliases(|a| a.alias('ㅠ', to("b")).alias('ㅌ', to("x")))
     }
 
-    fn ch(c: char) -> Key {
-        Key::plain(Code::Char(c))
-    }
-
     #[test]
     fn command_returns_its_effect_and_closes_the_undo_group() {
         let (ed, ()) = command(Editor::default(), |ed| (ed.insert_at(0, b"a"), ()));
@@ -219,11 +215,11 @@ mod tests {
     #[test]
     fn alias_to_an_uppercase_target_still_answers() {
         let ed = asking().with_key_aliases(|a| a.alias('ㅛ', to("Y")));
-        let ed = press(ed, ch('ㅛ'));
+        let ed = press(ed, Key::plain(Code::Char('ㅛ')));
         assert_eq!(text(&ed), "", "the answer folds to y");
 
         let ed = asking().with_key_aliases(|a| a.alias('ㅃ', to("Q")));
-        let ed = press(ed, ch('ㅃ'));
+        let ed = press(ed, Key::plain(Code::Char('ㅃ')));
         assert_eq!(
             ed.message(),
             "Please answer y or n. Kill? (y or n)",
@@ -239,7 +235,10 @@ mod tests {
 
     #[test]
     fn ctl_x_prefix_resolves_through_an_alias() {
-        let ed = press(press(hangul(), Key::ctrl('x')), ch('ㅠ'));
+        let ed = press(
+            press(hangul(), Key::ctrl('x')),
+            Key::plain(Code::Char('ㅠ')),
+        );
         assert!(
             matches!(ed.mode(), Mode::Prompt(_)),
             "C-x ㅠ ran switch-to-buffer"
@@ -248,9 +247,12 @@ mod tests {
 
     #[test]
     fn meta_resolves_through_an_alias_after_esc_and_alt() {
-        let ed = press(press(hangul(), Key::plain(Code::Esc)), ch('ㅌ'));
+        let ed = press(
+            press(hangul(), Key::plain(Code::Esc)),
+            Key::plain(Code::Char('ㅌ')),
+        );
         assert!(matches!(ed.mode(), Mode::Prompt(_)), "Esc ㅌ ran M-x");
-        let ed = press(hangul(), ch('ㅌ').with_meta());
+        let ed = press(hangul(), Key::plain(Code::Char('ㅌ')).with_meta());
         assert!(matches!(ed.mode(), Mode::Prompt(_)), "Alt+ㅌ ran M-x");
 
         let ed = hangul()
@@ -275,7 +277,7 @@ mod tests {
     #[test]
     fn explicit_binding_wins_over_the_alias() {
         let ed = hangul().with_keymap(|k| k.bind_str("C-x ㅠ", "undo").unwrap());
-        let ed = press(press(ed, Key::ctrl('x')), ch('ㅠ'));
+        let ed = press(press(ed, Key::ctrl('x')), Key::plain(Code::Char('ㅠ')));
         assert_eq!(
             ed.mode(),
             &Mode::normal(),
@@ -285,10 +287,13 @@ mod tests {
 
     #[test]
     fn unbound_alias_reports_the_original_key() {
-        let ed = press(press(hangul(), Key::ctrl('x')), ch('ㅊ'));
+        let ed = press(
+            press(hangul(), Key::ctrl('x')),
+            Key::plain(Code::Char('ㅊ')),
+        );
         assert_eq!(ed.message(), "C-x ㅊ is undefined");
         let ed = hangul().with_key_aliases(|a| a.alias('ㅊ', to("c")));
-        let ed = press(press(ed, Key::ctrl('x')), ch('ㅊ'));
+        let ed = press(press(ed, Key::ctrl('x')), Key::plain(Code::Char('ㅊ')));
         assert_eq!(ed.message(), "C-x ㅊ is undefined", "target unbound too");
     }
 

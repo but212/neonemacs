@@ -11,7 +11,7 @@ mod command;
 mod settings;
 mod syntax;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::core::Editor;
 use crate::shell::{RecoveryPolicy, run_source, with_editor_cell};
@@ -47,12 +47,12 @@ pub(super) struct LuaContext {
 }
 
 /// The default extended keymap bundled into the binary (§3, §12).
-pub const BUNDLED_KEYMAP: &str = include_str!("../keymap.lua");
+pub const BUNDLED_KEYMAP: &str = include_str!("keymap.lua");
 
 /// All bundled scripts loaded during bootstrap, in evaluation order.
 pub const BUNDLED_SCRIPTS: &[(&str, &str)] = &[
-    ("syntax.lua", include_str!("../syntax.lua")),
-    ("text.lua", include_str!("../text.lua")),
+    ("syntax.lua", include_str!("syntax.lua")),
+    ("text.lua", include_str!("text.lua")),
     ("keymap.lua", BUNDLED_KEYMAP),
 ];
 

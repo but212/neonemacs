@@ -866,18 +866,11 @@ impl<'a> IntoIterator for &'a BufferPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::dummy_syntax;
 
     #[test]
     fn syntax_cache_recomputes_when_definition_changes() {
-        let plain = SyntaxDef::new(
-            "test",
-            [String::from("test")].into(),
-            Vec::new(),
-            None,
-            Vec::new(),
-            Vec::new(),
-            false,
-        );
+        let plain = dummy_syntax("test", "test");
         let comments = plain.clone().with_block_comment("/*", "*/", false).unwrap();
         let b = Buffer::new(
             BufferId(0),
@@ -897,16 +890,7 @@ mod tests {
 
     #[test]
     fn syntax_warming_budgets_forward_probes_and_indexed_seeks() {
-        let syntax = SyntaxDef::new(
-            "test",
-            [String::from("test")].into(),
-            Vec::new(),
-            None,
-            Vec::new(),
-            Vec::new(),
-            false,
-        )
-        .with_raw_strings(true);
+        let syntax = dummy_syntax("test", "test").with_raw_strings(true);
         for (mut bytes, line, budget, expected) in [
             (
                 alloc::vec![b'\n'; MAX_SLICE_BYTES],
@@ -950,17 +934,9 @@ mod tests {
 
     #[test]
     fn syntax_checkpoint_survives_a_pass_with_no_budget() {
-        let syntax = SyntaxDef::new(
-            "test",
-            [String::from("test")].into(),
-            Vec::new(),
-            None,
-            Vec::new(),
-            Vec::new(),
-            false,
-        )
-        .with_block_comment("/*", "*/", false)
-        .unwrap();
+        let syntax = dummy_syntax("test", "test")
+            .with_block_comment("/*", "*/", false)
+            .unwrap();
         let near = RENDER_SYNTAX_PREFIX_LINES + 10;
         let far = near + 10;
         let b = Buffer::new(
@@ -1002,17 +978,9 @@ mod tests {
 
     #[test]
     fn syntax_warming_does_not_spend_budget_past_the_last_missing_end() {
-        let syntax = SyntaxDef::new(
-            "test",
-            [String::from("test")].into(),
-            Vec::new(),
-            None,
-            Vec::new(),
-            Vec::new(),
-            false,
-        )
-        .with_block_comment("/*", "*/", false)
-        .unwrap();
+        let syntax = dummy_syntax("test", "test")
+            .with_block_comment("/*", "*/", false)
+            .unwrap();
         let near = RENDER_SYNTAX_PREFIX_LINES;
         let far = near + 8;
         let b = Buffer::new(

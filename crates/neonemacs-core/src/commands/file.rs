@@ -255,6 +255,13 @@ mod tests {
         .0
     }
 
+    fn expect_write(fx: &[Effect]) -> WriteRequest {
+        let [Effect::WriteFile(request)] = fx else {
+            panic!("expected WriteFile, got {fx:?}");
+        };
+        request.clone()
+    }
+
     #[test]
     fn failed_disk_inspection_blocks_save_and_save_as() {
         for save_as in [false, true] {
@@ -393,9 +400,7 @@ mod tests {
             StatOutcome::Missing,
             Vec::new(),
         );
-        let [Effect::WriteFile(request)] = effects.as_slice() else {
-            panic!("expected a save-as write");
-        };
+        let request = expect_write(&effects);
         let (ed, owner) = ed.add_buffer(
             "g.txt",
             Doc::from_bytes(b"other"),
@@ -426,9 +431,7 @@ mod tests {
             panic!("expected StatDisk, got {fx:?}");
         };
         let (ed, fx) = disk_inspected(ed, *target, path.clone(), StatOutcome::Missing, Vec::new());
-        let [Effect::WriteFile(request)] = fx.as_slice() else {
-            panic!("expected WriteFile, got {fx:?}");
-        };
+        let request = expect_write(&fx);
         let (ed, fx) = step(
             ed,
             Event::Written {
@@ -456,9 +459,7 @@ mod tests {
             StatOutcome::Missing,
             Vec::new(),
         );
-        let [Effect::WriteFile(request)] = fx.as_slice() else {
-            panic!("expected WriteFile, got {fx:?}");
-        };
+        let request = expect_write(&fx);
         assert_eq!(request.path().as_str(), "b.txt");
 
         let disk = checkpoint(3);
@@ -639,9 +640,7 @@ mod tests {
             StatOutcome::Missing,
             Vec::new(),
         );
-        let [Effect::WriteFile(request)] = fx.as_slice() else {
-            panic!("expected an initial write");
-        };
+        let request = expect_write(&fx);
         let (ed, fx) = disk_inspected(
             ed,
             StatTarget::SaveAs(id),
@@ -665,9 +664,7 @@ mod tests {
             StatOutcome::Missing,
             Vec::new(),
         );
-        let [Effect::WriteFile(retry)] = fx.as_slice() else {
-            panic!("expected a retry after the failed write");
-        };
+        let retry = expect_write(&fx);
         let revision = ed.buffer().write_revision();
         let (ed, _) = step(
             ed,
@@ -676,7 +673,7 @@ mod tests {
                 result: Ok((checkpoint(3), revision)),
             },
         );
-        assert!(ed.is_write_pending(retry));
+        assert!(ed.is_write_pending(&retry));
         assert_eq!(ed.buffer().backing().disk(), DiskState::Missing);
     }
 
@@ -694,9 +691,7 @@ mod tests {
             StatOutcome::Missing,
             Vec::new(),
         );
-        let [Effect::WriteFile(old_request)] = fx.as_slice() else {
-            panic!("expected own-file write");
-        };
+        let old_request = expect_write(&fx);
         let (ed, fx) = disk_inspected(
             ed,
             StatTarget::SaveAs(id),
@@ -704,9 +699,7 @@ mod tests {
             StatOutcome::Missing,
             Vec::new(),
         );
-        let [Effect::WriteFile(new_request)] = fx.as_slice() else {
-            panic!("expected save-as write");
-        };
+        let new_request = expect_write(&fx);
         let old_reply = Event::Written {
             request: old_request.clone(),
             result: Ok((checkpoint(3), revision.clone())),
@@ -910,9 +903,7 @@ mod tests {
             path: path.clone(),
         };
         let (ed, fx) = confirmed(ed, question, Vec::new());
-        let [Effect::WriteFile(request)] = fx.as_slice() else {
-            panic!("expected confirmed save-as write");
-        };
+        let request = expect_write(&fx);
         assert_eq!(request.id(), id);
         assert_eq!(request.source_path(), Some(&FilePath::resolve("", "f.txt")));
         assert_eq!(request.path(), &path);

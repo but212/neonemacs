@@ -189,27 +189,6 @@ mod tests {
     use crate::{encode_doc_eol, eol::EolStreamDecoder};
     use memchr::memchr_iter;
 
-    impl ReadOutcome {
-        /// Decodes `raw` bytes into a `ReadOutcome::Loaded` for tests.
-        ///
-        /// # Panics
-        ///
-        /// Panics if decoding or allocation fails.
-        #[must_use]
-        pub fn from_bytes(checkpoint: Option<DiskCheckpoint>, raw: &[u8]) -> Self {
-            let (doc, eol) = EolStreamDecoder::new()
-                .try_push_chunk(raw)
-                .unwrap()
-                .try_finish()
-                .unwrap();
-            Self::Loaded {
-                doc,
-                checkpoint,
-                eol,
-            }
-        }
-    }
-
     #[test]
     fn scratch_backing_has_no_file() {
         let b = Backing::Scratch {};

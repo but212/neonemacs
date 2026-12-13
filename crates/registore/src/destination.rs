@@ -275,6 +275,26 @@ mod tests {
     use super::*;
     use crate::open_ambient_dir;
 
+    fn open_parent(path: &Path) -> (cap_std::fs::Dir, FileId) {
+        let dir = open_ambient_dir(path).unwrap();
+        let id = FileId::of_dir(&dir).unwrap();
+        (dir, id)
+    }
+
+    fn compare_in(
+        parent_dir: &cap_std::fs::Dir,
+        parent_id: FileId,
+        target: &ResolvedSaveTarget,
+        visited: &Path,
+    ) -> io::Result<DestinationMatch> {
+        SaveDestination {
+            target,
+            parent_id,
+            parent_dir,
+        }
+        .compare_path(visited)
+    }
+
     #[test]
     fn ownership_uses_the_same_directory_even_with_a_different_parent_spelling() {
         let dir = tempfile::tempdir().unwrap();
@@ -286,23 +306,17 @@ mod tests {
         let visited = parent.join("note.txt");
         let alias = dir.path().join("child").join("..").join("note.txt");
         assert_ne!(alias.parent(), visited.parent());
-        let directory = open_ambient_dir(alias.parent().unwrap()).unwrap();
-        let parent_id = FileId::of_dir(&directory).unwrap();
+        let (directory, parent_id) = open_parent(alias.parent().unwrap());
         let missing = ResolvedSaveTarget {
             key: alias.clone(),
             exists: false,
         };
-        let destination = SaveDestination {
-            target: &missing,
-            parent_id,
-            parent_dir: &directory,
-        };
         assert!(matches!(
-            destination.compare_path(&visited),
+            compare_in(&directory, parent_id, &missing, &visited),
             Ok(DestinationMatch::Same)
         ));
         assert!(matches!(
-            destination.compare_path(&parent.join("Note.txt")),
+            compare_in(&directory, parent_id, &missing, &parent.join("Note.txt")),
             Ok(DestinationMatch::Unknown(
                 DestinationUncertainty::PossibleAlias
             ))
@@ -313,12 +327,7 @@ mod tests {
             exists: true,
         };
         assert!(matches!(
-            SaveDestination {
-                target: &existing,
-                parent_id,
-                parent_dir: &directory,
-            }
-            .compare_path(&visited),
+            compare_in(&directory, parent_id, &existing, &visited),
             Ok(DestinationMatch::Same)
         ));
     }
@@ -363,21 +372,15 @@ mod tests {
         let other = dir.path().join("other");
         fs::create_dir(&other).unwrap();
         let target = save_target_key(&dir.path().join("café.txt")).unwrap();
-        let directory = open_ambient_dir(dir.path()).unwrap();
-        let destination = SaveDestination {
-            target: &target,
-            parent_id: FileId::of_dir(&directory).unwrap(),
-            parent_dir: &directory,
-        };
+        let (directory, parent_id) = open_parent(dir.path());
         for (relative, is_same) in [
             ("café.txt", true),
             ("new.txt", false),
             ("other/café.txt", false),
             ("gone/café.txt", false),
         ] {
-            let comparison = destination
-                .compare_path(&dir.path().join(relative))
-                .unwrap();
+            let comparison =
+                compare_in(&directory, parent_id, &target, &dir.path().join(relative)).unwrap();
             assert!(
                 matches!(
                     (comparison, is_same),
@@ -387,7 +390,12 @@ mod tests {
             );
         }
         assert!(matches!(
-            destination.compare_path(&dir.path().join("cafe\u{301}.txt")),
+            compare_in(
+                &directory,
+                parent_id,
+                &target,
+                &dir.path().join("cafe\u{301}.txt")
+            ),
             Ok(DestinationMatch::Unknown(
                 DestinationUncertainty::PossibleAlias
             ))
@@ -541,14 +549,9 @@ mod tests {
     fn root_visited_path_is_distinct() {
         let dir = tempfile::tempdir().unwrap();
         let target = save_target_key(&dir.path().join("note.txt")).unwrap();
-        let directory = open_ambient_dir(dir.path()).unwrap();
-        let destination = SaveDestination {
-            target: &target,
-            parent_id: FileId::of_dir(&directory).unwrap(),
-            parent_dir: &directory,
-        };
+        let (directory, parent_id) = open_parent(dir.path());
         assert!(matches!(
-            destination.compare_path(Path::new("/")),
+            compare_in(&directory, parent_id, &target, Path::new("/")),
             Ok(DestinationMatch::Distinct)
         ));
     }
@@ -556,18 +559,17 @@ mod tests {
     #[test]
     fn missing_vs_existing_possible_alias_is_unknown() {
         let dir = tempfile::tempdir().unwrap();
-        let directory = open_ambient_dir(dir.path()).unwrap();
-        let parent_id = FileId::of_dir(&directory).unwrap();
+        let (directory, parent_id) = open_parent(dir.path());
 
         let target_missing = save_target_key(&dir.path().join("note.txt")).unwrap();
         fs::write(dir.path().join("Note.txt"), b"visited").unwrap();
-        let destination = SaveDestination {
-            target: &target_missing,
-            parent_id,
-            parent_dir: &directory,
-        };
         assert!(matches!(
-            destination.compare_path(&dir.path().join("Note.txt")),
+            compare_in(
+                &directory,
+                parent_id,
+                &target_missing,
+                &dir.path().join("Note.txt")
+            ),
             Ok(DestinationMatch::Unknown(
                 DestinationUncertainty::PossibleAlias
             ))
@@ -575,13 +577,13 @@ mod tests {
 
         let target_existing = save_target_key(&dir.path().join("Note.txt")).unwrap();
         fs::remove_file(dir.path().join("Note.txt")).unwrap();
-        let destination = SaveDestination {
-            target: &target_existing,
-            parent_id,
-            parent_dir: &directory,
-        };
         assert!(matches!(
-            destination.compare_path(&dir.path().join("note.txt")),
+            compare_in(
+                &directory,
+                parent_id,
+                &target_existing,
+                &dir.path().join("note.txt")
+            ),
             Ok(DestinationMatch::Unknown(
                 DestinationUncertainty::PossibleAlias
             ))

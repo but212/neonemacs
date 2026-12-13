@@ -104,9 +104,8 @@ mod tests {
         Code, Config, Confirm, Doc, Edit, Editor, Eol, Key, Mode, effect::Event, is_builtin,
         parse_key_seq, step,
     };
-    use crate::shell::lua::tests::script;
-    use crate::shell::lua::{BUNDLED_KEYMAP, COMMANDS, bootstrap, new_state};
-    use crate::shell::{RecoveryPolicy, perform_all};
+    use crate::shell::lua::tests::{bootstrapped, perform_event, script};
+    use crate::shell::lua::{BUNDLED_KEYMAP, COMMANDS, new_state};
     use mlua::{Function, Table};
 
     #[test]
@@ -148,12 +147,7 @@ mod tests {
 
     #[test]
     fn undo_limit_applies_to_existing_buffers() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, ed) = bootstrapped();
         let (ed, result) = script(&lua, ed, r#"set("undo-limit", 0)"#);
         result.unwrap();
 
@@ -203,12 +197,7 @@ mod tests {
 
     #[test]
     fn bundled_keymap_loaded_by_bootstrap() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (_, ed) = bootstrapped();
         let keymap = ed.keymap();
 
         for (seq, name) in [
@@ -227,12 +216,7 @@ mod tests {
 
     #[test]
     fn bundled_keymap_commands_all_exist() {
-        let lua = new_state().unwrap();
-        let _ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, _ed) = bootstrapped();
         let commands_table: Table = lua.named_registry_value(COMMANDS).unwrap();
 
         for line in BUNDLED_KEYMAP.lines() {
@@ -257,12 +241,7 @@ mod tests {
 
     #[test]
     fn bundled_keymap_aliases_the_whole_two_set_layout() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (_, ed) = bootstrapped();
         let a = ed.key_aliases();
         let table = [
             ("ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔ", "qwertyuiop"),
@@ -283,53 +262,33 @@ mod tests {
 
     #[test]
     fn bootstrapped_editor_runs_ctl_x_and_meta_commands_with_jamo() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
-        let (ed, fx) = step(ed, Event::Key(Key::ctrl('x')));
-        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
-        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('ㅠ'))));
-        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
+        let (_, ed) = bootstrapped();
+        let ed = perform_event(ed, None, Event::Key(Key::ctrl('x')));
+        let ed = perform_event(ed, None, Event::Key(Key::plain(Code::Char('ㅠ'))));
         assert!(matches!(ed.mode(), Mode::Prompt(_)), "C-x ㅠ ran C-x b");
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
+        let (_, ed) = bootstrapped();
+        let ed = perform_event(
+            ed,
+            None,
+            Event::Key(Key::plain(Code::Char('ㅌ')).with_meta()),
         );
-        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('ㅌ')).with_meta()));
-        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
         assert!(matches!(ed.mode(), Mode::Prompt(_)), "Alt+ㅌ ran M-x");
     }
 
     #[test]
     fn answer_alias_is_gone() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, ed) = bootstrapped();
         let (_, r) = script(&lua, ed, r#"answer_alias("н", "y")"#);
         assert!(r.is_err());
     }
 
     #[test]
     fn bootstrapped_editor_answers_a_question_with_jamo() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
-        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('x'))));
-        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
+        let (_, ed) = bootstrapped();
+        let ed = perform_event(ed, None, Event::Key(Key::plain(Code::Char('x'))));
         let id = ed.window().buffer;
         let ed = ed.confirm(Confirm::KillModified(id), "Kill? (y or n)");
-        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('ㅛ'))));
-        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
+        let ed = perform_event(ed, None, Event::Key(Key::plain(Code::Char('ㅛ'))));
         assert_eq!(ed.mode(), &Mode::normal());
         assert_eq!(
             *ed.buffer().text(),
@@ -340,12 +299,7 @@ mod tests {
 
     #[test]
     fn key_alias_registers_replaces_and_unaliases() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, ed) = bootstrapped();
         let (ed, r) = script(
             &lua,
             ed,
@@ -361,12 +315,7 @@ mod tests {
 
     #[test]
     fn key_alias_rejects_bad_input_and_changes_nothing() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, ed) = bootstrapped();
         let before = ed.key_aliases().clone();
         for src in [
             r#"key_alias("ab", "y")"#,

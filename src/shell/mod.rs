@@ -441,6 +441,21 @@ fn run_shell_capped(command: &str, shell: &ShellSpec, cap: usize) -> Result<Stri
 }
 
 #[cfg(test)]
+pub(crate) fn dead_pid() -> u32 {
+    let mut child = if cfg!(windows) {
+        std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap()
+    } else {
+        std::process::Command::new("true").spawn().unwrap()
+    };
+    let pid = child.id();
+    let _ = child.wait().unwrap();
+    pid
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::effect::{ReadTarget, StatOutcome, StatTarget};
@@ -538,9 +553,15 @@ mod tests {
             vec![Effect::WriteFile(request)],
             &RecoveryPolicy::Disabled,
         );
-        let frame = render::frame(&ed, 60, 6);
-        let echo: String = frame
-            .row(5)
+        let mut grid = Vec::new();
+        render::render_windows_into(
+            &ed,
+            60,
+            6,
+            crate::core::render::windows_with_areas(&ed, 60, 6),
+            &mut grid,
+        );
+        let echo: String = grid[5 * 60..6 * 60]
             .iter()
             .map(|cell| cell.glyph.as_str())
             .collect();

@@ -31,60 +31,6 @@ fn reversed_ranges(ed: &Editor) -> [Option<(usize, usize)>; 2] {
     [region, matched]
 }
 
-/// A screen as a flat row-major cell grid (`cells.len() == cols * rows`, I-60), and the cursor as `(x, y)`.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Frame {
-    cells: Vec<Cell>,
-    cols: usize,
-    pub(crate) cursor: (usize, usize),
-}
-
-#[cfg(test)]
-impl Frame {
-    /// Returns the row at `y`, or an empty slice if the frame has zero columns.
-    ///
-    /// # Panics
-    /// Panics if a nonzero-width frame has no row at `y`.
-    #[must_use]
-    pub fn row(&self, y: usize) -> &[Cell] {
-        if self.cols == 0 {
-            return &[];
-        }
-        self.cells
-            .chunks_exact(self.cols)
-            .nth(y)
-            .expect("frame row index out of bounds")
-    }
-
-    #[must_use]
-    fn row_strings(&self) -> Vec<String> {
-        self.cells
-            .chunks_exact(self.cols.max(1))
-            .map(|row| row.iter().map(|c| c.glyph.as_str()).collect::<String>())
-            .collect()
-    }
-}
-
-/// Builds the screen into a new `Frame`. Pure: call `core::render::scroll_with_areas` first to bring point into view.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn frame(ed: &Editor, cols: usize, rows: usize) -> Frame {
-    let mut cells = Vec::new();
-    let cursor = render_windows_into(
-        ed,
-        cols,
-        rows,
-        crate::core::render::windows_with_areas(ed, cols, rows),
-        &mut cells,
-    );
-    Frame {
-        cells,
-        cols,
-        cursor,
-    }
-}
-
 /// Reusable per-frame scratch buffers for terminal cell-grid assembly.
 #[derive(Debug, Default)]
 pub struct RenderScratch {
@@ -411,74 +357,88 @@ mod tests {
         out
     }
 
-    fn set_mark(ed: Editor) -> Editor {
-        let point = ed.window().point;
-        ed.with_current_buffer(|b| b.set_mark(Some(point)))
+    fn send_keys(mut ed: Editor, keys: &[Key]) -> Editor {
+        for &key in keys {
+            let (next, fx) = step(ed, Event::Key(key));
+            ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
+        }
+        ed
     }
 
-    fn bootstrapped() -> Editor {
-        let lua = lua::new_state().unwrap();
-        lua::bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        )
+    fn render_grid(ed: &Editor, cols: usize, rows: usize) -> (Vec<Cell>, (usize, usize)) {
+        let mut grid = Vec::new();
+        let cursor = render_windows_into(
+            ed,
+            cols,
+            rows,
+            crate::core::render::windows_with_areas(ed, cols, rows),
+            &mut grid,
+        );
+        (grid, cursor)
     }
 
-    fn screen(text: &str, point: usize, cols: usize, rows: usize) -> Frame {
+    fn grid_row(grid: &[Cell], cols: usize, y: usize) -> &[Cell] {
+        &grid[y * cols..(y + 1) * cols]
+    }
+
+    fn row_strings(grid: &[Cell], cols: usize) -> Vec<String> {
+        grid.chunks_exact(cols.max(1))
+            .map(|row| row.iter().map(|c| c.glyph.as_str()).collect::<String>())
+            .collect()
+    }
+
+    fn screen(text: &str, point: usize, cols: usize, rows: usize) -> (Vec<Cell>, (usize, usize)) {
         let ed = Editor::new(Config::default())
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(text.as_bytes())))
             .with_window(|w| Window { point, ..w });
-        let (ed, _) = scroll_with_areas(ed, cols, rows);
-        frame(&ed, cols, rows)
+        let (ed, windows) = scroll_with_areas(ed, cols, rows);
+        let mut grid = Vec::new();
+        let cursor = render_windows_into(&ed, cols, rows, windows, &mut grid);
+        (grid, cursor)
     }
 
     fn screen_rows(text: &str, point: usize, cols: usize, rows: usize) -> Vec<String> {
-        screen(text, point, cols, rows).row_strings()
+        let (grid, _) = screen(text, point, cols, rows);
+        row_strings(&grid, cols)
     }
 
-    fn reversed(frame: &Frame, row: usize) -> Vec<bool> {
-        frame.row(row).iter().map(|c| c.reverse).collect()
+    fn reversed(grid: &[Cell], cols: usize, row: usize) -> Vec<bool> {
+        grid_row(grid, cols, row)
+            .iter()
+            .map(|c| c.reverse)
+            .collect()
     }
 
-    fn drawn(ed: Editor, cols: usize, rows: usize) -> Frame {
-        frame(&scroll_with_areas(ed, cols, rows).0, cols, rows)
-    }
-
-    #[test]
-    #[should_panic(expected = "frame row index out of bounds")]
-    fn frame_row_rejects_an_index_that_would_wrap_to_zero() {
-        let f = frame(&Editor::default(), 4, 4);
-        let _ = f.row(1usize << (usize::BITS - 2));
+    fn drawn(ed: Editor, cols: usize, rows: usize) -> (Vec<Cell>, (usize, usize)) {
+        let (ed, windows) = scroll_with_areas(ed, cols, rows);
+        let mut grid = Vec::new();
+        let cursor = render_windows_into(&ed, cols, rows, windows, &mut grid);
+        (grid, cursor)
     }
 
     #[test]
     fn the_active_region_is_reversed_and_only_it() {
-        let ed = set_mark(
-            Editor::new(Config::default())
-                .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def"))),
-        );
-        let ed = ed.with_window(|w| Window { point: 4, ..w });
-        let f = drawn(ed.clone(), 10, 4);
+        let ed = Editor::new(Config::default())
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def")).set_mark(Some(0)))
+            .with_window(|w| Window { point: 4, ..w });
+        let (grid, _) = drawn(ed.clone(), 10, 4);
         let want: Vec<bool> = (0..10).map(|i| (0..4).contains(&i)).collect();
-        assert_eq!(reversed(&f, 0), want);
+        assert_eq!(reversed(&grid, 10, 0), want);
 
         let ed = ed
             .with_current_buffer(|b| b.set_mark(Some(4)))
             .with_window(|w| Window { point: 0, ..w });
-        assert_eq!(reversed(&drawn(ed, 10, 4), 0), want);
+        let (grid, _) = drawn(ed, 10, 4);
+        assert_eq!(reversed(&grid, 10, 0), want);
     }
 
     #[test]
     fn an_inactive_mark_shows_nothing() {
-        let ed = set_mark(
-            Editor::new(Config::default())
-                .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def"))),
-        );
-        let (ed, fx) = step(ed, Event::Key(Key::ctrl('g')));
-        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
-        let f = drawn(ed, 10, 4);
-        assert!(f.cells.iter().all(|c| !c.reverse));
+        let ed = Editor::new(Config::default())
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def")).set_mark(Some(0)));
+        let ed = send_keys(ed, &[Key::ctrl('g')]);
+        let (grid, _) = drawn(ed, 10, 4);
+        assert!(grid.iter().all(|c| !c.reverse));
     }
 
     #[test]
@@ -495,12 +455,12 @@ mod tests {
                 point: MAX_SLICE_BYTES - 1 + b"abcdef\n\nla".len(),
                 ..w
             });
-        let f = frame(&ed, 8, 6);
+        let (grid, cursor) = render_grid(&ed, 8, 6);
         assert_eq!(
-            &f.row_strings()[..4],
+            &row_strings(&grid, 8)[..4],
             ["abcdef  ", "        ", "last    ", "        "]
         );
-        assert_eq!(f.cursor, (2, 2));
+        assert_eq!(cursor, (2, 2));
     }
 
     #[test]
@@ -511,86 +471,90 @@ mod tests {
                     .set_mark(Some(3))
             })
             .with_window(|w| Window { point: 6, ..w });
-        let f = drawn(ed, 10, 4);
+        let (grid, _) = drawn(ed, 10, 4);
         let want: Vec<bool> = (0..10).map(|i| (2..4).contains(&i)).collect();
-        assert_eq!(reversed(&f, 0), want);
+        assert_eq!(reversed(&grid, 10, 0), want);
     }
 
     #[test]
     fn only_the_selected_window_shows_the_region() {
-        let ed =
-            set_mark(bootstrapped().with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc"))))
-                .with_window(|w| Window { point: 2, ..w });
-        let (ed, fx) = step(ed, Event::Key(Key::ctrl('x')));
-        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
-        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('2'))));
-        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
-        let f = drawn(ed, 10, 8);
+        let ed = lua::tests::bootstrapped()
+            .1
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc")).set_mark(Some(0)))
+            .with_window(|w| Window { point: 2, ..w });
+        let ed = send_keys(ed, &[Key::ctrl('x'), Key::plain(Code::Char('2'))]);
+        let (grid, _) = drawn(ed, 10, 8);
         let with_region = (0..8)
-            .filter(|&r| f.row(r).iter().any(|c| c.reverse))
+            .filter(|&r| grid_row(&grid, 10, r).iter().any(|c| c.reverse))
             .count();
         assert_eq!(with_region, 1);
     }
 
     #[test]
     fn the_current_search_match_is_reversed() {
-        let mut ed = Editor::new(Config::default())
+        let ed = Editor::new(Config::default())
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def")));
-        for key in [
-            Key::ctrl('s'),
-            Key::plain(Code::Char('d')),
-            Key::plain(Code::Char('e')),
-        ] {
-            let (next, fx) = step(ed, Event::Key(key));
-            ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
-        }
-        let f = drawn(ed, 10, 4);
+        let ed = send_keys(
+            ed,
+            &[
+                Key::ctrl('s'),
+                Key::plain(Code::Char('d')),
+                Key::plain(Code::Char('e')),
+            ],
+        );
+        let (grid, _) = drawn(ed, 10, 4);
         let want: Vec<bool> = (0..10).map(|i| (4..6).contains(&i)).collect();
-        assert_eq!(reversed(&f, 0), want);
+        assert_eq!(reversed(&grid, 10, 0), want);
     }
 
     #[test]
     fn active_region_and_search_match_are_both_reversed() {
-        let mut ed = Editor::new(Config::default())
+        let ed = Editor::new(Config::default())
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def")));
-        for key in [
-            Key::ctrl('s'),
-            Key::plain(Code::Char('d')),
-            Key::plain(Code::Char('e')),
-        ] {
-            let (next, fx) = step(ed, Event::Key(key));
-            ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
-        }
+        let ed = send_keys(
+            ed,
+            &[
+                Key::ctrl('s'),
+                Key::plain(Code::Char('d')),
+                Key::plain(Code::Char('e')),
+            ],
+        );
         let ed = ed
             .with_current_buffer(|b| b.set_mark(Some(0)))
             .with_window(|w| Window { point: 2, ..w });
         let want: Vec<bool> = (0..10).map(|i| i < 2 || (4..6).contains(&i)).collect();
-        assert_eq!(reversed(&drawn(ed, 10, 4), 0), want);
+        let (grid, _) = drawn(ed, 10, 4);
+        assert_eq!(reversed(&grid, 10, 0), want);
     }
 
     #[test]
     fn the_query_replace_match_is_reversed() {
-        let mut ed =
-            bootstrapped().with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def")));
-        for key in [
-            parse_key("M-%").unwrap(),
-            Key::plain(Code::Char('d')),
-            Key::plain(Code::Char('e')),
-            Key::plain(Code::Char('f')),
-            Key::plain(Code::Enter),
-            Key::plain(Code::Char('x')),
-            Key::plain(Code::Enter),
-        ] {
-            let (next, fx) = step(ed, Event::Key(key));
-            ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
-        }
+        let ed = lua::tests::bootstrapped()
+            .1
+            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc def")));
+        let ed = send_keys(
+            ed,
+            &[
+                parse_key("M-%").unwrap(),
+                Key::plain(Code::Char('d')),
+                Key::plain(Code::Char('e')),
+                Key::plain(Code::Char('f')),
+                Key::plain(Code::Enter),
+                Key::plain(Code::Char('x')),
+                Key::plain(Code::Enter),
+            ],
+        );
         let want: Vec<bool> = (0..10).map(|i| (4..7).contains(&i)).collect();
-        assert_eq!(reversed(&drawn(ed, 10, 4), 0), want);
+        let (grid, _) = drawn(ed, 10, 4);
+        assert_eq!(reversed(&grid, 10, 0), want);
     }
 
     #[test]
     fn echo_prefix_pending_keys_and_toggle_behavior() {
-        let echo = |ed: Editor| drawn(ed, 12, 4).row_strings()[3].trim_end().to_owned();
+        let echo = |ed: Editor| {
+            let (grid, _) = drawn(ed, 12, 4);
+            row_strings(&grid, 12)[3].trim_end().to_owned()
+        };
         let send = |mut ed: Editor, seq: &str| {
             for token in seq.split_whitespace() {
                 let (next, fx) = step(ed, Event::Key(parse_key(token).unwrap()));
@@ -638,8 +602,8 @@ mod tests {
                 point: 0,
                 ..w
             });
-            drawn(ed, 10, 4)
-                .row(0)
+            let (grid, _) = drawn(ed, 10, 4);
+            grid_row(&grid, 10, 0)
                 .iter()
                 .any(|c| c.style != TokenKind::Normal)
         };
@@ -666,8 +630,8 @@ mod tests {
         let ed = Editor::new(Config::default())
             .with_current_buffer(|b| b.with_text(Doc::from_bytes(&[0x01, b'x', 0x85])));
         let ed = scroll_with_areas(ed, 10, 3).0;
-        let f = frame(&ed, 10, 3);
-        assert_eq!(f.row_strings()[0], "^Ax\\85    ");
+        let (grid, _) = render_grid(&ed, 10, 3);
+        assert_eq!(row_strings(&grid, 10)[0], "^Ax\\85    ");
     }
 
     #[test]
@@ -679,21 +643,10 @@ mod tests {
                 .set_name("f.txt")
         });
         let ed = scroll_with_areas(ed, 40, 3).0;
-        let f = frame(&ed, 40, 3);
-        let r = f.row_strings();
+        let (grid, _) = render_grid(&ed, 40, 3);
+        let r = row_strings(&grid, 40);
         assert!(r[1].starts_with("-**-  f.txt (view)  LF  1:1  0%"));
         assert!(r[1].ends_with('-'));
-    }
-
-    fn status_editor(eol: Eol) -> Editor {
-        let config = Config::default()
-            .set(
-                Setting::DefaultEol,
-                Value::Str(eol.label().to_ascii_lowercase()),
-            )
-            .unwrap();
-        Editor::new(config)
-            .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc")).set_name("f.txt"))
     }
 
     #[test]
@@ -705,8 +658,17 @@ mod tests {
             (Eol::Crlf, 19, format!("{:-<19}", "----  f.txt  1:1")),
         ];
         for (eol, width, expected) in cases {
-            let ed = scroll_with_areas(status_editor(eol), width, 3).0;
-            assert_eq!(frame(&ed, width, 3).row_strings()[1], expected);
+            let config = Config::default()
+                .set(
+                    Setting::DefaultEol,
+                    Value::Str(eol.label().to_ascii_lowercase()),
+                )
+                .unwrap();
+            let ed = Editor::new(config)
+                .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"abc")).set_name("f.txt"));
+            let ed = scroll_with_areas(ed, width, 3).0;
+            let (grid, _) = render_grid(&ed, width, 3);
+            assert_eq!(row_strings(&grid, width)[1], expected);
         }
     }
 
@@ -726,8 +688,8 @@ mod tests {
 
     #[test]
     fn frame_cursor_and_scroll_follow_point() {
-        let f = screen("가b", 3, 10, 4);
-        assert_eq!(f.cursor, (2, 0));
+        let (_, cursor) = screen("가b", 3, 10, 4);
+        assert_eq!(cursor, (2, 0));
 
         let r = screen_rows("1\n2\n3\n4\n5", 8, 10, 4);
         assert_eq!(r[0], "4         ");
@@ -749,57 +711,50 @@ mod tests {
         prompt.before.push('a');
         prompt.after.push('b');
         let ed = Editor::default().with_prompt(prompt, None);
-        let rendered = frame(&ed, 40, 4);
-        assert!(rendered.row_strings()[3].starts_with("Custom: ab"));
-        assert_eq!(rendered.cursor, (9, 3));
+        let (grid, cursor) = render_grid(&ed, 40, 4);
+        assert!(row_strings(&grid, 40)[3].starts_with("Custom: ab"));
+        assert_eq!(cursor, (9, 3));
 
         let ed = ed.set_message("Custom: ab");
-        assert_eq!(frame(&ed, 40, 4).cursor, (0, 0));
+        assert_eq!(render_grid(&ed, 40, 4).1, (0, 0));
         let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('x'))));
         assert!(fx.is_empty());
-        let rendered = frame(&ed, 40, 4);
-        assert!(rendered.row_strings()[3].starts_with("Custom: axb"));
-        assert_eq!(rendered.cursor, (10, 3));
+        let (grid, cursor) = render_grid(&ed, 40, 4);
+        assert!(row_strings(&grid, 40)[3].starts_with("Custom: axb"));
+        assert_eq!(cursor, (10, 3));
     }
 
     #[test]
     fn prompt_cursor_scroll_and_note_message_behavior() {
         let open_find_file = || {
-            let mut ed = Editor::new(Config::default());
-            for key in [Key::ctrl('x'), Key::ctrl('f')] {
-                let (next, fx) = step(ed, Event::Key(key));
-                ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
-            }
-            ed
+            send_keys(
+                Editor::new(Config::default()),
+                &[Key::ctrl('x'), Key::ctrl('f')],
+            )
         };
 
-        let mut ed = open_find_file();
-        for c in ['가', 'a'] {
-            let (next, fx) = step(ed, Event::Key(Key::plain(Code::Char(c))));
-            ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
-        }
-        assert_eq!(frame(&ed, 40, 4).cursor, (14, 3));
+        let ed = send_keys(
+            open_find_file(),
+            &[Key::plain(Code::Char('가')), Key::plain(Code::Char('a'))],
+        );
+        assert_eq!(render_grid(&ed, 40, 4).1, (14, 3));
 
-        let mut ed = open_find_file();
-        for _ in 0..30 {
-            let (next, fx) = step(ed, Event::Key(Key::plain(Code::Char('x'))));
-            ed = perform_all(next, None, fx, &RecoveryPolicy::Disabled);
-        }
-        let f = frame(&ed, 20, 4);
-        assert_eq!(f.cursor, (19, 3));
-        let echo = f.row_strings()[3].clone();
+        let ed = send_keys(open_find_file(), &[Key::plain(Code::Char('x')); 30]);
+        let (grid, cursor) = render_grid(&ed, 20, 4);
+        assert_eq!(cursor, (19, 3));
+        let echo = row_strings(&grid, 20)[3].clone();
         assert!(echo.starts_with(&"x".repeat(19)), "{echo}");
 
         let ed = open_find_file().set_message("No match");
-        assert_eq!(frame(&ed, 40, 4).cursor, (0, 0));
+        assert_eq!(render_grid(&ed, 40, 4).1, (0, 0));
 
         let ed = open_find_file();
         let same_text = ed.message().to_owned();
         let ed = ed.set_message(same_text);
-        assert_eq!(frame(&ed, 40, 4).cursor, (0, 0));
+        assert_eq!(render_grid(&ed, 40, 4).1, (0, 0));
         let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('a'))));
         assert!(fx.is_empty());
-        assert_eq!(frame(&ed, 40, 4).cursor, (12, 3));
+        assert_eq!(render_grid(&ed, 40, 4).1, (12, 3));
     }
 
     #[test]
@@ -811,7 +766,8 @@ mod tests {
             .unwrap()
             .0;
         let ed = Editor::new(Config::default()).with_current_buffer(|b| b.with_text(doc));
-        let rows = frame(&ed, 8, 5).row_strings();
+        let (grid, _) = render_grid(&ed, 8, 5);
+        let rows = row_strings(&grid, 8);
         assert_eq!(&rows[..3], ["xxxxxxx$", "        ", "last    "]);
     }
 
@@ -839,10 +795,10 @@ mod tests {
         let huge = huge_doc_with_prefix(prefix);
         let below = huge.slice(0..OLD_SYNTAX_THRESHOLD - 1).unwrap();
         let at = huge.slice(0..OLD_SYNTAX_THRESHOLD).unwrap();
-        let small_view = drawn(multiline_viewport_editor(below, 3), 20, 3);
-        let large_view = drawn(multiline_viewport_editor(at, 3), 20, 3);
-        assert_eq!(small_view.row(0)[0].style, TokenKind::Comment);
-        assert_eq!(large_view.row(0), small_view.row(0));
+        let (small_grid, _) = drawn(multiline_viewport_editor(below, 3), 20, 3);
+        let (large_grid, _) = drawn(multiline_viewport_editor(at, 3), 20, 3);
+        assert_eq!(grid_row(&small_grid, 20, 0)[0].style, TokenKind::Comment);
+        assert_eq!(grid_row(&large_grid, 20, 0), grid_row(&small_grid, 20, 0));
     }
 
     #[test]
@@ -852,15 +808,16 @@ mod tests {
             let doc = Doc::from_bytes(format!("{preceding}let x = 1;").as_bytes());
             let (mut ed, _) =
                 scroll_with_areas(multiline_viewport_editor(doc, preceding.len()), 20, 3);
-            let view = frame(&ed, 20, 3);
-            assert_eq!(view.row(0)[0].glyph, "l");
+            let (grid, _) = render_grid(&ed, 20, 3);
+            assert_eq!(grid_row(&grid, 20, 0)[0].glyph, "l");
             if style == TokenKind::Comment {
-                assert_eq!(view.row(0)[0].style, TokenKind::Normal);
+                assert_eq!(grid_row(&grid, 20, 0)[0].style, TokenKind::Normal);
             }
             for _ in 0..6 {
                 (ed, _) = scroll_with_areas(ed, 20, 3);
             }
-            assert_eq!(frame(&ed, 20, 3).row(0)[0].style, style);
+            let (grid, _) = render_grid(&ed, 20, 3);
+            assert_eq!(grid_row(&grid, 20, 0)[0].style, style);
         }
     }
 
@@ -894,10 +851,10 @@ mod tests {
                     left_col: left,
                     ..w
                 });
-            let view = drawn(ed, 20, 3);
-            assert_eq!(view.row(0)[0].glyph, "l");
-            assert_eq!(view.cursor, (0, 0));
-            assert_eq!(view.row(0)[0].style, style);
+            let (grid, cursor) = drawn(ed, 20, 3);
+            assert_eq!(grid_row(&grid, 20, 0)[0].glyph, "l");
+            assert_eq!(cursor, (0, 0));
+            assert_eq!(grid_row(&grid, 20, 0)[0].style, style);
         }
     }
 
@@ -912,8 +869,8 @@ mod tests {
             let ed = Editor::new(Config::default())
                 .with_current_buffer(|b| b.set_name(payload))
                 .set_message(payload);
-            let f = frame(&ed, 48, 3);
-            let rows = f.row_strings();
+            let (grid, _) = render_grid(&ed, 48, 3);
+            let rows = row_strings(&grid, 48);
             assert!(
                 !rows[1].chars().any(char::is_control),
                 "status: {:?}",
@@ -942,17 +899,18 @@ mod tests {
     #[test]
     fn modeline_keeps_fields_when_fixed_width_tab_leaves_room() {
         let ed = Editor::new(Config::default()).with_current_buffer(|b| b.set_name("ab\tc"));
-        let f = frame(&ed, 26, 3);
-        assert_eq!(f.row_strings()[1], "----  ab  c  LF  1:1  100%");
+        let (grid, _) = render_grid(&ed, 26, 3);
+        assert_eq!(row_strings(&grid, 26)[1], "----  ab  c  LF  1:1  100%");
     }
 
     #[test]
     fn echo_combining_mark_attaches_to_the_wide_base() {
         let ed = Editor::new(Config::default()).set_message("가\u{0301}x");
-        let f = frame(&ed, 6, 3);
-        assert_eq!(f.row(2)[0].glyph, "가\u{0301}");
-        assert_eq!(f.row(2)[1].glyph, "");
-        assert_eq!(f.row(2)[2].glyph, "x");
+        let (grid, _) = render_grid(&ed, 6, 3);
+        let row2 = grid_row(&grid, 6, 2);
+        assert_eq!(row2[0].glyph, "가\u{0301}");
+        assert_eq!(row2[1].glyph, "");
+        assert_eq!(row2[2].glyph, "x");
     }
 
     #[test]

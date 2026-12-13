@@ -151,10 +151,9 @@ mod tests {
         Backing, Config, Doc, Editor, LexState, SyntaxDef, SyntaxRegistry, TokenKind,
         highlight_line_with_state, switch_to,
     };
-    use crate::shell::RecoveryPolicy;
-    use crate::shell::lua::tests::script;
-    use crate::shell::lua::{bootstrap, new_state};
-    use crate::shell::render::frame;
+    use crate::shell::lua::new_state;
+    use crate::shell::lua::tests::{bootstrapped, script};
+    use crate::shell::render::render_windows_into;
 
     fn lang_of<'a>(reg: &'a SyntaxRegistry, file: &str) -> Option<&'a str> {
         reg.find_by_filename(file).map(SyntaxDef::name)
@@ -167,10 +166,6 @@ mod tests {
 
     fn type_in(reg: &SyntaxRegistry, file: &str, word: &str) -> bool {
         reg.find_by_filename(file).is_some_and(|d| d.is_type(word))
-    }
-
-    fn comment_in<'a>(reg: &'a SyntaxRegistry, file: &str) -> Option<&'a str> {
-        reg.find_by_filename(file).and_then(SyntaxDef::line_comment)
     }
 
     #[test]
@@ -189,7 +184,12 @@ mod tests {
         result.unwrap();
         assert_eq!(lang_of(ed.syntax_registry(), "file.xyz"), Some("mylang"));
         assert!(keyword_in(ed.syntax_registry(), "file.xyz", "fn"));
-        assert_eq!(comment_in(ed.syntax_registry(), "file.xyz"), Some("#"));
+        assert_eq!(
+            ed.syntax_registry()
+                .find_by_filename("file.xyz")
+                .and_then(SyntaxDef::line_comment),
+            Some("#")
+        );
 
         // Validation failures
         for bad in [
@@ -262,12 +262,7 @@ mod tests {
 
     #[test]
     fn heading_is_a_syntax_field_and_bundled_markdown_uses_it() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (lua, ed) = bootstrapped();
         let md = ed.syntax_registry().find_by_filename("README.md").unwrap();
         assert_eq!(md.heading_prefix(), Some("#"));
         let (ed, result) = script(
@@ -359,8 +354,7 @@ mod tests {
 
     #[test]
     fn bundled_multiline_strings_do_not_turn_following_code_into_comments() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::default(), &lua, &RecoveryPolicy::Disabled);
+        let (_, ed) = bootstrapped();
         for (file, open, close, code) in [
             ("main.rs", "let s = \"", "\";", "let x = 1;"),
             ("main.cpp", "auto s = R\"tag(", ")tag\";", "return 1;"),
@@ -382,26 +376,21 @@ mod tests {
 
     #[test]
     fn rust_comment_text_does_not_start_a_multiline_raw_string() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(Editor::default(), &lua, &RecoveryPolicy::Disabled);
+        let (_, ed) = bootstrapped();
         let (ed, id) = ed.add_buffer(
             "main.rs",
             Doc::from_bytes(b"/* r#\" */\nfn main() {}"),
             Backing::None,
         );
-        let (ed, _) = scroll_with_areas(switch_to(ed, id), 80, 5);
-        let frame = frame(&ed, 80, 5);
-        assert_eq!(frame.row(1)[0].style, TokenKind::Keyword);
+        let (ed, windows) = scroll_with_areas(switch_to(ed, id), 80, 5);
+        let mut grid = Vec::new();
+        render_windows_into(&ed, 80, 5, windows, &mut grid);
+        assert_eq!(grid[80].style, TokenKind::Keyword);
     }
 
     #[test]
     fn javascript_regex_literal_does_not_start_a_multiline_comment() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (_, ed) = bootstrapped();
         let syntax = ed.syntax_registry().find_by_filename("main.js").unwrap();
         let first = b"const slashOrStar = /[/*]/;";
         let second = b"const next = true;";
@@ -420,12 +409,7 @@ mod tests {
 
     #[test]
     fn go_raw_string_does_not_start_a_multiline_comment() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (_, ed) = bootstrapped();
         let syntax = ed.syntax_registry().find_by_filename("main.go");
         let mut state = LexState::Normal;
         for line in ["const s = `", "/*", "`"] {
@@ -441,12 +425,7 @@ mod tests {
 
     #[test]
     fn bundled_syntax_loaded_by_default() {
-        let lua = new_state().unwrap();
-        let ed = bootstrap(
-            Editor::new(Config::default()),
-            &lua,
-            &RecoveryPolicy::Disabled,
-        );
+        let (_, ed) = bootstrapped();
         let reg = ed.syntax_registry();
         assert_eq!(lang_of(reg, "main.rs"), Some("rust"));
         assert_eq!(lang_of(reg, "script.py"), Some("python"));

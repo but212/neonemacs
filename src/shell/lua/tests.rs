@@ -1,6 +1,17 @@
 pub(super) fn script(lua: &mlua::Lua, ed: Editor, src: &str) -> (Editor, mlua::Result<()>) {
     run_source(ed, lua, "=test", src)
 }
+
+pub(crate) fn bootstrapped() -> (mlua::Lua, Editor) {
+    let lua = new_state().unwrap();
+    let ed = bootstrap(Editor::default(), &lua, &RecoveryPolicy::Disabled);
+    (lua, ed)
+}
+
+pub(super) fn perform_event(ed: Editor, lua: Option<&mlua::Lua>, ev: Event) -> Editor {
+    let (ed, fx) = step(ed, ev);
+    perform_all(ed, lua, fx, &RecoveryPolicy::Disabled)
+}
 use mlua::Table;
 
 use crate::core::effect::Event;

@@ -201,17 +201,21 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn an_unhighlighted_line_does_not_reuse_styles_from_the_previous_line() {
-        let def = SyntaxDef::new(
+    fn test_syntax(line_comment: Option<&str>, keywords: &[&str]) -> SyntaxDef {
+        SyntaxDef::new(
             "t",
             vec!["t".to_owned()],
             vec![],
-            None,
-            vec!["let".to_owned()],
+            line_comment.map(str::to_owned),
+            keywords.iter().map(|&k| k.to_owned()).collect(),
             vec![],
             false,
-        );
+        )
+    }
+
+    #[test]
+    fn an_unhighlighted_line_does_not_reuse_styles_from_the_previous_line() {
+        let def = test_syntax(None, &["let"]);
         let mut highlight = HighlightScratch::new();
         let mut cells = [Cell::space(), Cell::space(), Cell::space()];
         let text = Doc::from_bytes(b"let\nabc");
@@ -241,15 +245,7 @@ mod tests {
     #[test]
     fn long_line_highlighting_covers_visible_tokens_after_combining_marks() {
         let m = M8;
-        let def = SyntaxDef::new(
-            "t",
-            vec!["t".to_owned()],
-            vec![],
-            None,
-            vec!["let".to_owned()],
-            vec![],
-            false,
-        );
+        let def = test_syntax(None, &["let"]);
         for left in [0, 4500] {
             let input = format!("{}a{} let", "x".repeat(left), "\u{0301}".repeat(3000));
             let text = Doc::from_bytes(input.as_bytes());
@@ -278,15 +274,7 @@ mod tests {
     #[test]
     fn huge_combining_line_bounds_lexer_input_and_cell_glyphs() {
         let m = M8;
-        let def = SyntaxDef::new(
-            "t",
-            vec!["t".to_owned()],
-            vec![],
-            None,
-            vec!["a".to_owned()],
-            vec![],
-            false,
-        );
+        let def = test_syntax(None, &["a"]);
         let mut marks = Doc::from_bytes("\u{0301}".repeat(8192).as_bytes());
         for _ in 0..13 {
             let insert = marks.clone();
@@ -320,26 +308,10 @@ mod tests {
     fn long_line_highlighting_preserves_comment_prefixes_crossing_right_edge() {
         let m = M8;
         for prefix in ["///", "<!--", "※※"] {
-            let def = SyntaxDef::new(
-                "t",
-                vec!["t".to_owned()],
-                vec![],
-                Some(prefix.to_owned()),
-                vec![],
-                vec![],
-                false,
-            );
-            let block = SyntaxDef::new(
-                "t",
-                vec!["t".to_owned()],
-                vec![],
-                None,
-                vec![],
-                vec![],
-                false,
-            )
-            .with_block_comment(prefix, "-->", false)
-            .unwrap();
+            let def = test_syntax(Some(prefix), &[]);
+            let block = test_syntax(None, &[])
+                .with_block_comment(prefix, "-->", false)
+                .unwrap();
             for left in [0, 4500] {
                 let input = format!("{}{prefix}{}", " ".repeat(left + 18), "x".repeat(5000));
                 let text = Doc::from_bytes(input.as_bytes());
@@ -367,16 +339,7 @@ mod tests {
 
     #[test]
     fn long_line_highlighting_preserves_raw_string_openers_crossing_right_edge() {
-        let def = SyntaxDef::new(
-            "t",
-            vec!["t".to_owned()],
-            vec![],
-            None,
-            vec![],
-            vec![],
-            false,
-        )
-        .with_raw_strings(true);
+        let def = test_syntax(None, &[]).with_raw_strings(true);
         for count in [1, usize::from(u8::MAX)] {
             let hashes = "#".repeat(count);
             let input = format!(
@@ -409,16 +372,7 @@ mod tests {
     fn long_line_highlighting_checks_full_heading_prefix_beyond_right_edge() {
         let m = M8;
         let prefix = format!("{}###", " ".repeat(18));
-        let def = SyntaxDef::new(
-            "t",
-            vec!["t".to_owned()],
-            vec![],
-            None,
-            vec![],
-            vec![],
-            false,
-        )
-        .with_heading_prefix(Some(prefix));
+        let def = test_syntax(None, &[]).with_heading_prefix(Some(prefix));
         for (ending, expected) in [("###", TokenKind::Keyword), ("##!", TokenKind::Normal)] {
             let input = format!("{}{ending}{}", " ".repeat(18), "x".repeat(5000));
             let text = Doc::from_bytes(input.as_bytes());
@@ -448,16 +402,7 @@ mod tests {
         ] {
             let prefix = "#".repeat(len);
             let doc = Doc::from_bytes(prefix.as_bytes());
-            let def = SyntaxDef::new(
-                "t",
-                vec!["t".to_owned()],
-                vec![],
-                None,
-                vec![],
-                vec![],
-                false,
-            )
-            .with_heading_prefix(Some(prefix));
+            let def = test_syntax(None, &[]).with_heading_prefix(Some(prefix));
             let mut cells = vec![Cell::space(); 4];
             line_cells_into(
                 &mut cells,
@@ -476,15 +421,7 @@ mod tests {
     fn long_line_highlighting_finishes_the_visible_token() {
         let m = M8;
         let keyword = "a".repeat(5000);
-        let def = SyntaxDef::new(
-            "t",
-            vec!["t".to_owned()],
-            vec![],
-            None,
-            vec![keyword.clone()],
-            vec![],
-            false,
-        );
+        let def = test_syntax(None, &[&keyword]);
         for suffix in ["", "b"] {
             let text = Doc::from_bytes(format!("{keyword}{suffix}").as_bytes());
             let mut cells = vec![Cell::space(); 20];

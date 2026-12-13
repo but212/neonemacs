@@ -306,20 +306,12 @@ impl LineStateScan {
 mod tests {
     use super::*;
     use crate::syntax::highlight_line_with_state;
+    use crate::test_support::dummy_syntax;
     use alloc::{format, vec};
 
     #[test]
     fn fragmented_line_charges_indexed_reads_and_resumes() {
-        let syntax = SyntaxDef::new(
-            "test",
-            vec!["test".into()],
-            vec![],
-            None,
-            vec![],
-            vec![],
-            false,
-        )
-        .with_raw_strings(true);
+        let syntax = dummy_syntax("test", "test").with_raw_strings(true);
         let mut bytes = vec![b'x'; 2 * weave_tree::MAX_SLICE_BYTES];
         bytes.push(b'"');
         let doc = Doc::from_bytes(&bytes);
@@ -356,16 +348,7 @@ mod tests {
 
     #[test]
     fn raw_closer_can_pause_before_a_slice_lookup() {
-        let syntax = SyntaxDef::new(
-            "test",
-            vec!["test".into()],
-            vec![],
-            None,
-            vec![],
-            vec![],
-            false,
-        )
-        .with_raw_strings(true);
+        let syntax = dummy_syntax("test", "test").with_raw_strings(true);
         let start = weave_tree::MAX_SLICE_BYTES - 2;
         let mut bytes = vec![b'\n'; start];
         bytes.extend_from_slice(b"\"##");

@@ -6,9 +6,11 @@ use crate::config::Config;
 use crate::effect::{Effects, Event};
 use crate::eol::Eol;
 use crate::file::{Backing, DiskState, FilePath};
-use crate::keymap::{Code, Key, parse_keys};
-use crate::{BufferId, Doc, Editor, dispatch, doc_range_bytes, encode_doc_eol, step};
+use crate::keymap::{Code, Key, parse_key};
+use crate::{BufferId, Doc, Editor, SyntaxDef, dispatch, doc_range_bytes, encode_doc_eol, step};
+use alloc::borrow::ToOwned;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 fn no_effects(ed: Editor, fx: &Effects) -> Editor {
@@ -27,15 +29,15 @@ pub fn press(ed: Editor, key: Key) -> Editor {
     no_effects(ed, &fx)
 }
 
-/// Presses each key of `s`, in `parse_keys` notation such as `C-x C-s`.
+/// Presses each whitespace-separated key token of `s`, in `parse_key` notation such as `C-x C-s`.
 ///
 /// # Panics
 ///
 /// Panics if `s` contains an invalid key notation or a key causes an effect.
 #[must_use]
 pub fn keys(mut ed: Editor, s: &str) -> Editor {
-    for k in parse_keys(s).unwrap() {
-        ed = press(ed, k);
+    for token in s.split_whitespace() {
+        ed = press(ed, parse_key(token).unwrap());
     }
     ed
 }
@@ -119,4 +121,18 @@ pub fn encoded_bytes(ed: &Editor, id: BufferId) -> Vec<u8> {
         Ok(())
     });
     out
+}
+
+/// Builds a minimal [`SyntaxDef`] for tests with only `name` and one `ext` populated.
+#[must_use]
+pub fn dummy_syntax(name: &str, ext: &str) -> SyntaxDef {
+    SyntaxDef::new(
+        name,
+        vec![ext.to_owned()],
+        Vec::new(),
+        None,
+        Vec::new(),
+        Vec::new(),
+        false,
+    )
 }

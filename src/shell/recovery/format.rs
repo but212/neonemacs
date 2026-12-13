@@ -1,9 +1,12 @@
 //! Pure `.rec` crash-recovery format, naming, and size-validation logic.
 
 use crate::core::{BufferId, Doc, Eol};
-use std::io;
+use std::ffi::OsStr;
+use std::io::{self, Read};
+use std::path::Path;
 
 pub const REC_MAGIC: &[u8; 8] = b"NEONREC1";
+pub(super) const REC_EXTENSION: &str = "rec";
 pub const REC_HEADER_PREFIX_LEN: usize = REC_MAGIC.len() + 4;
 pub const MAX_RECOVERY_HEADER_BYTES: usize = 64 * 1024;
 // Independent of max-file-size: a buffer can grow after opening, and CRLF expands on disk.
@@ -37,7 +40,23 @@ fn invalid_data(msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io:
 /// Computes the per-instance, per-buffer recovery file name (`<pid>-<id>-<hash>.rec`).
 #[must_use]
 pub fn recovery_file_name(pid: u32, buffer_id: BufferId, path: Option<&str>) -> String {
-    format!("{pid}-{}-{:016x}.rec", buffer_id.0, fnv1a_64(path))
+    format!(
+        "{pid}-{}-{:016x}.{REC_EXTENSION}",
+        buffer_id.0,
+        fnv1a_64(path)
+    )
+}
+
+/// Returns whether `path` has the `.rec` recovery snapshot extension.
+#[must_use]
+pub(super) fn is_recovery_file_name(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new(REC_EXTENSION))
+}
+
+/// Returns whether `name` matches `<pid>-*.rec` for `pid_prefix` (`"{pid}-"`).
+#[must_use]
+pub(super) fn is_pid_recovery_file_name(name: &OsStr, pid_prefix: &str) -> bool {
+    name.to_string_lossy().starts_with(pid_prefix) && is_recovery_file_name(Path::new(name))
 }
 
 #[must_use]
@@ -212,10 +231,42 @@ pub fn encoded_body_len(snap: &RecoverySnapshot) -> u64 {
     (snap.doc.total_bytes() as u64).saturating_add(lf_count as u64)
 }
 
+/// Reads and validates a `.rec` header from `reader`, returning metadata and total header byte length.
+///
+/// # Errors
+/// Returns `io::ErrorKind::UnexpectedEof` if truncated, `io::ErrorKind::OutOfMemory` if the
+/// header buffer cannot be allocated, or `io::ErrorKind::InvalidData` if malformed.
+pub fn read_recovery_header(reader: &mut impl Read) -> io::Result<(RecoveryMeta, u64)> {
+    let mut prefix = [0; REC_HEADER_PREFIX_LEN];
+    reader.read_exact(&mut prefix)?;
+    let header_len = parse_header_prefix(&prefix)?;
+    let mut header_bytes = Vec::new();
+    header_bytes
+        .try_reserve_exact(header_len)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    header_bytes.resize(header_len, 0);
+    reader.read_exact(&mut header_bytes)?;
+    let meta = parse_recovery_header(&header_bytes)?;
+    Ok((meta, (REC_HEADER_PREFIX_LEN + header_len) as u64))
+}
+
+/// Parses a `.rec` recovery file slice into its metadata header and raw encoded body slice.
+///
+/// # Errors
+/// Returns `io::ErrorKind::UnexpectedEof` if truncated, or `io::ErrorKind::InvalidData` if the
+/// magic, header length, or fields are malformed.
+#[doc(hidden)]
+pub fn parse_recovery_file(bytes: &[u8]) -> io::Result<(RecoveryMeta, &[u8])> {
+    let (meta, header_len) = read_recovery_header(&mut io::Cursor::new(bytes))?;
+    Ok((
+        meta,
+        &bytes[usize::try_from(header_len).unwrap_or(bytes.len())..],
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::recovery::parse_recovery_file;
 
     #[test]
     fn fnv1a_64_and_escape_cr_and_short_header_roundtrip() {
@@ -285,5 +336,25 @@ mod tests {
             check_body_size(9, 8).unwrap_err().to_string(),
             "recovery body exceeds 8 bytes"
         );
+    }
+
+    #[test]
+    fn recovery_file_name_predicates_match_expected_names() {
+        assert!(is_recovery_file_name(Path::new("10-1-00.rec")));
+        assert!(!is_recovery_file_name(Path::new("10-1-00.txt")));
+        assert!(!is_recovery_file_name(Path::new(".rec")));
+
+        assert!(is_pid_recovery_file_name(
+            OsStr::new("777-1-00.rec"),
+            "777-"
+        ));
+        assert!(!is_pid_recovery_file_name(
+            OsStr::new("777-1-00.txt"),
+            "777-"
+        ));
+        assert!(!is_pid_recovery_file_name(
+            OsStr::new("778-1-00.rec"),
+            "777-"
+        ));
     }
 }

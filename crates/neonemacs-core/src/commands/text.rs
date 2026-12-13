@@ -373,8 +373,7 @@ mod tests {
     use alloc::borrow::ToOwned;
     use alloc::vec;
 
-    #[test]
-    fn text_builtins_edit_text_and_preserve_pending_effects() {
+    fn demo_editor() -> Editor {
         let syntax = SyntaxDef::new(
             "demo",
             vec!["demo".to_owned()],
@@ -384,9 +383,14 @@ mod tests {
             vec![],
             false,
         );
-        let base = Editor::default()
+        Editor::default()
             .with_syntax_registry(|reg| reg.register(syntax))
-            .with_current_buffer(|b| b.set_name("sample.demo"));
+            .with_current_buffer(|b| b.set_name("sample.demo"))
+    }
+
+    #[test]
+    fn text_builtins_edit_text_and_preserve_pending_effects() {
+        let base = demo_editor();
         let pending = [Effect::ReloadInit, Effect::Suspend];
         for (name, input, expected) in [
             ("upcase-word", "ß", "SS"),
@@ -451,18 +455,7 @@ mod tests {
 
     #[test]
     fn comment_checks_growth_before_publishing_and_always_allows_uncomment() {
-        let syntax = SyntaxDef::new(
-            "demo",
-            vec!["demo".to_owned()],
-            vec![],
-            Some("//".to_owned()),
-            vec![],
-            vec![],
-            false,
-        );
-        let ed = Editor::default()
-            .with_syntax_registry(|reg| reg.register(syntax))
-            .with_current_buffer(|b| b.set_name("sample.demo"))
+        let ed = demo_editor()
             .insert_at(0, b"a\nb")
             .with_current_buffer(|b| b.set_mark(Some(0)))
             .move_point(3)
