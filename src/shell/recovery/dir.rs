@@ -1,7 +1,7 @@
 //! Validated recovery directory and snapshot file-handle boundary (`I-62`, `I-66`).
 
 use crate::shell::xdg_env_path;
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, File, OpenOptions};
 use std::fs;
 use std::io;
@@ -102,6 +102,7 @@ pub(super) fn open_recovery_directory(dir: &Path, migrate_legacy: bool) -> io::R
     }
     #[cfg(not(unix))]
     {
+        use cap_fs_ext::DirExt;
         use cap_std::ambient_authority;
 
         let _ = migrate_legacy;

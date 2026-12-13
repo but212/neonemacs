@@ -20,8 +20,6 @@ mod tests {
     use crate::core::{BufferId, Doc, Eol};
     #[cfg(unix)]
     use cleanup::CleanupPlan;
-    #[cfg(unix)]
-    use dir::RecoveryDir;
     use dir::private_tempdir;
     #[cfg(unix)]
     use probe::find_latest_recovery_in;
