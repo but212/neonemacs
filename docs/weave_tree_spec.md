@@ -233,9 +233,9 @@ impl WeaveTree {
 impl WeaveTreeBuilder {
     pub fn new() -> Self;
     pub fn push_bytes(self, bytes: &[u8]) -> Self;
-    pub fn try_push_bytes(self, bytes: &[u8]) -> Result<Self, DocError>;
+    pub fn try_push_bytes(self, bytes: &[u8]) -> Result<Self, AllocError>;
     pub fn finish(self) -> WeaveTree;
-    pub fn try_finish(self) -> Result<WeaveTree, DocError>;
+    pub fn try_finish(self) -> Result<WeaveTree, AllocError>;
 }
 ```
 

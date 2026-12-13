@@ -6,6 +6,7 @@ use crate::core::{
     doc_range_bytes, parse_key_seq,
 };
 use crate::shell::recovery::{parse_recovery_file, recovery_file_name, write_recovery_file};
+use crate::shell::render::CellGlyph;
 use crate::shell::startup::InitSource;
 use crate::shell::{SessionConfig, lua, spawn_shell};
 use crossterm::event::{
@@ -272,8 +273,8 @@ fn find_file_probes_configured_directory_even_without_a_worker() {
 
 #[test]
 fn print_styled_row_reverses_exactly_the_marked_cells() {
-    let cell = |glyph: &str, reverse: bool| Cell {
-        glyph: glyph.into(),
+    let cell = |b: u8, reverse: bool| Cell {
+        glyph: CellGlyph::from_ascii(b),
         style: TokenKind::Normal,
         reverse,
     };
@@ -281,10 +282,10 @@ fn print_styled_row_reverses_exactly_the_marked_cells() {
     print_styled_row(
         &mut out,
         &[
-            cell("a", false),
-            cell("b", true),
-            cell("c", true),
-            cell("d", false),
+            cell(b'a', false),
+            cell(b'b', true),
+            cell(b'c', true),
+            cell(b'd', false),
         ],
         &mut String::new(),
     )
@@ -306,7 +307,7 @@ fn print_styled_row_reverses_exactly_the_marked_cells() {
     let mut out = Vec::new();
     print_styled_row(
         &mut out,
-        &[cell("a", false), cell("b", true)],
+        &[cell(b'a', false), cell(b'b', true)],
         &mut String::new(),
     )
     .unwrap();
@@ -330,42 +331,42 @@ fn print_styled_row_aligns_wide_hangul_and_combining_marks_without_shifting_colo
     // Notice `styles` has 8 entries (2 cells for `가`), while `line` has 7 chars!
     let cells = [
         Cell {
-            glyph: "\"".into(),
+            glyph: CellGlyph::from_ascii(b'"'),
             style: TokenKind::String,
             reverse: false,
         },
         Cell {
-            glyph: "가".into(),
+            glyph: CellGlyph::from_char('가'),
             style: TokenKind::String,
             reverse: false,
         },
         Cell {
-            glyph: "".into(),
+            glyph: CellGlyph::EMPTY,
             style: TokenKind::String,
             reverse: false,
         },
         Cell {
-            glyph: "\"".into(),
+            glyph: CellGlyph::from_ascii(b'"'),
             style: TokenKind::String,
             reverse: false,
         },
         Cell {
-            glyph: " ".into(),
+            glyph: CellGlyph::SPACE,
             style: TokenKind::Normal,
             reverse: false,
         },
         Cell {
-            glyph: "l".into(),
+            glyph: CellGlyph::from_ascii(b'l'),
             style: TokenKind::Keyword,
             reverse: false,
         },
         Cell {
-            glyph: "e".into(),
+            glyph: CellGlyph::from_ascii(b'e'),
             style: TokenKind::Keyword,
             reverse: false,
         },
         Cell {
-            glyph: "t".into(),
+            glyph: CellGlyph::from_ascii(b't'),
             style: TokenKind::Keyword,
             reverse: false,
         },
@@ -392,17 +393,17 @@ fn print_styled_row_aligns_wide_hangul_and_combining_marks_without_shifting_colo
     // `e\u{0301}` occupies 1 cell in `styles` (`Keyword`), `' '` occupies 1 cell (`Normal`), `'1'` occupies 1 cell (`Number`).
     let comb_cells = [
         Cell {
-            glyph: "e\u{0301}".into(),
+            glyph: CellGlyph::from_ascii(b'e').push('\u{0301}'),
             style: TokenKind::Keyword,
             reverse: false,
         },
         Cell {
-            glyph: " ".into(),
+            glyph: CellGlyph::SPACE,
             style: TokenKind::Normal,
             reverse: false,
         },
         Cell {
-            glyph: "1".into(),
+            glyph: CellGlyph::from_ascii(b'1'),
             style: TokenKind::Number,
             reverse: false,
         },
@@ -427,18 +428,18 @@ fn print_styled_row_aligns_wide_hangul_and_combining_marks_without_shifting_colo
 
 #[test]
 fn print_styled_row_preserves_reverse_across_syntax_to_normal_transitions() {
-    let cell = |glyph: &str, style: TokenKind| Cell {
-        glyph: glyph.into(),
+    let cell = |b: u8, style: TokenKind| Cell {
+        glyph: CellGlyph::from_ascii(b),
         style,
         reverse: true,
     };
     let cells = [
-        cell("l", TokenKind::Keyword),
-        cell("e", TokenKind::Keyword),
-        cell("t", TokenKind::Keyword),
-        cell(" ", TokenKind::Normal),
-        cell("1", TokenKind::Number),
-        cell(";", TokenKind::Normal),
+        cell(b'l', TokenKind::Keyword),
+        cell(b'e', TokenKind::Keyword),
+        cell(b't', TokenKind::Keyword),
+        cell(b' ', TokenKind::Normal),
+        cell(b'1', TokenKind::Number),
+        cell(b';', TokenKind::Normal),
     ];
 
     let mut out = Vec::new();

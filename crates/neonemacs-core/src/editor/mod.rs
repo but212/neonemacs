@@ -1135,23 +1135,23 @@ mod tests {
         let block = LexState::BlockComment {
             depth: NonZeroUsize::MIN,
         };
-        assert_eq!(ed.buffer().syntax_line_ends(&c_style).first(), Some(&block));
+        assert_eq!(ed.buffer().syntax_start_state(&c_style, 1), Some(block));
 
         // Replacing syntax definition via with_syntax_registry clears cached LexState.
         let ed = ed.with_syntax_registry(|reg| reg.register(pascal_style.clone()));
-        assert!(ed.buffer().syntax_line_ends(&c_style).is_empty());
+        assert_eq!(ed.buffer().syntax_start_state(&c_style, 1), None);
         let ed = render::scroll_with_areas(ed, 20, 6).0;
         assert_eq!(
-            ed.buffer().syntax_line_ends(&pascal_style).first(),
-            Some(&LexState::Normal)
+            ed.buffer().syntax_start_state(&pascal_style, 1),
+            Some(LexState::Normal)
         );
 
         // Replacing settings via adopt_settings also clears cached LexState.
         let fresh = Editor::new(Config::default())
             .with_syntax_registry(|reg| reg.register(c_style.clone()));
         let ed = ed.adopt_settings(fresh);
-        assert!(ed.buffer().syntax_line_ends(&pascal_style).is_empty());
+        assert_eq!(ed.buffer().syntax_start_state(&pascal_style, 1), None);
         let ed = render::scroll_with_areas(ed, 20, 6).0;
-        assert_eq!(ed.buffer().syntax_line_ends(&c_style).first(), Some(&block));
+        assert_eq!(ed.buffer().syntax_start_state(&c_style, 1), Some(block));
     }
 }

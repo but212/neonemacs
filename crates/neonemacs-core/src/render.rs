@@ -224,7 +224,7 @@ mod tests {
             Some(LexState::Normal)
         );
         assert_eq!(ed.buffer().syntax_start_state(&def, end - 1), None);
-        assert!(ed.buffer().syntax_line_ends(&def).len() <= 4096);
+        assert_eq!(ed.buffer().syntax_start_state(&def, 4097), None);
 
         let earlier = end - 2;
         let ed = scroll_with_areas(ed.move_point(earlier), 20, 3).0;

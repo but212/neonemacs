@@ -421,16 +421,6 @@ impl Buffer {
         }
     }
 
-    /// The contiguous cached prefix for this definition, starting at line zero.
-    /// Use `syntax_start_state` to also query states retained for the viewport.
-    #[must_use]
-    pub fn syntax_line_ends(&self, syntax: &SyntaxDef) -> &[LexState] {
-        self.syntax_cache
-            .as_ref()
-            .filter(|cache| &cache.syntax == syntax)
-            .map_or(&[], |cache| cache.line_ends.as_slice())
-    }
-
     fn discard_mismatched_syntax(&mut self, syntax: &SyntaxDef) {
         if self
             .syntax_cache
@@ -897,12 +887,12 @@ mod tests {
         );
         let b = b.ensure_syntax_cache(&comments, 1);
         assert!(matches!(
-            b.syntax_line_ends(&comments),
-            [LexState::BlockComment { .. }]
+            b.syntax_start_state(&comments, 1),
+            Some(LexState::BlockComment { .. })
         ));
-        assert!(b.syntax_line_ends(&plain).is_empty());
+        assert_eq!(b.syntax_start_state(&plain, 1), None);
         let b = b.ensure_syntax_cache(&plain, 1);
-        assert_eq!(b.syntax_line_ends(&plain), &[LexState::Normal]);
+        assert_eq!(b.syntax_start_state(&plain, 1), Some(LexState::Normal));
     }
 
     #[test]
