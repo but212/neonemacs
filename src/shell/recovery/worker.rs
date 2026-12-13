@@ -3,13 +3,11 @@
 use super::dir::RecoveryDir;
 use super::format::{
     MAX_RECOVERY_BODY_BYTES, RecoverySnapshot, check_body_size, encode_header, encoded_body_len,
-    recovery_file_name,
+    is_pid_recovery_file_name, recovery_file_name,
 };
 use crate::core::{BufferId, encode_doc_eol};
 use cap_std::fs::Dir;
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -151,7 +149,9 @@ fn worker_loop(dir: &RecoveryDir, pid: u32, shared: &(Mutex<QueueState>, Condvar
             BufferBackupOp::Write(snap) => {
                 let result = dir
                     .reopen_verified()
-                    .and_then(|_| write_recovery_snapshot(dir.dir(), pid, &snap))
+                    .and_then(|_| {
+                        write_recovery_snapshot(dir.dir(), pid, &snap, current_timestamp_secs())
+                    })
                     .and_then(|_| dir.reopen_verified());
                 if let Ok(mut state) = lock.lock() {
                     let key = (buffer_id, path);
@@ -190,39 +190,38 @@ fn worker_loop(dir: &RecoveryDir, pid: u32, shared: &(Mutex<QueueState>, Condvar
 #[doc(hidden)]
 pub fn write_recovery_file(dir: &Path, pid: u32, snap: &RecoverySnapshot) -> io::Result<PathBuf> {
     let directory = RecoveryDir::open(dir.to_path_buf(), false)?;
-    write_recovery_snapshot(directory.dir(), pid, snap).map(|name| dir.join(name))
+    write_recovery_snapshot(directory.dir(), pid, snap, current_timestamp_secs())
+        .map(|name| dir.join(name))
 }
 
-fn write_recovery_snapshot(dir: &Dir, pid: u32, snap: &RecoverySnapshot) -> io::Result<String> {
-    check_body_size(encoded_body_len(snap), MAX_RECOVERY_BODY_BYTES)?;
-    let ts = SystemTime::now()
+fn current_timestamp_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let header = encode_header(pid, snap, ts)?;
+        .as_secs()
+}
+
+pub(super) fn write_recovery_snapshot(
+    dir: &Dir,
+    pid: u32,
+    snap: &RecoverySnapshot,
+    timestamp_secs: u64,
+) -> io::Result<String> {
+    check_body_size(encoded_body_len(snap), MAX_RECOVERY_BODY_BYTES)?;
+    let header = encode_header(pid, snap, timestamp_secs)?;
     let name = recovery_file_name(pid, snap.buffer_id, snap.path.as_deref());
     #[cfg(unix)]
     let perms = {
         use std::os::unix::fs::PermissionsExt;
-        Some(fs::Permissions::from_mode(0o600))
+        Some(std::fs::Permissions::from_mode(0o600))
     };
     #[cfg(not(unix))]
     let perms = None;
-    persist_snapshot(dir, name.as_ref(), &header, snap, perms)?;
-    Ok(name)
-}
-
-pub(super) fn persist_snapshot(
-    dir: &Dir,
-    name: &OsStr,
-    header: &[u8],
-    snap: &RecoverySnapshot,
-    permissions: Option<fs::Permissions>,
-) -> io::Result<()> {
-    registore::persist(dir, name, permissions, None, |w| {
-        w.write_all(header)?;
+    registore::persist(dir, name.as_ref(), perms, None, |w| {
+        w.write_all(&header)?;
         encode_doc_eol(&snap.doc, snap.eol, |chunk| w.write_all(chunk))
-    })
+    })?;
+    Ok(name)
 }
 
 /// Removes `.rec` files belonging to `pid` from a validated recovery directory (`I-65`).
@@ -233,8 +232,7 @@ fn cleanup_pid_files_in(dir: &Dir, pid: u32) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let lossy = name.to_string_lossy();
-        if lossy.starts_with(&prefix) && lossy.ends_with(".rec") {
+        if is_pid_recovery_file_name(&name, &prefix) {
             let _ = dir.remove_file(name);
         }
     }
@@ -246,6 +244,7 @@ mod tests {
     use crate::core::{Doc, Eol};
     use crate::shell::recovery::dir::private_tempdir;
     use crate::shell::recovery::format::{MAX_RECOVERY_HEADER_BYTES, parse_recovery_file};
+    use std::fs;
 
     #[test]
     fn recovery_file_roundtrip_preserves_metadata_and_body() {

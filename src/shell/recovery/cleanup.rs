@@ -1,6 +1,7 @@
 //! Opaque cleanup-token codec (`I-61`) and staged snapshot deletion (`I-66`).
 
 use super::dir::{RecoveryDir, reopen_same_directory, verify_snapshot_id};
+use super::format::is_recovery_file_name;
 use crate::core::effect::RecoveryCleanup;
 use cap_fs_ext::DirExt;
 use cap_std::fs::{Dir, DirBuilder};
@@ -16,19 +17,22 @@ pub(super) struct CleanupPlan {
 
 pub(super) struct RecoverySnapshotRef {
     pub(super) name: OsString,
-    file_id: registore::FileId,
+    pub(super) file_id: registore::FileId,
 }
 
 impl CleanupPlan {
     /// Encodes the probed directory and matching snapshot identities into an opaque `I-61` token.
     pub(super) fn build_token(
         dir: &RecoveryDir,
-        snapshots: &[(registore::FileId, OsString)],
+        snapshots: &[RecoverySnapshotRef],
     ) -> RecoveryCleanup {
         let mut frames = Vec::with_capacity(1 + snapshots.len());
         frames.push(encode_cleanup_entry(dir.id(), dir.path().as_os_str()));
-        for (file_id, name) in snapshots {
-            frames.push(encode_cleanup_entry(*file_id, name.as_os_str()));
+        for snapshot in snapshots {
+            frames.push(encode_cleanup_entry(
+                snapshot.file_id,
+                snapshot.name.as_os_str(),
+            ));
         }
         RecoveryCleanup::new::<Self>(frames)
     }
@@ -134,7 +138,7 @@ fn remove_matching_snapshot(
 ) -> io::Result<()> {
     let name = snapshot.name.as_os_str();
     let path = Path::new(name);
-    if path.file_name() != Some(name) || path.extension() != Some(OsStr::new("rec")) {
+    if path.file_name() != Some(name) || !is_recovery_file_name(path) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     verify_snapshot_id(dir, path, snapshot.file_id, || {

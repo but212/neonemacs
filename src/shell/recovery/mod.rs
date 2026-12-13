@@ -15,25 +15,18 @@ pub use worker::{RecoveryWorker, write_recovery_file};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::core::effect::RecoveredFile;
     use crate::core::{BufferId, Doc, Eol};
     #[cfg(unix)]
     use cleanup::CleanupPlan;
-    use dir::{RecoveryDir, private_tempdir};
+    #[cfg(unix)]
+    use dir::RecoveryDir;
+    use dir::private_tempdir;
+    #[cfg(unix)]
     use probe::find_latest_recovery_in;
+    use probe::find_latest_recovery_with;
     use std::fs;
-    use std::path::Path;
-
-    fn find_latest_recovery_with(
-        dir: &Path,
-        path: &str,
-        self_pid: u32,
-        max_body_bytes: u64,
-        is_alive: impl Fn(u32) -> bool,
-    ) -> std::io::Result<Option<RecoveredFile>> {
-        let directory = RecoveryDir::open(dir.to_path_buf(), false)?;
-        find_latest_recovery_in(&directory, path, self_pid, max_body_bytes, is_alive)
-    }
 
     #[cfg(unix)]
     #[test]

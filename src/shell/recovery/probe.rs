@@ -1,12 +1,13 @@
 //! Orphan `.rec` snapshot discovery, PID liveness checks, and body decoding (`I-66`).
 
-use super::cleanup::CleanupPlan;
+use super::cleanup::{CleanupPlan, RecoverySnapshotRef};
 use super::dir::RecoveryDir;
-use super::format::{MAX_RECOVERY_BODY_BYTES, check_body_size, read_recovery_header};
+use super::format::{
+    MAX_RECOVERY_BODY_BYTES, check_body_size, is_recovery_file_name, read_recovery_header,
+};
 use crate::core::effect::RecoveredFile;
 use crate::core::{Doc, DocBuilder, Eol, EolStreamDecoder, FilePath};
 use crate::shell::file;
-use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -50,7 +51,7 @@ pub(super) fn find_latest_recovery_in(
         let entry = entry?;
         let name = entry.file_name();
         let name_path = Path::new(&name);
-        if name_path.extension() != Some(OsStr::new("rec"))
+        if !is_recovery_file_name(name_path)
             || !entry.file_type().is_ok_and(|kind| kind.is_file())
         {
             continue;
@@ -80,7 +81,10 @@ pub(super) fn find_latest_recovery_in(
         let Some(body_len) = file_meta.len().checked_sub(header_total_len) else {
             continue;
         };
-        snapshots.push((registore::FileId::from_metadata(&file_meta), name));
+        snapshots.push(RecoverySnapshotRef {
+            name,
+            file_id: registore::FileId::from_metadata(&file_meta),
+        });
         let replace = best
             .as_ref()
             .is_none_or(|(timestamp, ..)| meta.timestamp_secs >= *timestamp);
@@ -161,26 +165,25 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(test)]
+pub(super) fn find_latest_recovery_with(
+    dir: &Path,
+    path: &str,
+    self_pid: u32,
+    max_body_bytes: u64,
+    is_alive: impl Fn(u32) -> bool,
+) -> io::Result<Option<RecoveredFile>> {
+    let directory = RecoveryDir::open(dir.to_path_buf(), false)?;
+    find_latest_recovery_in(&directory, path, self_pid, max_body_bytes, is_alive)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::BufferId;
     use crate::shell::recovery::dir::private_tempdir;
-    use crate::shell::recovery::format::{
-        REC_MAGIC, RecoverySnapshot, encode_header, encoded_body_len, recovery_file_name,
-    };
-    use crate::shell::recovery::worker::{persist_snapshot, write_recovery_file};
+    use crate::shell::recovery::format::{REC_MAGIC, RecoverySnapshot, encoded_body_len};
+    use crate::shell::recovery::worker::{write_recovery_file, write_recovery_snapshot};
     use std::fs;
-
-    fn find_latest_recovery_with(
-        dir: &Path,
-        path: &str,
-        self_pid: u32,
-        max_body_bytes: u64,
-        is_alive: impl Fn(u32) -> bool,
-    ) -> io::Result<Option<RecoveredFile>> {
-        let directory = RecoveryDir::open(dir.to_path_buf(), false)?;
-        find_latest_recovery_in(&directory, path, self_pid, max_body_bytes, is_alive)
-    }
 
     #[test]
     fn recovery_body_rejects_eof_before_measured_length() {
@@ -232,42 +235,32 @@ mod tests {
         fs::write(dir.path().join("99-1-deadbeef.rec"), b"BAD").unwrap();
 
         // Older foreign PID with explicit timestamp 10.
-        let older_snap = RecoverySnapshot {
-            buffer_id: BufferId(2),
-            path: Some(target_path.to_owned()),
-            name: "note.txt".to_owned(),
-            doc: Doc::from_bytes(b"old"),
-            eol: Eol::Lf,
-        };
-        let older_file = dir
-            .path()
-            .join(recovery_file_name(101, BufferId(2), Some(target_path)));
-        persist_snapshot(
+        let older_name = write_recovery_snapshot(
             directory.dir(),
-            older_file.file_name().unwrap(),
-            &encode_header(101, &older_snap, 10).unwrap(),
-            &older_snap,
-            None,
+            101,
+            &RecoverySnapshot {
+                buffer_id: BufferId(2),
+                path: Some(target_path.to_owned()),
+                name: "note.txt".to_owned(),
+                doc: Doc::from_bytes(b"old"),
+                eol: Eol::Lf,
+            },
+            10,
         )
         .unwrap();
 
         // Newer foreign PID with CRLF and explicit timestamp 20.
-        let newer_snap = RecoverySnapshot {
-            buffer_id: BufferId(3),
-            path: Some(target_path.to_owned()),
-            name: "note.txt".to_owned(),
-            doc: Doc::from_bytes(b"line1\nline2"),
-            eol: Eol::Crlf,
-        };
-        let newer_file = dir
-            .path()
-            .join(recovery_file_name(102, BufferId(3), Some(target_path)));
-        persist_snapshot(
+        let newer_name = write_recovery_snapshot(
             directory.dir(),
-            newer_file.file_name().unwrap(),
-            &encode_header(102, &newer_snap, 20).unwrap(),
-            &newer_snap,
-            None,
+            102,
+            &RecoverySnapshot {
+                buffer_id: BufferId(3),
+                path: Some(target_path.to_owned()),
+                name: "note.txt".to_owned(),
+                doc: Doc::from_bytes(b"line1\nline2"),
+                eol: Eol::Crlf,
+            },
+            20,
         )
         .unwrap();
 
@@ -276,9 +269,12 @@ mod tests {
             .unwrap();
         let plan = CleanupPlan::from_token(&found.cleanup).unwrap();
         assert_eq!(plan.snapshots.len(), 2);
-        for file in [older_file, newer_file] {
-            let name = file.file_name().unwrap();
-            assert!(plan.snapshots.iter().any(|snapshot| snapshot.name == name));
+        for name in [older_name, newer_name] {
+            assert!(
+                plan.snapshots
+                    .iter()
+                    .any(|snapshot| snapshot.name == name.as_str())
+            );
         }
         assert_eq!(found.doc, Doc::from_bytes(b"line1\nline2"));
         assert_eq!(found.eol, Eol::Crlf);
@@ -384,42 +380,34 @@ mod tests {
         fs::write(dir.path().join("101-1-00.rec"), bad_hdr).unwrap();
 
         // An oversized matching body must be reported without decoding it.
-        let big_snap = RecoverySnapshot {
-            buffer_id: BufferId(2),
-            path: Some(target_path.to_owned()),
-            name: "note.txt".to_owned(),
-            doc: Doc::from_bytes(b"0123456789"),
-            eol: Eol::Lf,
-        };
-        let big_file = dir
-            .path()
-            .join(recovery_file_name(102, BufferId(2), Some(target_path)));
-        persist_snapshot(
-            directory.dir(),
-            big_file.file_name().unwrap(),
-            &encode_header(102, &big_snap, 50).unwrap(),
-            &big_snap,
-            None,
-        )
-        .unwrap();
+        let big_file = dir.path().join(
+            write_recovery_snapshot(
+                directory.dir(),
+                102,
+                &RecoverySnapshot {
+                    buffer_id: BufferId(2),
+                    path: Some(target_path.to_owned()),
+                    name: "note.txt".to_owned(),
+                    doc: Doc::from_bytes(b"0123456789"),
+                    eol: Eol::Lf,
+                },
+                50,
+            )
+            .unwrap(),
+        );
 
         // An older valid snapshot must not hide the most recent backup's error.
-        let small_snap = RecoverySnapshot {
-            buffer_id: BufferId(3),
-            path: Some(target_path.to_owned()),
-            name: "note.txt".to_owned(),
-            doc: Doc::from_bytes(b"good"),
-            eol: Eol::Lf,
-        };
-        let small_file = dir
-            .path()
-            .join(recovery_file_name(103, BufferId(3), Some(target_path)));
-        persist_snapshot(
+        let small_name = write_recovery_snapshot(
             directory.dir(),
-            small_file.file_name().unwrap(),
-            &encode_header(103, &small_snap, 10).unwrap(),
-            &small_snap,
-            None,
+            103,
+            &RecoverySnapshot {
+                buffer_id: BufferId(3),
+                path: Some(target_path.to_owned()),
+                name: "note.txt".to_owned(),
+                doc: Doc::from_bytes(b"good"),
+                eol: Eol::Lf,
+            },
+            10,
         )
         .unwrap();
 
@@ -435,7 +423,7 @@ mod tests {
                 .unwrap();
         let plan = CleanupPlan::from_token(&cleanup).unwrap();
         assert_eq!(plan.snapshots.len(), 1);
-        assert_eq!(plan.snapshots[0].name, small_file.file_name().unwrap());
+        assert_eq!(plan.snapshots[0].name, small_name.as_str());
         assert_eq!(doc, Doc::from_bytes(b"good"));
     }
 
