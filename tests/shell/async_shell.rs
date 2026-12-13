@@ -1,9 +1,7 @@
 //! C-02, C-03, I-24: Async shell task queue execution without blocking.
 
-use crate::common::bootstrap;
-use crossterm::event::{
-    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
-};
+use crate::common::{session_type, term_press};
+use crossterm::event::{KeyCode, KeyModifiers};
 use neonemacs::core::effect::Event;
 use neonemacs::core::parse_key;
 use neonemacs::core::{Code, Config, Editor, Key, ShellSpec};
@@ -36,40 +34,31 @@ fn async_shell_spawns_and_receives_output() {
     assert!(output.contains("async_test_ok"));
 }
 
-#[test]
-fn handle_interactive_dispatches_async_shell_without_blocking() {
-    let ed = Editor::new(Config::default());
-    // Type M-x shell-command RET echo hello RET
-    let mx = parse_key("M-x").unwrap();
-    let (mut ed, _) =
-        handle_interactive(ed, None, Event::Key(mx), false, &RecoveryPolicy::Disabled);
-
-    for c in "shell-command\n".chars() {
+fn send_interactive(mut ed: Editor, s: &str) -> Editor {
+    for c in s.chars() {
         let code = if c == '\n' {
             Code::Enter
         } else {
             Code::Char(c)
         };
-        let (e, _) = handle_interactive(
+        (ed, _) = handle_interactive(
             ed,
             None,
             Event::Key(Key::plain(code)),
             false,
             &RecoveryPolicy::Disabled,
         );
-        ed = e;
     }
+    ed
+}
 
-    for c in "echo non_blocking".chars() {
-        let (e, _) = handle_interactive(
-            ed,
-            None,
-            Event::Key(Key::plain(Code::Char(c))),
-            false,
-            &RecoveryPolicy::Disabled,
-        );
-        ed = e;
-    }
+#[test]
+fn handle_interactive_dispatches_async_shell_without_blocking() {
+    let ed = Editor::new(Config::default());
+    // Type M-x shell-command RET echo hello RET
+    let mx = parse_key("M-x").unwrap();
+    let (ed, _) = handle_interactive(ed, None, Event::Key(mx), false, &RecoveryPolicy::Disabled);
+    let ed = send_interactive(ed, "shell-command\necho non_blocking");
 
     // Press Enter to execute
     let (final_ed, outcome) = handle_interactive(
@@ -95,35 +84,8 @@ fn handle_interactive_dispatches_async_shell_without_blocking() {
 fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
     let ed = Editor::new(Config::default());
     let mx = parse_key("M-x").unwrap();
-    let (mut ed, _) =
-        handle_interactive(ed, None, Event::Key(mx), false, &RecoveryPolicy::Disabled);
-
-    for c in "shell-command\n".chars() {
-        let code = if c == '\n' {
-            Code::Enter
-        } else {
-            Code::Char(c)
-        };
-        let (e, _) = handle_interactive(
-            ed,
-            None,
-            Event::Key(Key::plain(code)),
-            false,
-            &RecoveryPolicy::Disabled,
-        );
-        ed = e;
-    }
-
-    for c in "echo blocked".chars() {
-        let (e, _) = handle_interactive(
-            ed,
-            None,
-            Event::Key(Key::plain(Code::Char(c))),
-            false,
-            &RecoveryPolicy::Disabled,
-        );
-        ed = e;
-    }
+    let (ed, _) = handle_interactive(ed, None, Event::Key(mx), false, &RecoveryPolicy::Disabled);
+    let ed = send_interactive(ed, "shell-command\necho blocked");
 
     // Press Enter while shell_busy is TRUE
     let (rejected_ed, outcome) = handle_interactive(
@@ -146,43 +108,32 @@ fn handle_interactive_rejects_concurrent_shell_command_when_busy() {
 fn shell_session_end_to_end_async_lifecycle_and_isearch_protection() {
     let ed = Editor::new(Config::default());
     let lua = lua::new_state().unwrap();
-    let mut session = ShellSession::start(bootstrap(ed, &lua), lua, SessionConfig::default());
-
-    let press = |code: KeyCode, modifiers: KeyModifiers| {
-        TermEvent::Key(KeyEvent {
-            code,
-            modifiers,
-            kind: KeyEventKind::Press,
-            state: KeyEventState::NONE,
-        })
-    };
+    let mut session = ShellSession::start(
+        lua::bootstrap(ed, &lua, &RecoveryPolicy::Disabled),
+        lua,
+        SessionConfig::default(),
+    );
 
     // Type buffer content, then launch `M-x shell-command RET echo session_async_ok RET`
-    for c in "hello world".chars() {
-        session.handle_event(&press(KeyCode::Char(c), KeyModifiers::NONE));
-    }
-    session.handle_event(&press(KeyCode::Char('x'), KeyModifiers::ALT));
-    for c in "shell-command".chars() {
-        session.handle_event(&press(KeyCode::Char(c), KeyModifiers::NONE));
-    }
-    session.handle_event(&press(KeyCode::Enter, KeyModifiers::NONE));
-    for c in "echo session_async_ok".chars() {
-        session.handle_event(&press(KeyCode::Char(c), KeyModifiers::NONE));
-    }
-    session.handle_event(&press(KeyCode::Enter, KeyModifiers::NONE));
+    session_type(&mut session, "hello world");
+    session.handle_event(&term_press(KeyCode::Char('x'), KeyModifiers::ALT));
+    session_type(&mut session, "shell-command");
+    session.handle_event(&term_press(KeyCode::Enter, KeyModifiers::NONE));
+    session_type(&mut session, "echo session_async_ok");
+    session.handle_event(&term_press(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(session.ed.message(), "[Running...]");
 
     // Move to beginning of buffer (`C-a`) and start I-search (`C-s`) while shell is running;
     // tick must not overwrite I-search echo even if the background command completes mid-search.
-    session.handle_event(&press(KeyCode::Char('a'), KeyModifiers::CONTROL));
-    session.handle_event(&press(KeyCode::Char('s'), KeyModifiers::CONTROL));
-    session.handle_event(&press(KeyCode::Char('w'), KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    session.handle_event(&term_press(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    session.handle_event(&term_press(KeyCode::Char('w'), KeyModifiers::NONE));
     assert_eq!(session.ed.message(), "I-search: w");
     session.tick();
     assert_eq!(session.ed.message(), "I-search: w");
 
     // Exit I-search with Enter -> back to Normal mode
-    session.handle_event(&press(KeyCode::Enter, KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Enter, KeyModifiers::NONE));
 
     // Poll tick until background command completes
     let deadline = Instant::now() + Duration::from_secs(5);

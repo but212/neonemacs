@@ -5,7 +5,7 @@
 use crate::config::Config;
 use crate::effect::{Effects, Event};
 use crate::eol::Eol;
-use crate::file::{Backing, DiskState, FilePath};
+use crate::file::{Backing, DiskCheckpoint, DiskState, FilePath};
 use crate::keymap::{Code, Key, parse_key};
 use crate::{BufferId, Doc, Editor, SyntaxDef, dispatch, doc_range_bytes, encode_doc_eol, step};
 use alloc::borrow::ToOwned;
@@ -135,4 +135,13 @@ pub fn dummy_syntax(name: &str, ext: &str) -> SyntaxDef {
         Vec::new(),
         false,
     )
+}
+
+/// Builds a [`DiskCheckpoint`] with zero mtime and `size` bytes.
+#[must_use]
+pub fn checkpoint(size: u64) -> DiskCheckpoint {
+    DiskCheckpoint {
+        mtime: core::time::Duration::ZERO,
+        size,
+    }
 }

@@ -329,16 +329,24 @@ mod tests {
         }
     }
 
-    fn with_jamo() -> Editor {
-        use crate::keymap::AliasTarget;
-        let to = |s| AliasTarget::parse(s).unwrap();
-        Editor::default().with_key_aliases(|a| a.alias('ㅜ', to("n")).alias('ㅂ', to("q")))
+    fn no_wrap_editor() -> Editor {
+        Editor::new(
+            Config::default()
+                .set(Setting::IsearchWrap, Value::Bool(false))
+                .unwrap(),
+        )
     }
 
     #[test]
     fn query_replace_folds_answers_and_esc_stops() {
+        use crate::keymap::AliasTarget;
+
+        let jamo = Editor::default().with_key_aliases(|a| {
+            a.alias('ㅜ', AliasTarget::parse("n").unwrap())
+                .alias('ㅂ', AliasTarget::parse("q").unwrap())
+        });
         for stop in ["ESC", "ㅂ", "Q"] {
-            let ed = typ(with_jamo(), "foo foo");
+            let ed = typ(jamo.clone(), "foo foo");
             let ed = keys(ed, "C-a");
             let ed = query_replace(ed, "foo", "qux", MatchKind::Literal);
             let ed = if stop == "ESC" {
@@ -351,7 +359,7 @@ mod tests {
             assert_eq!(ed.mode(), &Mode::normal(), "{stop}");
             assert_eq!(ed.message(), "Replaced 1 occurrence(s)", "{stop}");
         }
-        let ed = typ(with_jamo(), "foo foo");
+        let ed = typ(jamo, "foo foo");
         let ed = keys(ed, "C-a");
         let ed = query_replace(ed, "foo", "qux", MatchKind::Literal);
         let ed = typ(ed, "Y");
@@ -411,11 +419,7 @@ mod tests {
 
     #[test]
     fn isearch_wrap_off_fails_at_the_end_instead_of_wrapping() {
-        let ed = Editor::new(
-            Config::default()
-                .set(Setting::IsearchWrap, Value::Bool(false))
-                .unwrap(),
-        );
+        let ed = no_wrap_editor();
         let ed = typ(ed, "abc abd");
         let ed = keys(ed, "C-a C-s");
         let ed = typ(ed, "c");
@@ -616,11 +620,7 @@ mod tests {
 
     #[test]
     fn isearch_failed_backward_repeat_keeps_forward_zero_width_progress() {
-        let ed = Editor::new(
-            Config::default()
-                .set(Setting::IsearchWrap, Value::Bool(false))
-                .unwrap(),
-        );
+        let ed = no_wrap_editor();
         let ed = typ(ed, "a\nb").move_point(0);
         let ed = typ(start_isearch(ed, Direction::Forward, MatchKind::Regex), "^");
         assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found() == Some((0, 0))));
@@ -637,11 +637,7 @@ mod tests {
 
     #[test]
     fn isearch_zero_width_at_eof_stays_failed_when_wrap_is_off() {
-        let ed = Editor::new(
-            Config::default()
-                .set(Setting::IsearchWrap, Value::Bool(false))
-                .unwrap(),
-        );
+        let ed = no_wrap_editor();
         let ed = keys(typ(ed, "abc"), "C-a");
         let ed = typ(start_isearch(ed, Direction::Forward, MatchKind::Regex), "$");
         assert!(matches!(ed.mode(), Mode::Isearch(s) if s.found() == Some((3, 3))));

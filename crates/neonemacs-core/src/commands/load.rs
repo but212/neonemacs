@@ -226,15 +226,6 @@ mod tests {
         )
     }
 
-    /// An editor whose `max-file-size` is 4 bytes.
-    fn small_limit() -> Editor {
-        Editor::new(
-            Config::default()
-                .set(Setting::MaxFileSize, Value::Int(4))
-                .unwrap(),
-        )
-    }
-
     #[test]
     fn opening_a_missing_path_uses_the_default_eol_and_records_absence() {
         let ed = Editor::new(
@@ -388,7 +379,11 @@ mod tests {
 
     #[test]
     fn oversized_open_creates_no_buffer() {
-        let ed = small_limit();
+        let ed = Editor::new(
+            Config::default()
+                .set(Setting::MaxFileSize, Value::Int(4))
+                .unwrap(),
+        );
         let count = ed.buffers().iter().count();
         let read = ReadOutcome::TooLarge {
             len: 10,
@@ -406,8 +401,16 @@ mod tests {
 
     #[test]
     fn oversized_revert_keeps_buffer_and_wal() {
-        let ed =
-            file_buffer(small_limit(), b"ab", Eol::Lf).with_current_buffer(Buffer::mark_modified);
+        let ed = file_buffer(
+            Editor::new(
+                Config::default()
+                    .set(Setting::MaxFileSize, Value::Int(4))
+                    .unwrap(),
+            ),
+            b"ab",
+            Eol::Lf,
+        )
+        .with_current_buffer(Buffer::mark_modified);
         let id = ed.window().buffer;
         let read = ReadOutcome::TooLarge {
             len: 10,

@@ -7,10 +7,11 @@ use neonemacs::core::render::scroll_with_areas;
 use neonemacs::core::{
     Backing, Config, Doc, Edit, Editor, Eol, EolStreamDecoder, Setting, Value, Window, switch_to,
 };
-use neonemacs::shell::lua::new_state;
+use neonemacs::shell::RecoveryPolicy;
+use neonemacs::shell::lua::{self, new_state};
 use neonemacs::shell::render::render_windows_into;
 
-use crate::common::{bootstrap, handle};
+use crate::common::handle;
 
 #[test]
 fn editor_apply_must_not_deep_clone_entire_buffer() {
@@ -91,7 +92,7 @@ fn large_file_nth_line_start_and_line_navigation_latency() {
 #[test]
 fn lua_comment_dwim_100_lines_on_32mb_buffer_is_fast() {
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = lua::bootstrap(Editor::new(Config::default()), &lua, &RecoveryPolicy::Disabled);
 
     // Create 32MB buffer with ~100 lines at start
     let mut data = Vec::with_capacity(32 * 1024 * 1024);

@@ -146,10 +146,6 @@ mod tests {
     use crate::shell::xdg_path;
     use std::ffi::OsStr;
 
-    fn read_init(xdg: Option<&OsStr>, home: Option<&Path>) -> InitSource {
-        read_init_path(xdg_path(xdg, home, &[".config"], "init.lua").as_deref())
-    }
-
     fn loaded(src: &str) -> Result<(Editor, Lua), ConfigureError> {
         configure(
             Path::new(""),
@@ -161,33 +157,36 @@ mod tests {
     #[test]
     fn only_a_missing_file_is_absent() {
         // I-55
-        assert_eq!(read_init(None, None), InitSource::Absent);
+        let read_init = |xdg: Option<&OsStr>| {
+            read_init_path(xdg_path(xdg, None, &[".config"], "init.lua").as_deref())
+        };
+        assert_eq!(read_init(None), InitSource::Absent);
 
         let dir = tempfile::tempdir().unwrap();
         let xdg = Some(dir.path().as_os_str());
-        assert_eq!(read_init(xdg, None), InitSource::Absent);
+        assert_eq!(read_init(xdg), InitSource::Absent);
 
         let config_dir = dir.path().join("neonemacs");
         fs::create_dir_all(&config_dir).unwrap();
         let init_file = config_dir.join("init.lua");
-        assert_eq!(read_init(xdg, None), InitSource::Absent);
+        assert_eq!(read_init(xdg), InitSource::Absent);
 
         fs::write(&init_file, "set(\"fill-column\", 85)").unwrap();
         assert_eq!(
-            read_init(xdg, None),
+            read_init(xdg),
             InitSource::Loaded("set(\"fill-column\", 85)".to_owned())
         );
 
         // CP949 bytes of a Korean comment.
         fs::write(&init_file, b"-- \xc7\xd1\xb1\xdb\n").unwrap();
-        let InitSource::Unreadable { reason } = read_init(xdg, None) else {
+        let InitSource::Unreadable { reason } = read_init(xdg) else {
             panic!("non-UTF-8 bytes must be unreadable");
         };
         assert!(reason.ends_with("is not valid UTF-8"), "{reason}");
 
         fs::remove_file(&init_file).unwrap();
         fs::create_dir(&init_file).unwrap();
-        let InitSource::Unreadable { reason } = read_init(xdg, None) else {
+        let InitSource::Unreadable { reason } = read_init(xdg) else {
             panic!("a directory must be unreadable");
         };
         assert!(reason.starts_with("cannot read "), "{reason}");

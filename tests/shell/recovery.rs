@@ -1,7 +1,5 @@
-use crate::common::{bootstrap, private_tempdir};
-use crossterm::event::{
-    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
-};
+use crate::common::{private_tempdir, session_type, term_press};
+use crossterm::event::{KeyCode, KeyModifiers};
 use neonemacs::core::{
     Backing, BufferId, Config, Doc, Editor, Eol, FilePath, Mode, Setting, Value,
 };
@@ -17,15 +15,6 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn press(code: KeyCode, modifiers: KeyModifiers) -> TermEvent {
-    TermEvent::Key(KeyEvent {
-        code,
-        modifiers,
-        kind: KeyEventKind::Press,
-        state: KeyEventState::NONE,
-    })
-}
-
 fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -39,7 +28,11 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
 
 fn make_file_session(file_path: &Path, rec_dir: &Path) -> (ShellSession, BufferId) {
     let lua = lua::new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = lua::bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let fp = FilePath::resolve("", file_path.to_str().unwrap());
     let disk = disk_state(file_path);
     let ed = ed.with_current_buffer(|b| {
@@ -67,7 +60,7 @@ fn idle_backup_writes_rec_and_removes_on_save_and_kill() {
     fs::write(&target_file, b"init").unwrap();
 
     let (mut session, id) = make_file_session(&target_file, &rec_dir);
-    session.handle_event(&press(KeyCode::Char('X'), KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Char('X'), KeyModifiers::NONE));
     assert!(session.ed.buffer_by_id(id).modified());
 
     thread::sleep(Duration::from_millis(30));
@@ -92,8 +85,8 @@ fn idle_backup_writes_rec_and_removes_on_save_and_kill() {
     assert_eq!(body, b"Xinit");
 
     // I-65: saving (C-x C-s) clears modified and removes .rec file
-    session.handle_event(&press(KeyCode::Char('x'), KeyModifiers::CONTROL));
-    session.handle_event(&press(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    session.handle_event(&term_press(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    session.handle_event(&term_press(KeyCode::Char('s'), KeyModifiers::CONTROL));
     assert!(!session.ed.buffer_by_id(id).modified());
     assert!(
         wait_until(Duration::from_secs(2), || !expected_rec.exists()),
@@ -101,16 +94,16 @@ fn idle_backup_writes_rec_and_removes_on_save_and_kill() {
     );
 
     // Edit again -> idle backup -> kill-buffer removes .rec file
-    session.handle_event(&press(KeyCode::Char('Y'), KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Char('Y'), KeyModifiers::NONE));
     thread::sleep(Duration::from_millis(30));
     session.tick();
     assert!(wait_until(Duration::from_secs(2), || expected_rec.exists()));
 
     // C-x k RET y (kill modified buffer)
-    session.handle_event(&press(KeyCode::Char('x'), KeyModifiers::CONTROL));
-    session.handle_event(&press(KeyCode::Char('k'), KeyModifiers::NONE));
-    session.handle_event(&press(KeyCode::Enter, KeyModifiers::NONE));
-    session.handle_event(&press(KeyCode::Char('y'), KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    session.handle_event(&term_press(KeyCode::Char('k'), KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Enter, KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(
         wait_until(Duration::from_secs(2), || !expected_rec.exists()),
         "killing buffer should remove .rec file"
@@ -171,7 +164,11 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
     assert!(rec_a1.exists() && rec_a2.exists() && rec_b.exists());
 
     let lua = lua::new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = lua::bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let ed = open_files(
         ed,
         Some(&lua),
@@ -192,13 +189,13 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
 
     let mut session = ShellSession::start(ed, lua, SessionConfig::default());
     // Confirm first file: restores crash_a.txt, deletes both .rec files for it, and advances to crash_b.txt.
-    session.handle_event(&press(KeyCode::Char('y'), KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(!rec_a1.exists() && !rec_a2.exists());
     assert!(matches!(session.ed.mode(), Mode::Confirm { .. }));
     assert!(session.ed.message().contains("crash_b.txt"));
 
     // Decline second file: keeps on-disk-b, deletes rec_b, and returns to Normal mode.
-    session.handle_event(&press(KeyCode::Char('n'), KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Char('n'), KeyModifiers::NONE));
     assert!(!rec_b.exists());
     assert_eq!(fs::read_dir(rec_dir).unwrap().count(), 0);
     assert!(matches!(session.ed.mode(), Mode::Normal { .. }));
@@ -241,7 +238,7 @@ fn recovery_confirmation_keeps_snapshot_in_replaced_directory_and_reports_it() {
     let original = write_recovery_file(rec_dir.path(), 0, &snap).unwrap();
     let lua = lua::new_state().unwrap();
     let ed = open_files(
-        bootstrap(Editor::default(), &lua),
+        lua::bootstrap(Editor::default(), &lua, &RecoveryPolicy::Disabled),
         Some(&lua),
         &[FileArg {
             path: target,
@@ -259,7 +256,7 @@ fn recovery_confirmation_keeps_snapshot_in_replaced_directory_and_reports_it() {
     fs::rename(replacement_dir.path(), rec_dir.path()).unwrap();
 
     let mut session = ShellSession::start(ed, lua, SessionConfig::default());
-    session.handle_event(&press(KeyCode::Char('y'), KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Char('y'), KeyModifiers::NONE));
     assert_eq!(
         *session.ed.buffer().text(),
         Doc::from_bytes(b"original backup")
@@ -279,7 +276,11 @@ fn idle_backup_skips_scratch_buffer_without_path() {
     let state_dir = tempfile::tempdir().unwrap();
     let rec_dir = state_dir.path().join("recovery");
     let lua = lua::new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = lua::bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let scratch_id = ed.buffer().id();
     assert!(ed.buffer_by_id(scratch_id).file_path().is_none());
 
@@ -291,7 +292,7 @@ fn idle_backup_skips_scratch_buffer_without_path() {
             idle_backup_delay: Duration::from_millis(15),
         },
     );
-    session.handle_event(&press(KeyCode::Char('S'), KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Char('S'), KeyModifiers::NONE));
     assert!(session.ed.buffer_by_id(scratch_id).modified());
 
     thread::sleep(Duration::from_millis(30));
@@ -329,7 +330,7 @@ fn interactive_find_file_probes_session_recovery_dir_and_disabled_never_probes()
     let config = Config::default()
         .set(Setting::MaxFileSize, Value::Int(7))
         .unwrap();
-    let ed = bootstrap(Editor::new(config), &lua);
+    let ed = lua::bootstrap(Editor::new(config), &lua, &RecoveryPolicy::Disabled);
     let mut session = ShellSession::start(
         ed,
         lua,
@@ -338,12 +339,10 @@ fn interactive_find_file_probes_session_recovery_dir_and_disabled_never_probes()
             ..SessionConfig::default()
         },
     );
-    session.handle_event(&press(KeyCode::Char('x'), KeyModifiers::CONTROL));
-    session.handle_event(&press(KeyCode::Char('f'), KeyModifiers::CONTROL));
-    for c in target_str.chars() {
-        session.handle_event(&press(KeyCode::Char(c), KeyModifiers::NONE));
-    }
-    session.handle_event(&press(KeyCode::Enter, KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    session.handle_event(&term_press(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    session_type(&mut session, target_str);
+    session.handle_event(&term_press(KeyCode::Enter, KeyModifiers::NONE));
 
     assert!(
         matches!(session.ed.mode(), Mode::Confirm { .. }),
@@ -352,7 +351,7 @@ fn interactive_find_file_probes_session_recovery_dir_and_disabled_never_probes()
         session.ed.message()
     );
     assert!(session.ed.message().contains("Recover note.txt"));
-    session.handle_event(&press(KeyCode::Char('y'), KeyModifiers::NONE));
+    session.handle_event(&term_press(KeyCode::Char('y'), KeyModifiers::NONE));
     assert_eq!(
         *session.ed.buffer().text(),
         Doc::from_bytes(b"from-isolated-rec")
@@ -360,14 +359,16 @@ fn interactive_find_file_probes_session_recovery_dir_and_disabled_never_probes()
 
     // 2. Session with None disables recovery probing.
     let lua2 = lua::new_state().unwrap();
-    let ed2 = bootstrap(Editor::new(Config::default()), &lua2);
+    let ed2 = lua::bootstrap(
+        Editor::new(Config::default()),
+        &lua2,
+        &RecoveryPolicy::Disabled,
+    );
     let mut disabled = ShellSession::start(ed2, lua2, SessionConfig::default());
-    disabled.handle_event(&press(KeyCode::Char('x'), KeyModifiers::CONTROL));
-    disabled.handle_event(&press(KeyCode::Char('f'), KeyModifiers::CONTROL));
-    for c in target_str.chars() {
-        disabled.handle_event(&press(KeyCode::Char(c), KeyModifiers::NONE));
-    }
-    disabled.handle_event(&press(KeyCode::Enter, KeyModifiers::NONE));
+    disabled.handle_event(&term_press(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    disabled.handle_event(&term_press(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    session_type(&mut disabled, target_str);
+    disabled.handle_event(&term_press(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(disabled.ed.mode(), Mode::Normal { .. }));
     assert_eq!(*disabled.ed.buffer().text(), Doc::from_bytes(b"on-disk"));
 }

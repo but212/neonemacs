@@ -373,7 +373,8 @@ mod tests {
     use alloc::borrow::ToOwned;
     use alloc::vec;
 
-    fn demo_editor() -> Editor {
+    #[test]
+    fn text_builtins_edit_text_and_preserve_pending_effects() {
         let syntax = SyntaxDef::new(
             "demo",
             vec!["demo".to_owned()],
@@ -383,14 +384,9 @@ mod tests {
             vec![],
             false,
         );
-        Editor::default()
+        let base = Editor::default()
             .with_syntax_registry(|reg| reg.register(syntax))
-            .with_current_buffer(|b| b.set_name("sample.demo"))
-    }
-
-    #[test]
-    fn text_builtins_edit_text_and_preserve_pending_effects() {
-        let base = demo_editor();
+            .with_current_buffer(|b| b.set_name("sample.demo"));
         let pending = [
             Effect::ReloadInit,
             Effect::RunLua {
@@ -460,7 +456,18 @@ mod tests {
 
     #[test]
     fn comment_checks_growth_before_publishing_and_always_allows_uncomment() {
-        let ed = demo_editor()
+        let syntax = SyntaxDef::new(
+            "demo",
+            vec!["demo".to_owned()],
+            vec![],
+            Some("//".to_owned()),
+            vec![],
+            vec![],
+            false,
+        );
+        let ed = Editor::default()
+            .with_syntax_registry(|reg| reg.register(syntax))
+            .with_current_buffer(|b| b.set_name("sample.demo"))
             .insert_at(0, b"a\nb")
             .with_current_buffer(|b| b.set_mark(Some(0)))
             .move_point(3)

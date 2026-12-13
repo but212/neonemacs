@@ -238,6 +238,7 @@ mod tests {
     use alloc::vec;
 
     use super::*;
+    use alloc::format;
     use crate::dispatch::run_named;
     use crate::editor::{KillRing, Mode};
     use crate::file::Backing;
@@ -315,16 +316,7 @@ mod tests {
         assert_eq!(ed.window().point, 8);
     }
 
-    fn numbered(n: usize) -> String {
-        use core::fmt::Write;
-        let mut s = String::new();
-        for i in 0..n {
-            writeln!(s, "l{i}").unwrap();
-        }
-        s
-    }
-
-    /// Byte offset of line `i` in `numbered`: three bytes per line below 10, four from 10.
+    /// Byte offset of line `i` in `l0\nl1\n...`: three bytes per line below 10, four from 10.
     fn ls(i: usize) -> usize {
         if i < 10 { 3 * i } else { 30 + 4 * (i - 10) }
     }
@@ -340,7 +332,8 @@ mod tests {
 
     #[test]
     fn recenter_is_safe_before_first_render() {
-        let ed = typ(Editor::default(), &numbered(5));
+        let text_5: String = (0..5).map(|i| format!("l{i}\n")).collect();
+        let ed = typ(Editor::default(), &text_5);
         assert_eq!(ed.window().height, 0);
         let ed = builtin(ed, "recenter");
         // With no known height the point's own line becomes the top.
@@ -353,8 +346,8 @@ mod tests {
 
     #[test]
     fn recenter_puts_point_line_on_middle_row_and_clamps_to_start() {
-        let base =
-            typ(Editor::default(), &numbered(30)).with_window(|w| Window { height: 10, ..w });
+        let text_30: String = (0..30).map(|i| format!("l{i}\n")).collect();
+        let base = typ(Editor::default(), &text_30).with_window(|w| Window { height: 10, ..w });
         let ed = base.clone().with_window(|w| Window {
             point: ls(20),
             top: 0,

@@ -944,6 +944,24 @@ mod tests {
     use super::*;
     use alloc::borrow::ToOwned;
 
+    fn syntax_with(
+        name: &str,
+        ext: &str,
+        line_comment: Option<&str>,
+        keywords: &[&str],
+        types: &[&str],
+    ) -> SyntaxDef {
+        SyntaxDef::new(
+            name,
+            vec![ext.to_string()],
+            Vec::new(),
+            line_comment.map(str::to_string),
+            keywords.iter().map(|s| (*s).to_string()).collect(),
+            types.iter().map(|s| (*s).to_string()).collect(),
+            false,
+        )
+    }
+
     /// The language name that `name` (a file or buffer name) resolves to (I-49).
     fn lang<'a>(reg: &'a SyntaxRegistry, name: &str) -> Option<&'a str> {
         reg.find_by_filename(name).map(SyntaxDef::name)
@@ -951,14 +969,12 @@ mod tests {
 
     #[test]
     fn registry_detect_lang() {
-        let reg = SyntaxRegistry::new().register(SyntaxDef::new(
+        let reg = SyntaxRegistry::new().register(syntax_with(
             "rust",
-            vec!["rs".to_string()],
-            Vec::new(),
-            Some("//".to_string()),
-            vec!["fn".to_string(), "let".to_string()],
-            Vec::new(),
-            false,
+            "rs",
+            Some("//"),
+            &["fn", "let"],
+            &[],
         ));
         assert_eq!(lang(&reg, "main.rs"), Some("rust"));
         assert_eq!(lang(&reg, "src/lib.rs"), Some("rust"));
@@ -993,15 +1009,7 @@ mod tests {
             Vec::new(),
             false,
         );
-        let def_c = SyntaxDef::new(
-            "c",
-            vec!["c".to_string()],
-            Vec::new(),
-            Some("//".to_string()),
-            Vec::new(),
-            Vec::new(),
-            false,
-        );
+        let def_c = syntax_with("c", "c", Some("//"), &[], &[]);
         let reg = SyntaxRegistry::new().register(def_c).register(def_special);
         assert_eq!(lang(&reg, "config.c"), Some("special"));
         assert_eq!(lang(&reg, "src/config.c"), Some("special"));
@@ -1010,15 +1018,7 @@ mod tests {
 
     #[test]
     fn tokenize_keywords_and_types() {
-        let def = SyntaxDef::new(
-            "rust",
-            vec!["rs".to_string()],
-            Vec::new(),
-            Some("//".to_string()),
-            vec!["let".to_string(), "mut".to_string()],
-            vec!["i32".to_string(), "String".to_string()],
-            false,
-        );
+        let def = syntax_with("rust", "rs", Some("//"), &["let", "mut"], &["i32", "String"]);
         let line = "let mut x: i32 = 42;";
         let tokens = highlight_line(Some(&def), &Doc::from_bytes(line.as_bytes()), 0..line.len());
         // "let" -> Keyword
@@ -1061,15 +1061,7 @@ mod tests {
 
     #[test]
     fn registry_highlight_custom_lang() {
-        let def = SyntaxDef::new(
-            "custom",
-            vec!["xyz".to_string()],
-            Vec::new(),
-            Some("#".to_string()),
-            vec!["hello".to_string(), "world".to_string()],
-            Vec::new(),
-            false,
-        );
+        let def = syntax_with("custom", "xyz", Some("#"), &["hello", "world"], &[]);
         let reg = SyntaxRegistry::new().register(def);
         let syntax = reg.find_by_filename("x.xyz");
         let line = "hello 123; # comment";
@@ -1106,15 +1098,7 @@ mod tests {
 
     #[test]
     fn tokenize_string_and_number() {
-        let def = SyntaxDef::new(
-            "rust",
-            vec!["rs".to_string()],
-            Vec::new(),
-            Some("//".to_string()),
-            Vec::new(),
-            Vec::new(),
-            false,
-        );
+        let def = syntax_with("rust", "rs", Some("//"), &[], &[]);
         let line = "let s = \"hello 123\"; let n = 42;";
         let tokens = highlight_line(Some(&def), &Doc::from_bytes(line.as_bytes()), 0..line.len());
         let str_start = line.find('"').unwrap();
@@ -1159,15 +1143,7 @@ mod tests {
 
     #[test]
     fn preview_stops_at_the_scan_limit_unless_it_is_the_line_end() {
-        let def = SyntaxDef::new(
-            "preview-limit",
-            vec!["test".into()],
-            vec![],
-            None,
-            vec!["let".into()],
-            vec![],
-            false,
-        );
+        let def = syntax_with("preview-limit", "test", None, &["let"], &[]);
         let text = Doc::from_bytes(b"let example");
         let end = text.total_bytes();
         assert_eq!(def.highlight_preview_end(&text, 4, 4, end), None);
@@ -1179,18 +1155,10 @@ mod tests {
     fn preview_finishes_a_word_from_either_dictionary() {
         let text = Doc::from_bytes(b"LongWord rest");
         for (keywords, types) in [
-            (vec!["let".into()], vec!["LongWord".into()]),
-            (vec!["LongWord".into()], vec!["let".into()]),
+            (&["let"][..], &["LongWord"][..]),
+            (&["LongWord"][..], &["let"][..]),
         ] {
-            let def = SyntaxDef::new(
-                "test",
-                vec!["test".into()],
-                vec![],
-                None,
-                keywords,
-                types,
-                false,
-            );
+            let def = syntax_with("test", "test", None, keywords, types);
             assert_eq!(
                 def.highlight_preview_end(&text, 2, 10, text.total_bytes()),
                 Some(8)
@@ -1203,16 +1171,8 @@ mod tests {
         let mut line = [b' '; 512];
         line[..3].copy_from_slice(b"let");
         let doc = Doc::from_bytes(&line);
-        let syntax = |line_comment| {
-            SyntaxDef::new(
-                "demo",
-                vec!["demo".into()],
-                vec![],
-                line_comment,
-                vec!["let".into()],
-                vec![],
-                false,
-            )
+        let syntax = |line_comment: Option<String>| {
+            syntax_with("demo", "demo", line_comment.as_deref(), &["let"], &[])
         };
         for len in [line.len(), line.len() + 1] {
             let long = "#".repeat(len);

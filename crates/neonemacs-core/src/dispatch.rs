@@ -152,18 +152,13 @@ mod tests {
         ed.confirm(Confirm::KillModified(id), "Kill? (y or n)")
     }
 
-    fn to(s: &str) -> AliasTarget {
-        AliasTarget::parse(s).unwrap()
-    }
-
-    fn jamo() -> Editor {
-        asking().with_key_aliases(|a| a.alias('ㅛ', to("y")).alias('ㅜ', to("n")))
-    }
-
     fn hangul() -> Editor {
         Editor::default()
             .with_keymap(|k| k.bind_str("C-x b", "switch-to-buffer").unwrap())
-            .with_key_aliases(|a| a.alias('ㅠ', to("b")).alias('ㅌ', to("x")))
+            .with_key_aliases(|a| {
+                a.alias('ㅠ', AliasTarget::parse("b").unwrap())
+                    .alias('ㅌ', AliasTarget::parse("x").unwrap())
+            })
     }
 
     #[test]
@@ -193,9 +188,13 @@ mod tests {
 
     #[test]
     fn answer_uses_aliases_and_core_has_none_by_default() {
-        let ed = press(jamo(), Key::plain(Code::Char('ㅛ')));
+        let jamo = asking().with_key_aliases(|a| {
+            a.alias('ㅛ', AliasTarget::parse("y").unwrap())
+                .alias('ㅜ', AliasTarget::parse("n").unwrap())
+        });
+        let ed = press(jamo.clone(), Key::plain(Code::Char('ㅛ')));
         assert_eq!(text(&ed), "", "aliased ㅛ confirms");
-        let ed = press(jamo(), Key::plain(Code::Char('ㅜ')));
+        let ed = press(jamo, Key::plain(Code::Char('ㅜ')));
         assert_eq!(text(&ed), "x", "aliased ㅜ cancels");
         assert_eq!(ed.message(), "Quit");
         let ed = press(asking(), Key::plain(Code::Char('ㅛ')));
@@ -207,18 +206,18 @@ mod tests {
 
     #[test]
     fn alias_matches_the_uppercase_form() {
-        let ed = asking().with_key_aliases(|a| a.alias('н', to("y")));
+        let ed = asking().with_key_aliases(|a| a.alias('н', AliasTarget::parse("y").unwrap()));
         let ed = press(ed, Key::plain(Code::Char('Н')));
         assert_eq!(text(&ed), "", "Н confirms through the н alias");
     }
 
     #[test]
     fn alias_to_an_uppercase_target_still_answers() {
-        let ed = asking().with_key_aliases(|a| a.alias('ㅛ', to("Y")));
+        let ed = asking().with_key_aliases(|a| a.alias('ㅛ', AliasTarget::parse("Y").unwrap()));
         let ed = press(ed, Key::plain(Code::Char('ㅛ')));
         assert_eq!(text(&ed), "", "the answer folds to y");
 
-        let ed = asking().with_key_aliases(|a| a.alias('ㅃ', to("Q")));
+        let ed = asking().with_key_aliases(|a| a.alias('ㅃ', AliasTarget::parse("Q").unwrap()));
         let ed = press(ed, Key::plain(Code::Char('ㅃ')));
         assert_eq!(
             ed.message(),
@@ -229,7 +228,7 @@ mod tests {
 
     #[test]
     fn alias_does_not_change_self_insert() {
-        let ed = Editor::default().with_key_aliases(|a| a.alias('ㅛ', to("y")));
+        let ed = Editor::default().with_key_aliases(|a| a.alias('ㅛ', AliasTarget::parse("y").unwrap()));
         assert_eq!(text(&typ(ed, "ㅛ")), "ㅛ", "I-48");
     }
 
@@ -257,7 +256,7 @@ mod tests {
 
         let ed = hangul()
             .with_keymap(|km| km.bind_str("C-M-g", "execute-extended-command").unwrap())
-            .with_key_aliases(|a| a.alias('ㅎ', to("g")));
+            .with_key_aliases(|a| a.alias('ㅎ', AliasTarget::parse("g").unwrap()));
         let ed = press(press(ed, Key::plain(Code::Esc)), Key::ctrl('ㅎ'));
         assert!(matches!(ed.mode(), Mode::Prompt(_)), "Esc C-ㅎ ran C-M-g");
     }
@@ -292,7 +291,7 @@ mod tests {
             Key::plain(Code::Char('ㅊ')),
         );
         assert_eq!(ed.message(), "C-x ㅊ is undefined");
-        let ed = hangul().with_key_aliases(|a| a.alias('ㅊ', to("c")));
+        let ed = hangul().with_key_aliases(|a| a.alias('ㅊ', AliasTarget::parse("c").unwrap()));
         let ed = press(press(ed, Key::ctrl('x')), Key::plain(Code::Char('ㅊ')));
         assert_eq!(ed.message(), "C-x ㅊ is undefined", "target unbound too");
     }

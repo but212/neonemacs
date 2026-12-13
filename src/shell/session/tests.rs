@@ -32,17 +32,13 @@ fn make_session() -> ShellSession {
     )
 }
 
-fn key_event(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> TermEvent {
+fn press(code: KeyCode, modifiers: KeyModifiers) -> TermEvent {
     TermEvent::Key(KeyEvent {
         code,
         modifiers,
-        kind,
+        kind: KeyEventKind::Press,
         state: KeyEventState::NONE,
     })
-}
-
-fn press(code: KeyCode, modifiers: KeyModifiers) -> TermEvent {
-    key_event(code, modifiers, KeyEventKind::Press)
 }
 
 #[test]
@@ -50,12 +46,18 @@ fn hostile_event_filtering_ignores_release_repeat_mouse_resize_and_unmapped_keys
     let mut session = make_session();
 
     let ignored_events = [
-        key_event(
-            KeyCode::Char('a'),
-            KeyModifiers::NONE,
-            KeyEventKind::Release,
-        ),
-        key_event(KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Repeat),
+        TermEvent::Key(KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+        }),
+        TermEvent::Key(KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Repeat,
+            state: KeyEventState::NONE,
+        }),
         press(KeyCode::F(12), KeyModifiers::NONE),
         press(KeyCode::CapsLock, KeyModifiers::NONE),
         TermEvent::Resize(120, 40),

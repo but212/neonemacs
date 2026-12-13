@@ -1,26 +1,22 @@
 #![allow(dead_code)]
 
+use crossterm::event::{
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
+};
 use mlua::Lua;
 use neonemacs::core::effect::Event;
 use neonemacs::core::{Code, Editor, Key, doc_range_bytes, parse_key, step};
+use neonemacs::shell::session::ShellSession;
 use neonemacs::shell::{RecoveryPolicy, perform_all};
-
-pub fn bootstrap(ed: Editor, lua: &Lua) -> Editor {
-    neonemacs::shell::lua::bootstrap(ed, lua, &RecoveryPolicy::Disabled)
-}
 
 pub fn handle(ed: Editor, lua: Option<&Lua>, event: Event) -> Editor {
     let (ed, effects) = step(ed, event);
     perform_all(ed, lua, effects, &RecoveryPolicy::Disabled)
 }
 
-pub fn press(ed: Editor, key: Key) -> Editor {
-    handle(ed, None, Event::Key(key))
-}
-
 pub fn keys(mut ed: Editor, s: &str) -> Editor {
     for token in s.split_whitespace() {
-        ed = press(ed, parse_key(token).unwrap());
+        ed = handle(ed, None, Event::Key(parse_key(token).unwrap()));
     }
     ed
 }
@@ -32,9 +28,24 @@ pub fn typ(mut ed: Editor, s: &str) -> Editor {
         } else {
             Code::Char(c)
         };
-        ed = press(ed, Key::plain(code));
+        ed = handle(ed, None, Event::Key(Key::plain(code)));
     }
     ed
+}
+
+pub fn term_press(code: KeyCode, modifiers: KeyModifiers) -> TermEvent {
+    TermEvent::Key(KeyEvent {
+        code,
+        modifiers,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    })
+}
+
+pub fn session_type(session: &mut ShellSession, s: &str) {
+    for c in s.chars() {
+        session.handle_event(&term_press(KeyCode::Char(c), KeyModifiers::NONE));
+    }
 }
 
 pub fn text(ed: &Editor) -> String {

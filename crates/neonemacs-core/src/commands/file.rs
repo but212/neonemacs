@@ -225,16 +225,9 @@ mod tests {
     use super::*;
     use crate::effect::ReadTarget;
     use crate::eol::Eol;
-    use crate::file::{Backing, DiskCheckpoint, ReadOutcome};
-    use crate::test_support::{encoded_bytes, file_buffer};
+    use crate::file::{Backing, ReadOutcome};
+    use crate::test_support::{checkpoint, encoded_bytes, file_buffer};
     use crate::{Doc, Event, Mode, step};
-
-    fn checkpoint(size: u64) -> DiskCheckpoint {
-        DiskCheckpoint {
-            mtime: core::time::Duration::ZERO,
-            size,
-        }
-    }
 
     fn known(size: u64) -> DiskState {
         checkpoint(size).into()

@@ -331,7 +331,6 @@ mod tests {
 
     use super::*;
     use crate::Backing;
-    use crate::DiskCheckpoint;
     use crate::config::Config;
     use crate::dispatch::command;
     use crate::effect::Effect;
@@ -342,7 +341,7 @@ mod tests {
     use crate::switch_to;
     use crate::test_support::keys;
     use crate::test_support::typ;
-    use crate::test_support::{editor_with, press, run_command, text};
+    use crate::test_support::{checkpoint, editor_with, press, run_command, text};
 
     fn type_char(ed: Editor, c: char) -> Editor {
         run_command(ed, |e, fx| (e.self_insert(c), fx))
@@ -446,13 +445,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    fn checkpoint(size: u64) -> DiskCheckpoint {
-        DiskCheckpoint {
-            mtime: core::time::Duration::ZERO,
-            size,
         }
     }
 

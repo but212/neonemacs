@@ -345,18 +345,6 @@ mod tests {
 
     const M8: Metrics = Metrics::new(NonZeroU8::new(8).unwrap(), false);
 
-    fn status_text_with_col(
-        buf: &Buffer,
-        point: usize,
-        display_col: usize,
-        width: usize,
-        m: Metrics,
-    ) -> String {
-        let mut out = String::new();
-        write_status_text_into(buf, point, display_col, width, m, &mut out);
-        out
-    }
-
     fn send_keys(mut ed: Editor, keys: &[Key]) -> Editor {
         for &key in keys {
             let (next, fx) = step(ed, Event::Key(key));
@@ -375,10 +363,6 @@ mod tests {
             &mut grid,
         );
         (grid, cursor)
-    }
-
-    fn grid_row(grid: &[Cell], cols: usize, y: usize) -> &[Cell] {
-        &grid[y * cols..(y + 1) * cols]
     }
 
     fn row_strings(grid: &[Cell], cols: usize) -> Vec<String> {
@@ -403,7 +387,7 @@ mod tests {
     }
 
     fn reversed(grid: &[Cell], cols: usize, row: usize) -> Vec<bool> {
-        grid_row(grid, cols, row)
+        grid[row * cols..(row + 1) * cols]
             .iter()
             .map(|c| c.reverse)
             .collect()
@@ -485,7 +469,7 @@ mod tests {
         let ed = send_keys(ed, &[Key::ctrl('x'), Key::plain(Code::Char('2'))]);
         let (grid, _) = drawn(ed, 10, 8);
         let with_region = (0..8)
-            .filter(|&r| grid_row(&grid, 10, r).iter().any(|c| c.reverse))
+            .filter(|&r| grid[r * 10..(r + 1) * 10].iter().any(|c| c.reverse))
             .count();
         assert_eq!(with_region, 1);
     }
@@ -603,7 +587,7 @@ mod tests {
                 ..w
             });
             let (grid, _) = drawn(ed, 10, 4);
-            grid_row(&grid, 10, 0)
+            grid[..10]
                 .iter()
                 .any(|c| c.style != TokenKind::Normal)
         };
@@ -679,11 +663,15 @@ mod tests {
         let buf = ed.buffer();
         let end = buf.text().total_bytes();
         let end_col = column(buf.text(), end, M8);
-        assert!(status_text_with_col(buf, end, end_col, 60, M8).contains("  2:10  "));
-        assert!(
-            status_text_with_col(buf, 0, column(buf.text(), 0, M8), 60, M8).contains("  1:1  ")
-        );
-        assert!(status_text_with_col(buf, end + 99, end_col, 60, M8).contains("  2:10  "));
+        let mut s = String::new();
+        write_status_text_into(buf, end, end_col, 60, M8, &mut s);
+        assert!(s.contains("  2:10  "));
+        s.clear();
+        write_status_text_into(buf, 0, column(buf.text(), 0, M8), 60, M8, &mut s);
+        assert!(s.contains("  1:1  "));
+        s.clear();
+        write_status_text_into(buf, end + 99, end_col, 60, M8, &mut s);
+        assert!(s.contains("  2:10  "));
     }
 
     #[test]
@@ -699,7 +687,15 @@ mod tests {
     fn status_line_large_point_percentage_calculation() {
         let text = Doc::from_bytes(b"hello world");
         let ed = Editor::new(Config::default()).with_current_buffer(|b| b.with_text(text));
-        let s = status_text_with_col(ed.buffer(), 5, column(ed.buffer().text(), 5, M8), 40, M8);
+        let mut s = String::new();
+        write_status_text_into(
+            ed.buffer(),
+            5,
+            column(ed.buffer().text(), 5, M8),
+            40,
+            M8,
+            &mut s,
+        );
         assert!(s.contains("45%"));
     }
 
@@ -797,8 +793,8 @@ mod tests {
         let at = huge.slice(0..OLD_SYNTAX_THRESHOLD).unwrap();
         let (small_grid, _) = drawn(multiline_viewport_editor(below, 3), 20, 3);
         let (large_grid, _) = drawn(multiline_viewport_editor(at, 3), 20, 3);
-        assert_eq!(grid_row(&small_grid, 20, 0)[0].style, TokenKind::Comment);
-        assert_eq!(grid_row(&large_grid, 20, 0), grid_row(&small_grid, 20, 0));
+        assert_eq!(small_grid[0].style, TokenKind::Comment);
+        assert_eq!(large_grid[..20], small_grid[..20]);
     }
 
     #[test]
@@ -809,15 +805,15 @@ mod tests {
             let (mut ed, _) =
                 scroll_with_areas(multiline_viewport_editor(doc, preceding.len()), 20, 3);
             let (grid, _) = render_grid(&ed, 20, 3);
-            assert_eq!(grid_row(&grid, 20, 0)[0].glyph, "l");
+            assert_eq!(grid[0].glyph, "l");
             if style == TokenKind::Comment {
-                assert_eq!(grid_row(&grid, 20, 0)[0].style, TokenKind::Normal);
+                assert_eq!(grid[0].style, TokenKind::Normal);
             }
             for _ in 0..6 {
                 (ed, _) = scroll_with_areas(ed, 20, 3);
             }
             let (grid, _) = render_grid(&ed, 20, 3);
-            assert_eq!(grid_row(&grid, 20, 0)[0].style, style);
+            assert_eq!(grid[0].style, style);
         }
     }
 
@@ -852,9 +848,9 @@ mod tests {
                     ..w
                 });
             let (grid, cursor) = drawn(ed, 20, 3);
-            assert_eq!(grid_row(&grid, 20, 0)[0].glyph, "l");
+            assert_eq!(grid[0].glyph, "l");
             assert_eq!(cursor, (0, 0));
-            assert_eq!(grid_row(&grid, 20, 0)[0].style, style);
+            assert_eq!(grid[0].style, style);
         }
     }
 
@@ -907,7 +903,7 @@ mod tests {
     fn echo_combining_mark_attaches_to_the_wide_base() {
         let ed = Editor::new(Config::default()).set_message("가\u{0301}x");
         let (grid, _) = render_grid(&ed, 6, 3);
-        let row2 = grid_row(&grid, 6, 2);
+        let row2 = &grid[2 * 6..3 * 6];
         assert_eq!(row2[0].glyph, "가\u{0301}");
         assert_eq!(row2[1].glyph, "");
         assert_eq!(row2[2].glyph, "x");

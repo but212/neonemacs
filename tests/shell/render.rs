@@ -4,17 +4,15 @@ use crossterm::queue;
 use crossterm::style::{Color, Print, SetForegroundColor};
 use neonemacs::core::render;
 use neonemacs::core::{Backing, Config, Doc, Editor, SyntaxDef, TokenKind, Window, highlight_line};
-use neonemacs::shell::SessionConfig;
+use neonemacs::shell::{RecoveryPolicy, SessionConfig};
 use neonemacs::shell::lua;
 use neonemacs::shell::render::render_windows_into;
 use neonemacs::shell::session::ShellSession;
 
-use crate::common::bootstrap;
-
 #[test]
 fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
     let lua = lua::new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = lua::bootstrap(Editor::new(Config::default()), &lua, &RecoveryPolicy::Disabled);
     let reg = ed.syntax_registry();
 
     // Rust
@@ -81,7 +79,8 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
 #[test]
 fn styled_render_preserves_column_and_cursor_positions() {
     let lua = lua::new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua).with_current_buffer(|b| {
+    let ed = lua::bootstrap(Editor::new(Config::default()), &lua, &RecoveryPolicy::Disabled)
+        .with_current_buffer(|b| {
         b.set_name("test.rs")
             .with_text(Doc::from_bytes(b"fn main() {\n    let x = 42;\n}\n"))
             .set_backing(Backing::None)
@@ -136,7 +135,11 @@ fn shell_session_render_sized_wide_hangul_and_scroll_writeback() {
         });
 
     let lua = lua::new_state().unwrap();
-    let mut session = ShellSession::start(bootstrap(ed, &lua), lua, SessionConfig::default());
+    let mut session = ShellSession::start(
+        lua::bootstrap(ed, &lua, &RecoveryPolicy::Disabled),
+        lua,
+        SessionConfig::default(),
+    );
     let mut out = Vec::new();
 
     // Height 3 (1 body row + 1 status row + 1 echo row): forces vertical scroll to line 4
@@ -182,7 +185,8 @@ fn raw_non_utf8_bytes_do_not_shift_syntax_highlighting() {
     let lua = lua::new_state().unwrap();
     // Raw invalid UTF-8 bytes: \xe4\xb8 inside string literal on the same line
     let src = b"let a = \"\xe4\xb8\"; let x = 7;\n";
-    let ed = bootstrap(Editor::new(Config::default()), &lua).with_current_buffer(|b| {
+    let ed = lua::bootstrap(Editor::new(Config::default()), &lua, &RecoveryPolicy::Disabled)
+        .with_current_buffer(|b| {
         b.set_name("test.rs")
             .with_text(Doc::from_bytes(src))
             .set_backing(Backing::None)
