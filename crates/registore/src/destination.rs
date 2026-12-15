@@ -215,10 +215,87 @@ fn distinct_filenames(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
     false
 }
 
+/// Policy for missing parent directories during [`persist_checked`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ParentPolicy {
+    /// Fail with `NotFound` if the parent directory does not exist.
+    RequireExisting,
+    /// Create missing parent directories (unless `path` is a symlink) and
+    /// roll back newly created directories if preparation or staging fails.
+    /// Does not roll back after atomic replacement succeeds.
+    CreateAndRollback,
+}
+
+fn first_missing_dir(dir: &Path) -> Option<PathBuf> {
+    if dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+
+    let mut missing = None;
+    let mut cur = Some(dir);
+    while let Some(p) = cur.filter(|p| !p.as_os_str().is_empty()) {
+        if fs::symlink_metadata(p).is_ok() {
+            break;
+        }
+        missing = Some(p.to_path_buf());
+        cur = p.parent();
+    }
+    missing
+}
+
+fn rollback_dirs(parent: &Path, root: &Path) {
+    let mut cur = Some(parent);
+    while let Some(dir) = cur {
+        match fs::remove_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => break,
+        }
+        if dir == root {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
 /// Resolves the write target and runs `validate` at preparation and on both sides of
 /// atomic replacement. A post-replacement error does not undo the write. On success,
 /// metadata is sampled from the same open parent; it can be unavailable.
 pub fn persist_checked(
+    path: &Path,
+    parents: ParentPolicy,
+    validate: impl Fn(SaveDestination<'_>) -> io::Result<()>,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<Option<Metadata>> {
+    let created_root = if parents == ParentPolicy::CreateAndRollback
+        && !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+        && let Some(parent) = path.parent().filter(|&p| !p.as_os_str().is_empty())
+    {
+        let root = first_missing_dir(parent);
+        if let Err(err) = fs::create_dir_all(parent) {
+            if let Some(root) = root.as_deref() {
+                rollback_dirs(parent, root);
+            }
+            return Err(err);
+        }
+        root.map(|root| (parent, root))
+    } else {
+        None
+    };
+
+    let result = persist_checked_in_existing_parent(path, validate, write);
+    if result.is_err()
+        && let Some((parent, root)) = created_root
+    {
+        rollback_dirs(parent, &root);
+    }
+    result
+}
+
+fn persist_checked_in_existing_parent(
     path: &Path,
     validate: impl Fn(SaveDestination<'_>) -> io::Result<()>,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
@@ -359,7 +436,12 @@ mod tests {
                 }
             }
         };
-        let result = persist_checked(&target, validate, |w| w.write_all(b"new"));
+        let result = persist_checked(
+            &target,
+            ParentPolicy::RequireExisting,
+            validate,
+            |w| w.write_all(b"new"),
+        );
         assert!(result.is_err());
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_eq!(fs::read(&alias).unwrap(), b"keep");
@@ -452,7 +534,12 @@ mod tests {
             fs::rename(&replacement, &link).unwrap();
             Ok(())
         };
-        let result = persist_checked(&link, validate, |w| w.write_all(b"replace"));
+        let result = persist_checked(
+            &link,
+            ParentPolicy::RequireExisting,
+            validate,
+            |w| w.write_all(b"replace"),
+        );
         assert_eq!(fs::read(&link).unwrap(), b"keep");
         assert_eq!(fs::read(&original).unwrap(), b"validated");
         assert_eq!(result.unwrap_err().to_string(), "save destination changed");
@@ -512,7 +599,12 @@ mod tests {
                 checks.set(checks.get() + 1);
                 Ok(())
             };
-            let result = persist_checked(&target, validate, |w| w.write_all(b"replace"));
+            let result = persist_checked(
+                &target,
+                ParentPolicy::RequireExisting,
+                validate,
+                |w| w.write_all(b"replace"),
+            );
             assert_eq!(result.unwrap_err().to_string(), "destination is visited");
             assert_eq!(fs::read(&target).unwrap(), expected_contents);
         }
@@ -539,7 +631,12 @@ mod tests {
             link_dir(&visited, &other);
             Ok(())
         };
-        let result = persist_checked(&target, validate, |w| w.write_all(b"replace"));
+        let result = persist_checked(
+            &target,
+            ParentPolicy::RequireExisting,
+            validate,
+            |w| w.write_all(b"replace"),
+        );
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_eq!(fs::read(original.join("note.txt")).unwrap(), b"validated");
         assert_eq!(result.unwrap_err().to_string(), "save directory changed");
@@ -554,6 +651,30 @@ mod tests {
             compare_in(&directory, parent_id, &target, Path::new("/")),
             Ok(DestinationMatch::Distinct)
         ));
+    }
+
+    #[test]
+    fn first_missing_dir_ignores_parent_dir_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let unnormalized = dir.path().join("a/../b");
+        assert_eq!(first_missing_dir(&unnormalized), None);
+    }
+
+    #[test]
+    fn rollback_dirs_cleans_partial_prefix_when_leaf_was_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        let sentinel = existing.join("keep.txt");
+        fs::write(&sentinel, b"keep").unwrap();
+
+        let root = existing.join("a");
+        fs::create_dir(&root).unwrap();
+        let parent = root.join("b");
+        rollback_dirs(&parent, &root);
+
+        assert!(!root.exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
     }
 
     #[test]

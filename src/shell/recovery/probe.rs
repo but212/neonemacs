@@ -1,4 +1,4 @@
-//! Orphan `.rec` snapshot discovery, PID liveness checks, and body decoding (`I-66`).
+//! Orphan `.rec` snapshot discovery, PID liveness checks, and body decoding (`I-42`).
 
 use super::cleanup::{CleanupPlan, RecoverySnapshotRef};
 use super::dir::RecoveryDir;
@@ -7,7 +7,6 @@ use super::format::{
 };
 use crate::core::effect::RecoveredFile;
 use crate::core::{Doc, DocBuilder, Eol, EolStreamDecoder, FilePath};
-use crate::shell::file;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -103,13 +102,19 @@ pub(super) fn find_latest_recovery_in(
 fn decode_recovery_body(file: &mut impl Read, eol: Eol, body_len: u64) -> io::Result<Doc> {
     let mut limited = file.take(body_len);
     let doc = match eol {
-        Eol::Lf => file::read_doc_chunks(&mut limited, DocBuilder::new(), |b, chunk| {
-            b.try_push_bytes(chunk)
-        })?
+        Eol::Lf => registore::read_chunks(
+            &mut limited,
+            DocBuilder::new(),
+            |b, chunk| b.try_push_bytes(chunk),
+            |_| io::ErrorKind::OutOfMemory.into(),
+        )?
         .try_finish(),
-        Eol::Crlf => file::read_doc_chunks(&mut limited, EolStreamDecoder::new(), |d, chunk| {
-            d.try_push_chunk(chunk)
-        })?
+        Eol::Crlf => registore::read_chunks(
+            &mut limited,
+            EolStreamDecoder::new(),
+            |d, chunk| d.try_push_chunk(chunk),
+            |_| io::ErrorKind::OutOfMemory.into(),
+        )?
         .try_finish()
         .map(|(doc, _)| doc),
     }

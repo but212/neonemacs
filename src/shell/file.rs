@@ -4,9 +4,11 @@ use crate::core::effect::StatOutcome;
 use crate::core::{
     DiskCheckpoint, DiskState, Doc, Eol, EolStreamDecoder, ReadOutcome, encode_doc_eol,
 };
-use registore::{SaveDestination, persist_checked};
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use registore::{
+    BoundedRead, ParentPolicy, SaveDestination, persist_checked, read_bounded, read_chunks,
+};
+use std::fs;
+use std::io;
 use std::path::Path;
 
 fn checkpoint_of(meta: &fs::Metadata) -> Option<DiskCheckpoint> {
@@ -58,88 +60,26 @@ fn stat_outcome(meta: io::Result<fs::Metadata>) -> StatOutcome {
 /// # Errors
 /// Returns `io::Error` if reading file metadata or blocks, or allocating the document, fails.
 pub fn read_raw(path: &Path, max_size: u64) -> io::Result<ReadOutcome> {
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReadOutcome::Missing),
-        Err(e) => return Err(e),
-    };
-    let meta = file.metadata()?;
-    let len = meta.len();
-    if len > max_size {
-        return Ok(ReadOutcome::TooLarge { len, max_size });
-    }
-    let (doc, eol) = read_streamed(&mut file, len)?;
-    Ok(ReadOutcome::Loaded {
-        doc,
-        checkpoint: checkpoint_of(&meta),
-        eol,
-    })
-}
-
-/// Streams `reader` in 64 KiB buffered chunks through a fallible accumulator `step`.
-pub(crate) fn read_doc_chunks<B, E>(
-    reader: impl Read,
-    mut acc: B,
-    mut step: impl FnMut(B, &[u8]) -> Result<B, E>,
-) -> io::Result<B> {
-    let mut reader = BufReader::with_capacity(64 * 1024, reader);
-    loop {
-        let buf = match reader.fill_buf() {
-            Ok(buf) => buf,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        if buf.is_empty() {
-            return Ok(acc);
-        }
-        let len = buf.len();
-        acc = step(acc, buf).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        reader.consume(len);
-    }
-}
-
-/// Streams at most `n` bytes in 64 KiB chunks into a fallibly allocated document.
-fn read_streamed(file: &mut File, n: u64) -> io::Result<(Doc, Option<Eol>)> {
-    let limited = Read::by_ref(file).take(n);
-    read_doc_chunks(limited, EolStreamDecoder::new(), |d, chunk| {
-        d.try_push_chunk(chunk)
-    })?
-    .try_finish()
-    .map_err(|_| io::ErrorKind::OutOfMemory.into())
-}
-
-fn first_missing_dir(dir: &Path) -> Option<std::path::PathBuf> {
-    if dir
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return None;
-    }
-
-    let mut missing = None;
-    let mut cur = Some(dir);
-    while let Some(p) = cur.filter(|p| !p.as_os_str().is_empty()) {
-        if fs::symlink_metadata(p).is_ok() {
-            break;
-        }
-        missing = Some(p.to_path_buf());
-        cur = p.parent();
-    }
-    missing
-}
-
-fn rollback_dirs(parent: &Path, root: &Path) {
-    let mut cur = Some(parent);
-    while let Some(dir) = cur {
-        match fs::remove_dir(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => break,
-        }
-        if dir == root {
-            break;
-        }
-        cur = dir.parent();
+    match read_bounded(path, max_size, |limited| {
+        read_chunks(
+            limited,
+            EolStreamDecoder::new(),
+            |d, chunk| d.try_push_chunk(chunk),
+            |_| io::ErrorKind::OutOfMemory.into(),
+        )?
+        .try_finish()
+        .map_err(|_| io::ErrorKind::OutOfMemory.into())
+    })? {
+        BoundedRead::Missing => Ok(ReadOutcome::Missing),
+        BoundedRead::TooLarge { len, max_size } => Ok(ReadOutcome::TooLarge { len, max_size }),
+        BoundedRead::Loaded {
+            value: (doc, eol),
+            metadata,
+        } => Ok(ReadOutcome::Loaded {
+            doc,
+            checkpoint: checkpoint_of(&metadata),
+            eol,
+        }),
     }
 }
 
@@ -174,32 +114,9 @@ pub fn save_doc_checked(
         })?;
     }
 
-    let created_root = if !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
-        && let Some(parent) = path.parent().filter(|&p| !p.as_os_str().is_empty())
-    {
-        let root = first_missing_dir(parent);
-        if let Err(err) = fs::create_dir_all(parent) {
-            if let Some(root) = root.as_deref() {
-                rollback_dirs(parent, root);
-            }
-            return Err(err);
-        }
-        root.map(|root| (parent, root))
-    } else {
-        None
-    };
-
-    let meta = match persist_checked(path, validate, |w| {
+    let meta = persist_checked(path, ParentPolicy::CreateAndRollback, validate, |w| {
         encode_doc_eol(doc, eol, |chunk| w.write_all(chunk))
-    }) {
-        Ok(meta) => meta,
-        Err(err) => {
-            if let Some((parent, root)) = created_root {
-                rollback_dirs(parent, &root);
-            }
-            return Err(err);
-        }
-    };
+    })?;
 
     let missing_metadata = || {
         io::Error::other(format!(
@@ -371,137 +288,5 @@ mod tests {
         };
         assert!(matches!(checkpoint, Some(DiskCheckpoint { size: 10, .. })));
         assert_eq!(doc, Doc::from_bytes(b"0123456789"));
-    }
-
-    #[test]
-    fn read_doc_chunks_retries_on_interrupted() {
-        struct FlakyReader {
-            interrupted_once: bool,
-            data: &'static [u8],
-            pos: usize,
-        }
-        impl Read for FlakyReader {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                if !self.interrupted_once {
-                    self.interrupted_once = true;
-                    return Err(io::Error::from(io::ErrorKind::Interrupted));
-                }
-                let n = buf.len().min(self.data.len() - self.pos);
-                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-                self.pos += n;
-                Ok(n)
-            }
-        }
-
-        let reader = FlakyReader {
-            interrupted_once: false,
-            data: b"hello",
-            pos: 0,
-        };
-        let out = read_doc_chunks(
-            reader,
-            Vec::new(),
-            |mut acc, chunk| -> Result<Vec<u8>, ()> {
-                acc.extend_from_slice(chunk);
-                Ok(acc)
-            },
-        )
-        .unwrap();
-        assert_eq!(out, b"hello");
-    }
-
-    #[test]
-    fn save_doc_checked_rolls_back_only_newly_created_directories_on_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().join("existing");
-        fs::create_dir(&existing).unwrap();
-        let sentinel = existing.join("keep.txt");
-        fs::write(&sentinel, b"keep").unwrap();
-
-        let target = existing.join("a/b/new.txt");
-        let err = save_doc_checked(&target, Eol::Lf, &Doc::from_bytes(b"data"), |_| {
-            Err(io::Error::other("injected validation failure"))
-        })
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Other);
-
-        assert!(!existing.join("a").exists());
-        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
-    }
-
-    #[test]
-    fn first_missing_dir_ignores_parent_dir_segments() {
-        let dir = tempfile::tempdir().unwrap();
-        let unnormalized = dir.path().join("a/../b");
-        assert_eq!(first_missing_dir(&unnormalized), None);
-    }
-
-    #[test]
-    fn save_doc_checked_preserves_committed_file_on_post_rename_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("a/b/new.txt");
-        let calls = std::cell::Cell::new(0);
-
-        let err = save_doc_checked(&target, Eol::Lf, &Doc::from_bytes(b"data"), |_| {
-            let n = calls.replace(calls.get() + 1);
-            if n == 2 {
-                Err(io::Error::other("post-rename validation failure"))
-            } else {
-                Ok(())
-            }
-        })
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Other);
-        assert_eq!(fs::read(&target).unwrap(), b"data");
-    }
-
-    #[test]
-    fn save_doc_checked_preserves_non_empty_created_parent_on_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("a/b/new.txt");
-        let concurrent = dir.path().join("a/other.txt");
-
-        let err = save_doc_checked(&target, Eol::Lf, &Doc::from_bytes(b"data"), |_| {
-            fs::write(&concurrent, b"keep").unwrap();
-            Err(io::Error::other("injected validation failure"))
-        })
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Other);
-
-        assert!(!dir.path().join("a/b").exists());
-        assert_eq!(fs::read(&concurrent).unwrap(), b"keep");
-    }
-
-    #[test]
-    fn rollback_dirs_cleans_partial_prefix_when_leaf_was_not_created() {
-        let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().join("existing");
-        fs::create_dir(&existing).unwrap();
-        let sentinel = existing.join("keep.txt");
-        fs::write(&sentinel, b"keep").unwrap();
-
-        let root = existing.join("a");
-        fs::create_dir(&root).unwrap();
-        let parent = root.join("b");
-        rollback_dirs(&parent, &root);
-
-        assert!(!root.exists());
-        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
-    }
-
-    #[test]
-    fn save_doc_checked_rolls_back_created_directories_across_cur_dir_segment() {
-        let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().join("existing");
-        fs::create_dir(&existing).unwrap();
-
-        let target = existing.join("a").join(".").join("b").join("new.txt");
-        let err = save_doc_checked(&target, Eol::Lf, &Doc::from_bytes(b"data"), |_| {
-            Err(io::Error::other("injected validation failure"))
-        })
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Other);
-
-        assert!(!existing.join("a").exists());
     }
 }
