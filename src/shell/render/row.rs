@@ -3,7 +3,8 @@
 use super::LINE_SCAN_BYTES;
 use super::cell::{Cell, CellGlyph, append_combining_mark, glyph};
 use crate::core::width::{Metrics, pos_and_column, unit_width};
-use crate::core::{Doc, HighlightScratch, LexState, SyntaxDef, TokenKind, Unit, unit_char};
+use crate::core::{Doc, Unit, unit_char};
+use neonemacs_syntax::{HighlightScratch, LexState, SyntaxDef, TokenKind, TokenSpan};
 
 pub(super) const SYNTAX_PREFIX_BUDGET: usize = 4096;
 const LINE_HIGHLIGHT_WORK_BUDGET: usize = 256 * 1024;
@@ -32,8 +33,8 @@ pub(super) fn line_cells_with_scratch(
     };
 
     let mut heading_style = None;
-    // Scratch may still contain the previous row's tokens.
-    let mut token_kinds: &[TokenKind] = &[];
+    // Scratch may still contain the previous row's spans.
+    let mut token_spans: &[TokenSpan] = &[];
     if let Some((def, start_state)) = syntax {
         heading_style =
             def.heading_style_within_budget(text, start..end, LINE_HIGHLIGHT_WORK_BUDGET);
@@ -59,13 +60,14 @@ pub(super) fn line_cells_with_scratch(
                     LINE_HIGHLIGHT_WORK_BUDGET,
                     std::mem::take(highlight),
                 );
-                token_kinds = highlight.tokens();
+                token_spans = highlight.spans();
             }
         }
     }
 
     let draw_end = text.floor_boundary(pos.saturating_add(LINE_SCAN_BYTES).min(end));
     let mut base_visible = false;
+    let mut span_idx = 0usize;
     while pos < draw_end {
         let Some((unit, len)) = text.decode_at(pos) else {
             break;
@@ -91,10 +93,13 @@ pub(super) fn line_cells_with_scratch(
         let style = if let Some(style) = heading_style {
             style
         } else {
-            token_kinds
-                .get(pos - start)
-                .copied()
-                .unwrap_or(TokenKind::Normal)
+            let rel = pos - start;
+            while span_idx < token_spans.len() && token_spans[span_idx].end <= rel {
+                span_idx += 1;
+            }
+            token_spans
+                .get(span_idx)
+                .map_or(TokenKind::Normal, |span| span.kind)
         };
         let reverse = marks
             .iter()
@@ -156,7 +161,8 @@ mod tests {
     use super::super::test_support::{OLD_SYNTAX_THRESHOLD, huge_doc_with_prefix};
     use super::*;
     use crate::core::width::bytes_width;
-    use crate::core::{Replace, highlight_line};
+    use crate::core::Replace;
+    use neonemacs_syntax::{highlight_line, token_at};
     use std::num::NonZeroU8;
 
     const M8: Metrics = Metrics::new(NonZeroU8::new(8).unwrap(), false);
@@ -261,7 +267,10 @@ mod tests {
             );
             assert_eq!(cells[0].glyph, format!("a{}", "\u{0301}".repeat(3000)));
             assert_eq!(
-                highlight_line(Some(&def), &text, 0..input.len())[input.len() - 3],
+                token_at(
+                    &highlight_line(Some(&def), &text, 0..input.len()),
+                    input.len() - 3
+                ),
                 TokenKind::Keyword
             );
             assert!(
@@ -387,7 +396,7 @@ mod tests {
                 &[],
             );
             assert_eq!(
-                highlight_line(Some(&def), &text, 0..input.len())[18],
+                token_at(&highlight_line(Some(&def), &text, 0..input.len()), 18),
                 expected
             );
             assert!(cells[..19].iter().all(|c| c.style == expected));

@@ -7,9 +7,8 @@ mod row;
 
 use crate::core::render::Rect;
 use crate::core::width::{Metrics, column};
-use crate::core::{
-    Buffer, Editor, HighlightScratch, LexState, Mode, Prefix, SyntaxDef, Window, line_at,
-};
+use crate::core::{Buffer, Editor, Mode, Prefix, Window, line_at};
+use neonemacs_syntax::{HighlightScratch, LexState, SyntaxDef};
 pub use cell::{Cell, CellGlyph};
 use cell::{append_combining_mark, glyph};
 use row::line_cells_with_scratch;
@@ -337,9 +336,10 @@ mod tests {
     use crate::core::render::scroll_with_areas;
     use crate::core::width::bytes_width;
     use crate::core::{
-        Backing, Code, Config, Doc, DocBuilder, Eol, Key, MAX_SLICE_BYTES, Setting, TokenKind,
-        Value, parse_key, step,
+        Backing, Code, Config, Doc, DocBuilder, Eol, Key, MAX_SLICE_BYTES, Setting, Value,
+        parse_key, step,
     };
+    use neonemacs_syntax::TokenKind;
     use crate::shell::{RecoveryPolicy, lua, perform_all};
     use std::num::NonZeroU8;
 
@@ -911,7 +911,7 @@ mod tests {
 
     #[test]
     fn render_windows_reuses_buffers_without_leaving_cells_from_the_previous_frame() {
-        use crate::core::SyntaxDef;
+        use neonemacs_syntax::SyntaxDef;
         use crate::core::render::scroll_with_areas;
 
         let def = SyntaxDef::new(

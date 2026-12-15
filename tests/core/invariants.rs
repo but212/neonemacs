@@ -7,9 +7,10 @@ use neonemacs::core::Editor;
 use neonemacs::core::Eol;
 use neonemacs::core::effect::{Effect, Event, ReadTarget};
 use neonemacs::core::{
-    Backing, Code, DiskCheckpoint, DiskState, FilePath, Key, KeySeq, LexState, Mode, ReadOutcome,
-    SyntaxDef, parse_key_seq, step, switch_to,
+    Backing, Code, DiskCheckpoint, DiskState, FilePath, Key, KeySeq, Mode, ReadOutcome,
+    parse_key_seq, step, switch_to,
 };
+use neonemacs_syntax::{LexState, SyntaxDef};
 
 #[test]
 fn detached_buffer_updates_preserve_pool_path_uniqueness() {

@@ -1,6 +1,6 @@
 //! Shared cell representation and glyph encoding for document and interface rows.
 
-use crate::core::TokenKind;
+use neonemacs_syntax::TokenKind;
 
 /// Inline-first UTF-8 cell glyph storage (avoids heap allocation for ASCII/single chars,
 /// falling back to `String` only when combining marks exceed 4 UTF-8 bytes).

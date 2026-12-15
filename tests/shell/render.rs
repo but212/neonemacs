@@ -3,7 +3,8 @@
 use crossterm::queue;
 use crossterm::style::{Color, Print, SetForegroundColor};
 use neonemacs::core::render;
-use neonemacs::core::{Backing, Config, Doc, Editor, SyntaxDef, TokenKind, Window, highlight_line};
+use neonemacs::core::{Backing, Config, Doc, Editor, Window};
+use neonemacs_syntax::{SyntaxDef, TokenKind, highlight_line, token_at};
 use neonemacs::shell::{RecoveryPolicy, SessionConfig};
 use neonemacs::shell::lua;
 use neonemacs::shell::render::render_windows_into;
@@ -26,9 +27,9 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
         &Doc::from_bytes(rust_line.as_bytes()),
         0..rust_line.len(),
     );
-    assert_eq!(rust_tokens[0], TokenKind::Keyword); // "let"
-    assert_eq!(rust_tokens[8], TokenKind::Number); // "10"
-    assert_eq!(rust_tokens[13], TokenKind::Comment); // "// assign"
+    assert_eq!(token_at(&rust_tokens, 0), TokenKind::Keyword); // "let"
+    assert_eq!(token_at(&rust_tokens, 8), TokenKind::Number); // "10"
+    assert_eq!(token_at(&rust_tokens, 13), TokenKind::Comment); // "// assign"
 
     // Python
     assert_eq!(
@@ -41,8 +42,8 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
         &Doc::from_bytes(py_line.as_bytes()),
         0..py_line.len(),
     );
-    assert_eq!(py_tokens[0], TokenKind::Keyword); // "def"
-    assert_eq!(py_tokens[11], TokenKind::Comment); // "# comment"
+    assert_eq!(token_at(&py_tokens, 0), TokenKind::Keyword); // "def"
+    assert_eq!(token_at(&py_tokens, 11), TokenKind::Comment); // "# comment"
 
     // C
     assert_eq!(
@@ -55,10 +56,10 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
         &Doc::from_bytes(c_line.as_bytes()),
         0..c_line.len(),
     );
-    assert_eq!(c_tokens[0], TokenKind::Type); // "int"
-    assert_eq!(c_tokens[8], TokenKind::Number); // "0"
+    assert_eq!(token_at(&c_tokens, 0), TokenKind::Type); // "int"
+    assert_eq!(token_at(&c_tokens, 8), TokenKind::Number); // "0"
     let ret_idx = c_line.find("return").unwrap();
-    assert_eq!(c_tokens[ret_idx], TokenKind::Keyword); // "return"
+    assert_eq!(token_at(&c_tokens, ret_idx), TokenKind::Keyword); // "return"
 
     // Lua
     assert_eq!(
@@ -71,9 +72,9 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
         &Doc::from_bytes(lua_line.as_bytes()),
         0..lua_line.len(),
     );
-    assert_eq!(lua_tokens[0], TokenKind::Keyword); // "local"
-    assert_eq!(lua_tokens[10], TokenKind::String); // 'str'
-    assert_eq!(lua_tokens[16], TokenKind::Comment); // -- comment
+    assert_eq!(token_at(&lua_tokens, 0), TokenKind::Keyword); // "local"
+    assert_eq!(token_at(&lua_tokens, 10), TokenKind::String); // 'str'
+    assert_eq!(token_at(&lua_tokens, 16), TokenKind::Comment); // -- comment
 }
 
 #[test]

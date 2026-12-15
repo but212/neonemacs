@@ -21,7 +21,6 @@ pub mod render;
 #[cfg(test)]
 mod scenarios;
 mod search;
-mod syntax;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod undo;
@@ -37,10 +36,6 @@ pub use file::{Backing, DiskCheckpoint, DiskState, FilePath, ReadOutcome};
 pub use keymap::{
     AliasTarget, BindableKeySeq, Code, Key, KeySeq, Prefix, parse_key, parse_key_seq,
     parse_single_char,
-};
-pub use syntax::{
-    HighlightScratch, LexState, SyntaxDef, SyntaxRegistry, TokenKind, highlight_line,
-    highlight_line_with_state,
 };
 pub use undo::Edit;
 pub(crate) use weave_tree::CHUNK_CAP;

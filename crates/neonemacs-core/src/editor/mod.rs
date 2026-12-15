@@ -20,7 +20,7 @@ use crate::effect::{Effect, Effects, RecoveredFile, WriteRequest};
 use crate::eol::Eol;
 use crate::file::{Backing, DiskCheckpoint, DiskState, FilePath};
 use crate::keymap::{KeyAliases, Keymap};
-use crate::syntax::{SyntaxDef, SyntaxRegistry};
+use neonemacs_syntax::{SyntaxDef, SyntaxRegistry};
 use crate::window::{Window, WindowManager};
 pub use interaction::{
     Confirm, Direction, Isearch, LastCommand, MatchKind, Mode, Prompt, Purpose, QueryReplace,
@@ -1097,7 +1097,7 @@ mod tests {
     #[test]
     fn syntax_registry_update_and_adopt_settings_invalidate_buffer_syntax_cache() {
         use crate::render;
-        use crate::syntax::{LexState, SyntaxDef};
+        use neonemacs_syntax::{LexState, SyntaxDef};
         use alloc::vec;
         use alloc::vec::Vec;
         use core::num::NonZeroUsize;

@@ -151,7 +151,7 @@ fn scroll_window(text: &Doc, mut w: Window, area: Rect, m: Metrics) -> Window {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::syntax::{LexState, SyntaxDef};
+    use neonemacs_syntax::{LexState, SyntaxDef};
     use alloc::vec;
 
     fn multiline_editor(doc: Doc) -> (Editor, SyntaxDef) {

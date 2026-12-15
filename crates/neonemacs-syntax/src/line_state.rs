@@ -1,6 +1,6 @@
 //! Resumable, state-only lexing for lines that cannot fit in one cache pass.
 
-use super::{
+use crate::{
     Doc, LexState, SyntaxDef, is_escape_hex, is_ident_byte, is_ident_start_byte,
     short_char_literal_len,
 };
@@ -89,15 +89,29 @@ impl Line<'_> {
     }
 }
 
+/// Result of advancing a resumable line scan within a work budget (`I-12`, `I-31`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanStep {
+    Pending {
+        scan: LineStateScan,
+        remaining: usize,
+    },
+    Complete {
+        state: LexState,
+        remaining: usize,
+    },
+}
+
 /// An unfinished line. Lookahead probes hold their position across passes and never see the newline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LineStateScan {
+pub struct LineStateScan {
     pos: usize,
     mode: Mode,
 }
 
 impl LineStateScan {
-    pub(crate) const fn new(start: usize, state: LexState) -> Self {
+    #[must_use]
+    pub const fn new(start: usize, state: LexState) -> Self {
         let mode = match state {
             LexState::Normal => Mode::NORMAL,
             LexState::BlockComment { depth } => Mode::BlockClose(depth, Probe::START),
@@ -106,33 +120,43 @@ impl LineStateScan {
         Self { pos: start, mode }
     }
 
-    pub(crate) fn advance(
-        &mut self,
+    #[must_use]
+    pub fn advance(
+        mut self,
         doc: &Doc,
         syntax: &SyntaxDef,
         start: usize,
         end: usize,
-        budget: &mut usize,
-    ) -> Option<LexState> {
+        budget: usize,
+    ) -> ScanStep {
         let mut line = Line {
             doc,
             start,
             end,
-            budget: *budget,
+            budget,
             slice_start: 0,
             slice: &[],
         };
         while self.pos < end && line.budget != 0 {
             line.budget -= 1;
             // Do not commit a step if it cannot finish its lookahead in this pass.
-            let mut next = *self;
+            let mut next = self;
             if next.step(&mut line, syntax).is_err() {
                 break;
             }
-            *self = next;
+            self = next;
         }
-        *budget = line.budget;
-        (self.pos == end).then(|| self.mode.line_state())
+        if self.pos == end {
+            ScanStep::Complete {
+                state: self.mode.line_state(),
+                remaining: line.budget,
+            }
+        } else {
+            ScanStep::Pending {
+                scan: self,
+                remaining: line.budget,
+            }
+        }
     }
 
     fn step(&mut self, line: &mut Line<'_>, syntax: &SyntaxDef) -> Result<(), ()> {
@@ -305,9 +329,12 @@ impl LineStateScan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::syntax::highlight_line_with_state;
-    use crate::test_support::dummy_syntax;
+    use crate::highlight_line_with_state;
     use alloc::{format, vec};
+
+    fn dummy_syntax(name: &str, ext: &str) -> SyntaxDef {
+        SyntaxDef::new(name, vec![ext.into()], vec![], None, vec![], vec![], false)
+    }
 
     #[test]
     fn fragmented_line_charges_indexed_reads_and_resumes() {
@@ -316,18 +343,20 @@ mod tests {
         bytes.push(b'"');
         let doc = Doc::from_bytes(&bytes);
         let state = LexState::RawString { hashes: 0 };
-        let mut scan = LineStateScan::new(0, state);
+        let scan = LineStateScan::new(0, state);
         // One step per x and two for the closing quote, but no room for indexed reads.
         let steps = bytes.len() + 1;
-        let mut budget = steps;
-        assert_eq!(
-            scan.advance(&doc, &syntax, 0, bytes.len(), &mut budget),
-            None
-        );
-        assert_eq!(
-            scan.advance(&doc, &syntax, 0, bytes.len(), &mut { steps }),
-            Some(LexState::Normal)
-        );
+        let ScanStep::Pending { scan, .. } = scan.advance(&doc, &syntax, 0, bytes.len(), steps)
+        else {
+            panic!("expected pending scan");
+        };
+        assert!(matches!(
+            scan.advance(&doc, &syntax, 0, bytes.len(), steps),
+            ScanStep::Complete {
+                state: LexState::Normal,
+                ..
+            }
+        ));
 
         let mut slices = 0;
         let _ = doc
@@ -337,13 +366,15 @@ mod tests {
             })
             .unwrap();
         assert!(slices > 1);
-        let mut budget = steps + slices * SLICE_SEEK_WORK;
-        let mut scan = LineStateScan::new(0, state);
+        let budget = steps + slices * SLICE_SEEK_WORK;
+        let scan = LineStateScan::new(0, state);
         assert_eq!(
-            scan.advance(&doc, &syntax, 0, bytes.len(), &mut budget),
-            Some(LexState::Normal)
+            scan.advance(&doc, &syntax, 0, bytes.len(), budget),
+            ScanStep::Complete {
+                state: LexState::Normal,
+                remaining: 0,
+            }
         );
-        assert_eq!(budget, 0, "exactly one indexed read per slice");
     }
 
     #[test]
@@ -353,19 +384,19 @@ mod tests {
         let mut bytes = vec![b'\n'; start];
         bytes.extend_from_slice(b"\"##");
         let doc = Doc::from_bytes(&bytes);
-        let mut scan = LineStateScan::new(start, LexState::RawString { hashes: 2 });
-        assert_eq!(
-            scan.advance(&doc, &syntax, start, bytes.len(), &mut {
-                SLICE_SEEK_WORK + 3
-            }),
-            None
-        );
-        assert_eq!(
-            scan.advance(&doc, &syntax, start, bytes.len(), &mut {
-                SLICE_SEEK_WORK + 2
-            }),
-            Some(LexState::Normal)
-        );
+        let scan = LineStateScan::new(start, LexState::RawString { hashes: 2 });
+        let ScanStep::Pending { scan, .. } =
+            scan.advance(&doc, &syntax, start, bytes.len(), SLICE_SEEK_WORK + 3)
+        else {
+            panic!("expected pending scan");
+        };
+        assert!(matches!(
+            scan.advance(&doc, &syntax, start, bytes.len(), SLICE_SEEK_WORK + 2),
+            ScanStep::Complete {
+                state: LexState::Normal,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -426,11 +457,16 @@ mod tests {
                     let want = highlight_line_with_state(Some(&syntax), &doc, 2..end, state).1;
                     for allowance in [1, 3, 7] {
                         let mut scan = LineStateScan::new(2, state);
-                        let got = (0..=(bytes.len() + 1) * 8).find_map(|_| {
-                            scan.advance(&doc, &syntax, 2, end, &mut {
-                                SLICE_SEEK_WORK + allowance
-                            })
-                        });
+                        let mut got = None;
+                        for _ in 0..=(bytes.len() + 1) * 8 {
+                            match scan.advance(&doc, &syntax, 2, end, SLICE_SEEK_WORK + allowance) {
+                                ScanStep::Pending { scan: next, .. } => scan = next,
+                                ScanStep::Complete { state, .. } => {
+                                    got = Some(state);
+                                    break;
+                                }
+                            }
+                        }
                         assert_eq!(got, Some(want), "{bytes:?}, {state:?}, {allowance}");
                     }
                 }

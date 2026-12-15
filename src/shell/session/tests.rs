@@ -2,9 +2,10 @@ use super::screen::print_styled_row;
 use super::*;
 use crate::core::effect::Event;
 use crate::core::{
-    Backing, Buffer, BufferId, Config, DiskState, Doc, Editor, Eol, FilePath, ShellSpec, TokenKind,
+    Backing, Buffer, BufferId, Config, DiskState, Doc, Editor, Eol, FilePath, ShellSpec,
     doc_range_bytes, parse_key_seq,
 };
+use neonemacs_syntax::TokenKind;
 use crate::shell::recovery::{parse_recovery_file, recovery_file_name, write_recovery_file};
 use crate::shell::render::CellGlyph;
 use crate::shell::startup::InitSource;

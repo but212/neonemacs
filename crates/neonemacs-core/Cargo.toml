@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 memchr = { version = "2", default-features = false }
+neonemacs-syntax = { path = "../neonemacs-syntax" }
 triomphe = { version = "0.1", default-features = false }
 unicode-width = { version = "0.2", features = ["no_std"] }
 weave-tree = { path = "../weave-tree" }

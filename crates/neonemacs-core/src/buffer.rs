@@ -9,11 +9,10 @@ use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
 use weave_tree::{DocError, MAX_SLICE_BYTES};
 
-use crate::syntax::highlight_line_with_state;
-use crate::syntax::line_state::LineStateScan;
 use crate::undo::{RecordedEdit, UndoLog};
-use crate::{
-    Backing, DiskCheckpoint, DiskState, Doc, Edit, Eol, LexState, Replace, SyntaxDef, line_at,
+use crate::{Backing, DiskCheckpoint, DiskState, Doc, Edit, Eol, Replace, line_at};
+use neonemacs_syntax::{
+    LexState, LineStateScan, ScanStep, SyntaxDef, highlight_line_with_state,
 };
 
 /// The name of the buffer that always exists (I-06, I-26).
@@ -181,29 +180,44 @@ impl SyntaxFrontier {
             }),
         };
         let start = position.start;
-        let (next, state) = if let Some((next, scan)) = &mut position.pending {
-            (
-                *next,
-                scan.advance(text, syntax, start, *next - 1, remaining)?,
-            )
+        let (next, scan) = if let Some(pair) = position.pending.take() {
+            pair
         } else {
             let next = next_syntax_line(text, self.next_line, start, remaining)?;
             let range = start..next - 1;
             let cost = syntax
                 .tokenization_cost(range.len())
                 .max(SYNTAX_LINE_OVERHEAD);
-            let state = if cost <= *remaining {
+            if cost <= *remaining {
                 *remaining -= cost;
-                highlight_line_with_state(Some(syntax), text, range, self.state).1
-            } else {
-                *remaining -= SYNTAX_LINE_OVERHEAD;
-                position
-                    .pending
-                    .insert((next, LineStateScan::new(start, self.state)))
-                    .1
-                    .advance(text, syntax, start, next - 1, remaining)?
-            };
-            (next, state)
+                let state = highlight_line_with_state(Some(syntax), text, range, self.state).1;
+                *position = SyntaxLinePosition {
+                    start: next,
+                    pending: None,
+                };
+                self.next_line += 1;
+                self.state = state;
+                return Some(state);
+            }
+            *remaining -= SYNTAX_LINE_OVERHEAD;
+            (next, LineStateScan::new(start, self.state))
+        };
+        let state = match scan.advance(text, syntax, start, next - 1, *remaining) {
+            ScanStep::Pending {
+                scan: next_scan,
+                remaining: rem,
+            } => {
+                *remaining = rem;
+                position.pending = Some((next, next_scan));
+                return None;
+            }
+            ScanStep::Complete {
+                state,
+                remaining: rem,
+            } => {
+                *remaining = rem;
+                state
+            }
         };
         *position = SyntaxLinePosition {
             start: next,
@@ -1069,7 +1083,7 @@ mod tests {
 
     #[test]
     fn prepare_syntax_viewport_ignores_empty_ranges_when_uncached() {
-        let def = crate::syntax::SyntaxDef::new(
+        let def = SyntaxDef::new(
             "test",
             alloc::vec!["rs".into()],
             alloc::vec![],

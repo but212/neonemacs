@@ -313,6 +313,28 @@ fn weave_tree_imports_no_io_crate() {
     );
 }
 
+#[test]
+fn neonemacs_syntax_preserves_value_passing_boundaries() {
+    let syntax = Path::new(env!("CARGO_MANIFEST_DIR")).join("../neonemacs-syntax/src");
+    let hits = collect_hits(&syntax, MutSigVisitor::check_source);
+    assert!(
+        hits.is_empty(),
+        "I-12: &mut in a neonemacs-syntax signature:\n{}",
+        hits.join("\n")
+    );
+}
+
+#[test]
+fn neonemacs_syntax_imports_no_io_crate() {
+    let syntax = Path::new(env!("CARGO_MANIFEST_DIR")).join("../neonemacs-syntax/src");
+    let hits = collect_hits(&syntax, IoImportVisitor::check_source);
+    assert!(
+        hits.is_empty(),
+        "I-10: I/O import in neonemacs-syntax:\n{}",
+        hits.join("\n")
+    );
+}
+
 fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("cfg")
@@ -474,6 +496,16 @@ fn weave_tree_modules_form_no_cycle() {
     assert!(
         cycles.is_empty(),
         "I-37: module cycles in weave-tree: {cycles:?}"
+    );
+}
+
+#[test]
+fn neonemacs_syntax_modules_form_no_cycle() {
+    let syntax = Path::new(env!("CARGO_MANIFEST_DIR")).join("../neonemacs-syntax/src");
+    let cycles = mutual_pairs(&module_edges(&syntax));
+    assert!(
+        cycles.is_empty(),
+        "I-37: module cycles in neonemacs-syntax: {cycles:?}"
     );
 }
 
