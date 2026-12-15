@@ -1,9 +1,10 @@
 //! Resumable, state-only lexing for lines that cannot fit in one cache pass.
 
-use crate::{
-    Doc, LexState, SyntaxDef, is_escape_hex, is_ident_byte, is_ident_start_byte,
-    short_char_literal_len,
+use crate::Doc;
+use crate::def::{
+    SyntaxDef, is_escape_hex, is_ident_byte, is_ident_start_byte, short_char_literal_len,
 };
+use crate::token::LexState;
 use core::num::NonZeroUsize;
 
 // D-02: at most 32 entries per node and at least 16 children per non-root internal node.
@@ -161,7 +162,7 @@ impl LineStateScan {
 
     fn step(&mut self, line: &mut Line<'_>, syntax: &SyntaxDef) -> Result<(), ()> {
         let pos = self.pos;
-        let rule = syntax.data.block_comment.as_ref();
+        let rule = syntax.block_comment();
         self.mode = match self.mode {
             Mode::Open(mut probe) => {
                 let open = rule.map_or(&[][..], |r| r.open.as_bytes());
@@ -291,10 +292,10 @@ impl LineStateScan {
     fn token(&mut self, line: &mut Line<'_>, syntax: &SyntaxDef) -> Result<Mode, ()> {
         let pos = self.pos;
         let b = line.at(pos, 0)?.expect("position within line");
-        if b == b'r' && syntax.raw_strings {
+        if b == b'r' && syntax.raw_strings() {
             return Ok(Mode::RawOpen(0));
         }
-        if b == b'\'' && syntax.single_quote_char_only {
+        if b == b'\'' && syntax.single_quote_char_only() {
             let mut rest = [0; 5];
             let count = (line.end - pos - 1).min(rest.len());
             for (i, byte) in rest[..count].iter_mut().enumerate() {
