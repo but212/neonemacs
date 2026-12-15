@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+mod cursor;
 mod def;
 mod highlight;
 mod lexer;
@@ -15,5 +16,5 @@ mod token;
 pub use def::{SyntaxDef, SyntaxDefError, SyntaxRegistry};
 pub use highlight::{HighlightScratch, highlight_line, highlight_line_with_state};
 pub use line_state::{LineStateScan, ScanStep};
-pub use token::{LexState, TokenKind, TokenSpan, token_at};
+pub use token::{LexState, TokenKind, TokenSpan, TokenSpans, token_at};
 pub use weave_tree::WeaveTree as Doc;

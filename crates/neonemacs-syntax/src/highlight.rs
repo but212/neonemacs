@@ -1,21 +1,18 @@
 //! Document (`Doc`) highlighting adapter, scratch buffers, and work-budget policies (`D-01`, `D-05`, `I-31`).
 
-use alloc::vec::Vec;
-use core::ops::{ControlFlow, Range};
+use core::num::NonZeroUsize;
+use core::ops::Range;
 
 use crate::Doc;
-use crate::def::{SyntaxDef, is_ident_byte};
-use crate::lexer::LineLexer;
-use crate::token::{LexState, TokenKind, TokenSpan};
+use crate::cursor::SliceCursor;
+use crate::def::SyntaxDef;
+use crate::lexer::{ScanCursor, TokenEmit};
+use crate::token::{LexState, TokenKind, TokenSpan, TokenSpans};
 
-/// Longest accepted raw-string opener: `r`, up to 255 hashes, then `"`.
-const MAX_RAW_STRING_OPENER_BYTES: usize = u8::MAX as usize + 2;
-
-/// Reusable scratch buffers for single-line syntax highlighting (`I-12` value-passing).
+/// Reusable scratch buffer for single-line syntax highlighting (`I-12` value-passing).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HighlightScratch {
-    spans: Vec<TokenSpan>,
-    multi_buf: Vec<u8>,
+    spans: TokenSpans,
 }
 
 impl HighlightScratch {
@@ -23,70 +20,27 @@ impl HighlightScratch {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            spans: Vec::new(),
-            multi_buf: Vec::new(),
+            spans: TokenSpans::new(),
         }
     }
 
     /// Returns the run-length encoded token spans from the last `highlight_line_with_scratch` call.
     #[must_use]
     pub fn spans(&self) -> &[TokenSpan] {
-        &self.spans
+        self.spans.as_slice()
     }
 
-    /// Clears both buffers and shrinks any capacity exceeding `max_bytes`.
+    /// Clears the span buffer and shrinks any capacity exceeding `max_bytes`.
     #[must_use]
     pub fn trim_to(mut self, max_bytes: usize) -> Self {
         self.spans.clear();
-        self.multi_buf.clear();
-        let max_spans = max_bytes / core::mem::size_of::<TokenSpan>().max(1);
-        if self.spans.capacity() > max_spans {
-            self.spans.shrink_to(max_spans);
-        }
-        if self.multi_buf.capacity() > max_bytes {
-            self.multi_buf.shrink_to(max_bytes);
-        }
+        self.spans.shrink_to_bytes(max_bytes);
         self
     }
 }
 
 impl SyntaxDef {
-    /// Charge the non-resumable lexer for input bytes, delimiter probes, and word lookups.
-    #[must_use]
-    pub fn tokenization_cost(&self, len: usize) -> usize {
-        if self.heading_prefix().is_some() {
-            return len;
-        }
-        // A delimiter longer than the line fails the length check without comparing bytes.
-        let fitting_len = |d| if d <= len { d } else { 0 };
-        // A fitting delimiter can only be compared where enough bytes remain.
-        let probe_work = |d: usize| d.saturating_mul((len - d).saturating_add(1));
-        let line_comment = fitting_len(self.line_comment().map_or(0, str::len));
-        let comparisons = self.block_comment().map_or(probe_work(line_comment), |rule| {
-            let open = fitting_len(rule.open.len());
-            let close = fitting_len(rule.close.len());
-            let by_delimiter = probe_work(open)
-                .saturating_add(probe_work(close))
-                .saturating_add(probe_work(line_comment));
-            // At each position only the normal or the inside-block probes can run.
-            let normal = open.saturating_add(line_comment);
-            let inside = close.saturating_add(if rule.nested { open } else { 0 });
-            by_delimiter.min(len.saturating_mul(normal.max(inside)))
-        });
-        // Binary search uses at most ceil(log2(count)) + 1 comparisons for a nonempty list.
-        // Each comparison examines at most the identifier's bytes, and identifiers don't overlap.
-        let search_steps = |count: usize| {
-            let depth = usize::BITS - count.saturating_sub(1).leading_zeros();
-            depth as usize + usize::from(count != 0)
-        };
-        let word_work = len.saturating_mul(
-            search_steps(self.keyword_count()) + search_steps(self.type_count()),
-        );
-        len.saturating_add(comparisons).saturating_add(word_work)
-    }
-
-    /// Tokenizes a line preview only when its input and configured comparisons fit the budget.
-    /// An empty result lets the renderer draw the text without syntax styling.
+    /// Tokenizes as far into `range` as `budget` allows using the unified resumable scanner.
     #[must_use]
     pub fn highlight_line_within_budget(
         &self,
@@ -94,11 +48,20 @@ impl SyntaxDef {
         range: Range<usize>,
         start_state: LexState,
         budget: usize,
-    ) -> Vec<TokenSpan> {
-        highlight_line_impl(Some(self), text, range, start_state, Some(budget)).0
+    ) -> TokenSpans {
+        let mut spans = TokenSpans::new();
+        let _ = highlight_line_into_buf(
+            Some(self),
+            text,
+            range,
+            start_state,
+            Some(budget),
+            &mut spans,
+        );
+        spans
     }
 
-    /// Tokenizes a line preview into `scratch`, reusing its internal buffers across calls.
+    /// Tokenizes as far into `range` as `budget` allows into `scratch`, returning `(scratch, end_state)`.
     #[must_use]
     pub fn highlight_line_with_scratch(
         &self,
@@ -107,28 +70,32 @@ impl SyntaxDef {
         start_state: LexState,
         budget: usize,
         mut scratch: HighlightScratch,
-    ) -> HighlightScratch {
-        let _ = highlight_line_into_buf(
+    ) -> (HighlightScratch, LexState) {
+        let end_state = highlight_line_into_buf(
             Some(self),
             text,
             range,
             start_state,
             Some(budget),
             &mut scratch.spans,
-            &mut scratch.multi_buf,
         );
-        scratch
+        (scratch, end_state)
     }
 
-    /// Returns the uniform style for a heading-only definition, or `None` for other definitions.
-    /// A prefix probe that exceeds the budget produces `Normal` without scanning the line.
+    /// Returns `Some(TokenKind::Keyword)` when `start_state == LexState::Normal` and `line`
+    /// begins with `heading_prefix`, `Some(TokenKind::Normal)` if the prefix probe exceeds
+    /// `budget`, or `None` when normal line lexing should run.
     #[must_use]
     pub fn heading_style_within_budget(
         &self,
         text: &Doc,
         line: Range<usize>,
+        start_state: LexState,
         budget: usize,
     ) -> Option<TokenKind> {
+        if start_state != LexState::Normal {
+            return None;
+        }
         let prefix = self.heading_prefix()?.as_bytes();
         let total = text.total_bytes();
         let start = line.start.min(total);
@@ -138,18 +105,24 @@ impl SyntaxDef {
             .min(line.end)
             .min(total);
         if start >= end {
+            return None;
+        }
+        let range = start..end;
+        if range.len() > budget {
             return Some(TokenKind::Normal);
         }
-        let range = text.floor_boundary(start)..text.ceil_boundary(end);
-        Some(if range.len() <= budget {
-            heading_style(text, range, prefix)
-        } else {
-            TokenKind::Normal
-        })
+        if range.len() < prefix.len() {
+            return None;
+        }
+        SliceCursor::new(text)
+            .with_range_bytes(range, |bytes| {
+                bytes.iter().zip(prefix).all(|(&a, &b)| self.byte_eq(a, b))
+            })
+            .then_some(TokenKind::Keyword)
     }
 
-    /// Extends a visible line prefix to finish a keyword or disambiguate an opener.
-    /// Returns `None` if that requires reaching the scan limit before the physical line end.
+    /// Extends a visible line prefix to finish a keyword or disambiguate an opener,
+    /// clamped to `limit.min(line_end)`.
     #[must_use]
     pub fn highlight_preview_end(
         &self,
@@ -157,73 +130,48 @@ impl SyntaxDef {
         visible_end: usize,
         limit: usize,
         line_end: usize,
-    ) -> Option<usize> {
-        if visible_end >= limit {
-            return (line_end <= limit).then_some(line_end);
+    ) -> usize {
+        let cap = limit.min(line_end);
+        if visible_end >= cap {
+            return cap;
         }
         let word_limit = visible_end
             .saturating_add(self.max_word_bytes())
-            .min(limit);
+            .min(cap)
+            .min(text.total_bytes());
+        let mut cursor = SliceCursor::new(text);
         let mut end = visible_end;
-        while end < word_limit && text.byte_at(end).is_some_and(is_ident_byte) {
+        while end < word_limit && self.is_ident_byte(cursor.byte_at(end)) {
             end += 1;
         }
-        let raw_opener = if self.raw_strings() {
-            MAX_RAW_STRING_OPENER_BYTES
-        } else {
-            0
-        };
-        let opener = raw_opener
-            .max(self.line_comment().map_or(0, str::len))
-            .max(self.block_comment().map_or(0, |rule| rule.open.len()));
-        let lookahead = end.saturating_add(opener.saturating_sub(1)).min(line_end);
-        (lookahead < limit || (lookahead == limit && limit == line_end)).then_some(lookahead)
+        let block_max = self
+            .block_comments()
+            .iter()
+            .map(|r| r.open.len().max(r.close.len()))
+            .max()
+            .unwrap_or(0);
+        let opener = self.line_comment().map_or(0, str::len).max(block_max);
+        end.saturating_add(opener.saturating_sub(1)).min(cap)
     }
 }
 
 /// Returns run-length encoded token spans covering `range` after clamping to the document length.
-///
-/// Reads complete units at the range edges without returning their extra bytes.
-/// The lexer borrows the input bytes when they reside within a single `ByteSlice`.
 #[must_use]
-pub fn highlight_line(
-    syntax: Option<&SyntaxDef>,
-    doc: &Doc,
-    range: Range<usize>,
-) -> Vec<TokenSpan> {
+pub fn highlight_line(syntax: Option<&SyntaxDef>, doc: &Doc, range: Range<usize>) -> TokenSpans {
     highlight_line_with_state(syntax, doc, range, LexState::Normal).0
 }
 
 /// Pure state-transition line highlighter: tokenizes `range` starting from `start_state`
-/// and returns `(spans, end_state)` (I-31).
+/// and returns `(spans, end_state)` (`I-31`).
 #[must_use]
 pub fn highlight_line_with_state(
     syntax: Option<&SyntaxDef>,
     doc: &Doc,
     range: Range<usize>,
     start_state: LexState,
-) -> (Vec<TokenSpan>, LexState) {
-    highlight_line_impl(syntax, doc, range, start_state, None)
-}
-
-fn highlight_line_impl(
-    syntax: Option<&SyntaxDef>,
-    doc: &Doc,
-    range: Range<usize>,
-    start_state: LexState,
-    budget: Option<usize>,
-) -> (Vec<TokenSpan>, LexState) {
-    let mut spans = Vec::new();
-    let mut multi_buf = Vec::new();
-    let end_state = highlight_line_into_buf(
-        syntax,
-        doc,
-        range,
-        start_state,
-        budget,
-        &mut spans,
-        &mut multi_buf,
-    );
+) -> (TokenSpans, LexState) {
+    let mut spans = TokenSpans::new();
+    let end_state = highlight_line_into_buf(syntax, doc, range, start_state, None, &mut spans);
     (spans, end_state)
 }
 
@@ -233,8 +181,7 @@ fn highlight_line_into_buf(
     range: Range<usize>,
     start_state: LexState,
     budget: Option<usize>,
-    spans: &mut Vec<TokenSpan>,
-    multi_buf: &mut Vec<u8>,
+    spans: &mut TokenSpans,
 ) -> LexState {
     let total = doc.total_bytes();
     let start = range.start.min(total);
@@ -243,135 +190,49 @@ fn highlight_line_into_buf(
         spans.clear();
         return start_state;
     }
-    let len = end - start;
     let Some(syntax) = syntax else {
-        spans.clear();
-        spans.push(TokenSpan {
-            end: len,
-            kind: TokenKind::Normal,
-        });
-        return LexState::Normal;
+        return fill_uniform_spans(spans, end - start, TokenKind::Normal);
     };
-
-    let aligned_start = doc.floor_boundary(start);
-    let aligned = aligned_start..doc.ceil_boundary(end);
-    if budget.is_some_and(|limit| syntax.tokenization_cost(aligned.len()) > limit) {
+    if budget == Some(0) {
         spans.clear();
         return start_state;
     }
-    let end_state = highlight_aligned_into(syntax, doc, aligned, start_state, spans, multi_buf);
-    clip_spans(spans, start - aligned_start, len);
-    end_state
+    let buf = core::mem::take(spans);
+    let mut sink = TokenEmit::new(start, buf);
+    let (cursor, _) = ScanCursor::new(start, start_state).run(
+        doc,
+        syntax,
+        start..end,
+        budget,
+        false,
+        Some(&mut sink),
+    );
+    *spans = sink.into_spans();
+    cursor.line_state(syntax)
 }
 
-fn clip_spans(spans: &mut Vec<TokenSpan>, skip: usize, len: usize) {
-    if len == 0 {
-        spans.clear();
-        return;
+fn fill_uniform_spans(spans: &mut TokenSpans, len: usize, kind: TokenKind) -> LexState {
+    spans.clear();
+    if let Some(len) = NonZeroUsize::new(len) {
+        spans.push_mut(len, kind);
     }
-    let mut write_idx = 0;
-    for read_idx in 0..spans.len() {
-        let span = spans[read_idx];
-        if span.end <= skip {
-            continue;
-        }
-        let end = (span.end - skip).min(len);
-        spans[write_idx] = TokenSpan {
-            end,
-            kind: span.kind,
-        };
-        write_idx += 1;
-        if end == len {
-            break;
-        }
-    }
-    spans.truncate(write_idx);
-}
-
-fn highlight_aligned_into(
-    syntax: &SyntaxDef,
-    doc: &Doc,
-    range: Range<usize>,
-    start_state: LexState,
-    spans: &mut Vec<TokenSpan>,
-    multi_buf: &mut Vec<u8>,
-) -> LexState {
-    if let Some(prefix) = syntax.heading_prefix() {
-        spans.clear();
-        spans.push(TokenSpan {
-            end: range.len(),
-            kind: heading_style(doc, range, prefix.as_bytes()),
-        });
-        return LexState::Normal;
-    }
-    let len = range.len();
-
-    let mut single_slice_state: Option<LexState> = None;
-    multi_buf.clear();
-    let _ = doc.try_for_each_slice(range, |chunk| {
-        if multi_buf.is_empty() && chunk.len() == len {
-            let buf = core::mem::take(spans);
-            let (out, state) = LineLexer::new_with_buf(syntax, chunk, start_state, buf).tokenize();
-            *spans = out;
-            single_slice_state = Some(state);
-            return ControlFlow::Break(());
-        }
-        if multi_buf.is_empty() {
-            multi_buf.reserve(len);
-        }
-        multi_buf.extend_from_slice(chunk);
-        ControlFlow::Continue(())
-    });
-
-    single_slice_state.unwrap_or_else(|| {
-        let buf = core::mem::take(spans);
-        let (out, state) = LineLexer::new_with_buf(syntax, multi_buf, start_state, buf).tokenize();
-        *spans = out;
-        state
-    })
-}
-
-fn heading_style(doc: &Doc, range: Range<usize>, prefix: &[u8]) -> TokenKind {
-    let mut matched = 0usize;
-    let mut is_heading = false;
-    if range.len() >= prefix.len() {
-        let _ = doc.try_for_each_slice(range, |chunk| {
-            let need = prefix.len() - matched;
-            let take = chunk.len().min(need);
-            if chunk[..take] != prefix[matched..matched + take] {
-                return ControlFlow::Break(());
-            }
-            matched += take;
-            if matched == prefix.len() {
-                is_heading = true;
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        });
-    }
-    if is_heading {
-        TokenKind::Keyword
-    } else {
-        TokenKind::Normal
-    }
+    LexState::Normal
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::borrow::ToOwned;
-    use alloc::string::{String, ToString};
+    use alloc::string::ToString;
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use super::*;
     use crate::def::SyntaxRegistry;
 
     fn expand(spans: &[TokenSpan]) -> Vec<TokenKind> {
         let mut out = Vec::new();
-        let mut prev = 0;
-        for span in spans {
-            assert!(span.end > prev, "spans must strictly advance: {spans:?}");
-            out.resize(span.end, span.kind);
-            prev = span.end;
+        for &span in spans {
+            out.resize(out.len() + span.len().get(), span.kind());
         }
         out
     }
@@ -443,185 +304,76 @@ mod tests {
     }
 
     #[test]
-    fn budget_charges_complete_utf8_units_but_returns_only_requested_bytes() {
-        let def = heading_def("notes", Some("가"));
-        let doc = Doc::from_bytes("가".as_bytes());
+    fn budget_tokenizes_prefix_and_zero_budget_is_empty() {
+        let def = syntax_with("notes", "md", None, &["let"], &[]);
+        let doc = Doc::from_bytes(b"let x = 1");
         assert!(
-            def.highlight_line_within_budget(&doc, 1..2, LexState::Normal, 2)
+            def.highlight_line_within_budget(&doc, 0..9, LexState::Normal, 0)
                 .is_empty()
         );
-        assert_eq!(
-            expand(&def.highlight_line_within_budget(&doc, 1..2, LexState::Normal, 3)),
-            [TokenKind::Keyword]
-        );
+        // 4 steps: 'l', 'e', 't', and ' ' finishes the "let" identifier.
+        let prefix = def.highlight_line_within_budget(&doc, 0..9, LexState::Normal, 4);
+        assert_eq!(prefix.total_len(), 3);
+        assert_eq!(expand(&prefix), [TokenKind::Keyword; 3]);
     }
 
     #[test]
-    fn preview_stops_at_the_scan_limit_unless_it_is_the_line_end() {
+    fn preview_clamps_to_scan_limit_and_line_end() {
         let def = syntax_with("preview-limit", "test", None, &["let"], &[]);
         let text = Doc::from_bytes(b"let example");
         let end = text.total_bytes();
-        assert_eq!(def.highlight_preview_end(&text, 4, 4, end), None);
-        assert_eq!(def.highlight_preview_end(&text, 5, 4, end), None);
-        assert_eq!(def.highlight_preview_end(&text, end, end, end), Some(end));
+        assert_eq!(def.highlight_preview_end(&text, 4, 4, end), 4);
+        assert_eq!(def.highlight_preview_end(&text, 5, 4, end), 4);
+        assert_eq!(def.highlight_preview_end(&text, end, end, end), end);
     }
 
     #[test]
-    fn preview_finishes_a_word_from_either_dictionary() {
-        let text = Doc::from_bytes(b"LongWord rest");
-        for (keywords, types) in [
-            (&["let"][..], &["LongWord"][..]),
-            (&["LongWord"][..], &["let"][..]),
-        ] {
-            let def = syntax_with("test", "test", None, keywords, types);
-            assert_eq!(
-                def.highlight_preview_end(&text, 2, 10, text.total_bytes()),
-                Some(8)
-            );
-        }
-    }
-
-    #[test]
-    fn delimiters_that_fit_at_most_once_do_not_suppress_keywords() {
-        let mut line = [b' '; 512];
-        line[..3].copy_from_slice(b"let");
-        let doc = Doc::from_bytes(&line);
-        let syntax = |line_comment: Option<String>| {
-            syntax_with("demo", "demo", line_comment.as_deref(), &["let"], &[])
-        };
-        for len in [line.len(), line.len() + 1] {
-            let long = "#".repeat(len);
-            for (kind, def) in [
-                ("line comment", syntax(Some(long.clone()))),
-                (
-                    "block opener",
-                    syntax(None)
-                        .with_block_comment(long.as_str(), "*/", true)
-                        .unwrap(),
-                ),
-                (
-                    "block closer",
-                    syntax(None)
-                        .with_block_comment("/*", long.as_str(), false)
-                        .unwrap(),
-                ),
-            ] {
-                let preview = expand(&def.highlight_line_within_budget(
-                    &doc,
-                    0..line.len(),
-                    LexState::Normal,
-                    256 * 1024,
-                ));
-                assert_eq!(preview.first(), Some(&TokenKind::Keyword), "{kind}, {len}");
-            }
-        }
-    }
-
-    #[test]
-    fn heading_prefix_colors_the_whole_line_and_nothing_else() {
+    fn heading_prefix_and_case_insensitive_comment_work_uniformly() {
         let def = heading_def("notes", Some("#"));
-        let heading = expand(&highlight_line(Some(&def), &Doc::from_bytes(b"# let"), 0..5));
-        assert!(heading.iter().all(|t| *t == TokenKind::Keyword));
-        let other = expand(&highlight_line(
-            Some(&def),
-            &Doc::from_bytes(b"x # let"),
-            0..7,
-        ));
-        assert!(other.iter().all(|t| *t == TokenKind::Normal));
+        let doc = Doc::from_bytes(b"# let x");
+        let tokens = expand(&highlight_line(Some(&def), &doc, 0..doc.total_bytes()));
+        assert!(tokens.iter().all(|&t| t == TokenKind::Keyword));
+
+        let sql = SyntaxDef::new(
+            "sql",
+            vec!["sql".into()],
+            vec![],
+            Some("REM ".into()),
+            vec!["SELECT".into()],
+            vec![],
+            true,
+        );
+        let doc2 = Doc::from_bytes(b"rem comment");
+        let tokens2 = expand(&highlight_line(Some(&sql), &doc2, 0..doc2.total_bytes()));
+        assert!(tokens2.iter().all(|&t| t == TokenKind::Comment));
     }
 
     #[test]
-    fn a_syntax_named_markdown_has_no_special_case_without_heading_prefix() {
-        let def = heading_def("markdown", None);
-        let heading = expand(&highlight_line(Some(&def), &Doc::from_bytes(b"# x"), 0..3));
-        assert!(heading.iter().all(|t| *t == TokenKind::Normal));
-        let kw = expand(&highlight_line(Some(&def), &Doc::from_bytes(b"let"), 0..3));
-        assert!(kw.iter().all(|t| *t == TokenKind::Keyword));
-    }
-
-    #[test]
-    fn empty_or_inverted_range_inside_multibyte_char_returns_empty() {
-        let def = heading_def("notes", Some("#"));
-        let doc = Doc::from_bytes("가".as_bytes());
-        assert!(highlight_line(None, &doc, 1..1).is_empty());
-        assert!(highlight_line(Some(&def), &doc, 1..1).is_empty());
-        assert!(highlight_line(None, &doc, Range { start: 2, end: 1 }).is_empty());
-        assert!(highlight_line(Some(&def), &doc, Range { start: 2, end: 1 }).is_empty());
-    }
-
-    #[test]
-    fn highlight_line_with_scratch_matches_within_budget_and_reuses_capacity() {
-        let def = SyntaxDef::new(
-            "rust",
-            vec!["rs".to_string()],
-            Vec::new(),
-            Some("//".to_string()),
-            vec!["let".to_string(), "fn".to_string()],
-            vec!["usize".to_string()],
+    fn custom_ident_extra_numbers_and_quotes_work() {
+        let lisp = SyntaxDef::new(
+            "lisp",
+            vec!["el".into()],
+            vec![],
+            Some(";".into()),
+            vec!["defun".into(), "let-values".into()],
+            vec![],
             false,
-        );
-        let long_line = "let x: usize = 42; // trailing comment";
-        let short_line = "fn main() {}";
-        let half = long_line.len() / 2;
-        let doc_multi = Doc::from_bytes(&long_line.as_bytes()[..half])
-            .apply(weave_tree::Replace {
-                offset: half,
-                delete_len: 0,
-                insert: Doc::from_bytes(&long_line.as_bytes()[half..]),
-            })
-            .expect("valid insert")
-            .0;
+        )
+        .with_ident_extra(b"-?!")
+        .with_string_quotes(b"\"");
 
-        let expected_long = def.highlight_line_within_budget(
-            &doc_multi,
-            0..long_line.len(),
-            LexState::Normal,
-            4096,
-        );
-        let mut scratch = HighlightScratch::new();
-        scratch = def.highlight_line_with_scratch(
-            &doc_multi,
-            0..long_line.len(),
-            LexState::Normal,
-            4096,
-            scratch,
-        );
-        assert_eq!(scratch.spans(), expected_long.as_slice());
-        assert!(scratch.spans().len() < long_line.len());
-        let cap_after_long = scratch.spans.capacity();
-        assert!(cap_after_long >= expected_long.len());
-
-        let doc_short = Doc::from_bytes(short_line.as_bytes());
-        let expected_short = def.highlight_line_within_budget(
-            &doc_short,
-            0..short_line.len(),
-            LexState::Normal,
-            4096,
-        );
-        scratch = def.highlight_line_with_scratch(
-            &doc_short,
-            0..short_line.len(),
-            LexState::Normal,
-            4096,
-            scratch,
-        );
-        assert_eq!(scratch.spans(), expected_short.as_slice());
-        assert_eq!(scratch.spans.capacity(), cap_after_long);
-
-        // Over-budget clears spans without losing capacity.
-        scratch = def.highlight_line_with_scratch(
-            &doc_multi,
-            0..long_line.len(),
-            LexState::Normal,
-            1,
-            scratch,
-        );
-        assert!(scratch.spans().is_empty());
-
-        // trim_to shrinks oversized buffers down to cap.
-        scratch = scratch.trim_to(16);
-        assert!(scratch.spans().is_empty());
-        assert!(scratch.spans.capacity() <= 1);
-        assert!(scratch.multi_buf.capacity() <= 16);
+        let line = b"(defun 'sym let-values 1.5e-3 1..2 \"hi\")";
+        let doc = Doc::from_bytes(line);
+        let spans = highlight_line(Some(&lisp), &doc, 0..line.len());
+        let tokens = expand(&spans);
+        assert_eq!(tokens[1], TokenKind::Keyword); // defun
+        assert_eq!(tokens[7], TokenKind::Normal); // 'sym not a string!
+        assert_eq!(tokens[12], TokenKind::Keyword); // let-values
+        assert_eq!(tokens[23], TokenKind::Number); // 1.5e-3
+        assert_eq!(tokens[28], TokenKind::Number); // '3'
+        assert_eq!(tokens[30], TokenKind::Number); // '1'
+        assert_eq!(tokens[31], TokenKind::Normal); // '.'
+        assert_eq!(tokens[33], TokenKind::Number); // '2'
+        assert_eq!(tokens[35], TokenKind::String); // "hi"
     }
 }

@@ -259,7 +259,8 @@ mod tests {
             });
         let ed = (0..7).fold(ed, |ed, _| scroll_with_areas(ed, 40, 3).0);
         let block = Some(LexState::BlockComment {
-            depth: core::num::NonZeroUsize::MIN,
+            rule: 0,
+            depth: core::num::NonZeroU32::MIN,
         });
         assert_eq!(ed.buffer().syntax_start_state(&def, near), block);
         assert_eq!(ed.buffer().syntax_start_state(&def, far), block);
@@ -385,7 +386,8 @@ mod tests {
         assert_eq!(
             ed.buffer().syntax_start_state(&def, 1),
             Some(LexState::BlockComment {
-                depth: core::num::NonZeroUsize::MIN,
+                rule: 0,
+                depth: core::num::NonZeroU32::MIN,
             })
         );
     }

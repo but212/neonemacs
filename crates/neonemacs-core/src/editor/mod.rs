@@ -1099,7 +1099,6 @@ mod tests {
         use crate::render;
         use alloc::vec;
         use alloc::vec::Vec;
-        use core::num::NonZeroUsize;
         use neonemacs_syntax::{LexState, SyntaxDef};
 
         let c_style = SyntaxDef::new(
@@ -1133,7 +1132,8 @@ mod tests {
             });
         let ed = render::scroll_with_areas(ed, 20, 6).0;
         let block = LexState::BlockComment {
-            depth: NonZeroUsize::MIN,
+            rule: 0,
+            depth: core::num::NonZeroU32::MIN,
         };
         assert_eq!(ed.buffer().syntax_start_state(&c_style, 1), Some(block));
 

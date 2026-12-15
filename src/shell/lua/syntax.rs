@@ -139,8 +139,8 @@ mod tests {
 
     fn expand(spans: &[TokenSpan]) -> Vec<TokenKind> {
         let mut out = Vec::new();
-        for span in spans {
-            out.resize(span.end, span.kind);
+        for &span in spans {
+            out.resize(out.len() + span.len().get(), span.kind());
         }
         out
     }
@@ -291,7 +291,8 @@ mod tests {
         assert_eq!(
             s1,
             LexState::BlockComment {
-                depth: NonZeroUsize::MIN
+                rule: 0,
+                depth: core::num::NonZeroU32::MIN
             }
         );
         assert!(expand(&t1).iter().all(|&t| t == TokenKind::Comment));
@@ -334,7 +335,8 @@ mod tests {
             assert_eq!(
                 next,
                 LexState::BlockComment {
-                    depth: NonZeroUsize::new(depth).unwrap()
+                    rule: 0,
+                    depth: core::num::NonZeroU32::new(depth).unwrap()
                 }
             );
             state = next;

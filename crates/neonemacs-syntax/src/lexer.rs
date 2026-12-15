@@ -1,548 +1,837 @@
-//! Pure state-transition single-line byte-slice lexer (`I-31`).
+//! Unified resumable single-line byte-slice lexer (`I-31`).
 
-use alloc::vec::Vec;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU32, NonZeroUsize};
+use core::ops::Range;
 
-use crate::def::{
-    SyntaxDef, is_escape_hex, is_ident_byte, is_ident_start_byte, short_char_literal_len,
-};
-use crate::token::{LexState, TokenKind, TokenSpan};
+use crate::Doc;
+use crate::cursor::SliceCursor;
+use crate::def::SyntaxDef;
+use crate::token::{LexState, TokenKind, TokenSpans};
 
-/// Pure state-transition single-line lexer (I-31).
-pub(crate) struct LineLexer<'a> {
-    bytes: &'a [u8],
-    syntax: &'a SyntaxDef,
-    out: Vec<TokenSpan>,
-    emitted_pos: usize,
-    pos: usize,
-    state: LexState,
-    comment_bytes: Option<&'a [u8]>,
+// D-02: at most 32 entries per node and at least 16 children per non-root internal node.
+pub(crate) const SLICE_SEEK_WORK: usize = 32 * (1 + usize::BITS as usize / 4);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefixKind {
+    Heading,
+    BlockOpen(u32),
+    LineComment,
 }
 
-impl<'a> LineLexer<'a> {
-    pub(crate) fn new_with_buf(
-        syntax: &'a SyntaxDef,
-        bytes: &'a [u8],
-        state: LexState,
-        mut out: Vec<TokenSpan>,
-    ) -> Self {
-        out.clear();
-        let comment_bytes = syntax
-            .line_comment()
-            .filter(|p| !p.is_empty())
-            .map(str::as_bytes);
-        Self {
-            bytes,
-            syntax,
-            out,
-            emitted_pos: 0,
-            pos: 0,
-            state,
-            comment_bytes,
+impl PrefixKind {
+    fn next(self, syntax: &SyntaxDef) -> Option<Self> {
+        match self {
+            Self::Heading => {
+                if syntax.block_comments().is_empty() {
+                    Some(Self::LineComment)
+                } else {
+                    Some(Self::BlockOpen(0))
+                }
+            }
+            Self::BlockOpen(idx) => {
+                let next = idx as usize + 1;
+                if next < syntax.block_comments().len() {
+                    Some(Self::BlockOpen(next as u32))
+                } else {
+                    Some(Self::LineComment)
+                }
+            }
+            Self::LineComment => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NumberPhase {
+    RadixPrefix,
+    Digits { has_dot: bool, has_exp: bool },
+    ExpSign,
+    ExpDigits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Prefix {
+        kind: PrefixKind,
+        matched: u32,
+        after_ident: bool,
+    },
+    Token {
+        after_ident: bool,
+    },
+    Ident {
+        start: usize,
+    },
+    Number {
+        start: usize,
+        phase: NumberPhase,
+    },
+    Quote {
+        start: usize,
+        quote: u8,
+        escaped: bool,
+    },
+    UnicodeChar {
+        start: usize,
+        ahead: usize,
+        has_hex: bool,
+    },
+    Block {
+        start: usize,
+        rule: u32,
+        depth: NonZeroU32,
+        opening: bool,
+        matched: u32,
+    },
+    RawOpen {
+        start: usize,
+        hashes: usize,
+    },
+    Raw {
+        start: usize,
+        hashes: usize,
+    },
+    RawClose {
+        start: usize,
+        hashes: usize,
+        matched: usize,
+    },
+}
+
+impl Mode {
+    pub(crate) const fn normal(after_ident: bool) -> Self {
+        Self::Prefix {
+            kind: PrefixKind::BlockOpen(0),
+            matched: 0,
+            after_ident,
         }
     }
 
-    fn emit_raw(&mut self, end: usize, kind: TokenKind) {
-        if end <= self.emitted_pos {
+    pub(crate) fn line_state(self, syntax: &SyntaxDef) -> LexState {
+        match self {
+            Self::Block { rule, depth, .. } => LexState::BlockComment { rule, depth },
+            Self::Raw { hashes, .. } | Self::RawClose { hashes, .. } => {
+                LexState::RawString { hashes }
+            }
+            Self::Quote { quote, .. } if syntax.multiline_strings() => {
+                LexState::QuotedString { quote }
+            }
+            _ => LexState::Normal,
+        }
+    }
+
+    pub(crate) const fn from_line_state(start: usize, state: LexState) -> Self {
+        match state {
+            LexState::Normal => Self::Prefix {
+                kind: PrefixKind::Heading,
+                matched: 0,
+                after_ident: false,
+            },
+            LexState::BlockComment { rule, depth } => Self::Block {
+                start,
+                rule,
+                depth,
+                opening: false,
+                matched: 0,
+            },
+            LexState::RawString { hashes } => Self::Raw { start, hashes },
+            LexState::QuotedString { quote } => Self::Quote {
+                start,
+                quote,
+                escaped: false,
+            },
+        }
+    }
+}
+
+pub(crate) struct Line<'a> {
+    pub(crate) cursor: SliceCursor<'a>,
+    pub(crate) end: usize,
+    pub(crate) budget: Option<usize>,
+    pub(crate) charge_slice_seek: bool,
+}
+
+impl<'a> Line<'a> {
+    pub(crate) const fn new(
+        doc: &'a Doc,
+        end: usize,
+        budget: Option<usize>,
+        charge_slice_seek: bool,
+    ) -> Self {
+        Self {
+            cursor: SliceCursor::new(doc),
+            end,
+            budget,
+            charge_slice_seek,
+        }
+    }
+
+    pub(crate) fn at(&mut self, pos: usize, ahead: usize) -> Result<Option<u8>, ()> {
+        let Some(offset) = pos.checked_add(ahead).filter(|&offset| offset < self.end) else {
+            return Ok(None);
+        };
+        if let Some(tail) = self.cursor.cached_slice_from(offset) {
+            return Ok(Some(tail[0]));
+        }
+        if self.charge_slice_seek
+            && let Some(ref mut budget) = self.budget
+        {
+            *budget = budget.checked_sub(SLICE_SEEK_WORK).ok_or(())?;
+        }
+        Ok(Some(self.cursor.seek_from(offset)[0]))
+    }
+
+    fn charge_step(&mut self) -> bool {
+        match self.budget {
+            Some(0) => false,
+            Some(ref mut b) => {
+                *b -= 1;
+                true
+            }
+            None => true,
+        }
+    }
+
+    fn refund_step(&mut self) {
+        if let Some(ref mut b) = self.budget {
+            *b += 1;
+        }
+    }
+}
+
+pub(crate) struct TokenEmit {
+    base: usize,
+    emitted_pos: usize,
+    spans: TokenSpans,
+}
+
+impl TokenEmit {
+    pub(crate) fn new(base: usize, mut spans: TokenSpans) -> Self {
+        spans.clear();
+        Self {
+            base,
+            emitted_pos: base,
+            spans,
+        }
+    }
+
+    pub(crate) fn into_spans(self) -> TokenSpans {
+        self.spans
+    }
+
+    fn emit_raw(&mut self, abs_end: usize, kind: TokenKind) {
+        let Some(delta) = abs_end
+            .checked_sub(self.emitted_pos)
+            .and_then(NonZeroUsize::new)
+        else {
+            return;
+        };
+        self.spans.push_mut(delta, kind);
+        self.emitted_pos = abs_end;
+    }
+
+    fn push_span(&mut self, abs_start: usize, abs_end: usize, kind: TokenKind) {
+        if abs_start >= abs_end {
             return;
         }
-        if let Some(last) = self.out.last_mut()
-            && last.kind == kind
-        {
-            last.end = end;
-        } else {
-            self.out.push(TokenSpan { end, kind });
+        if abs_start > self.emitted_pos {
+            self.emit_raw(abs_start, TokenKind::Normal);
         }
-        self.emitted_pos = end;
+        self.emit_raw(abs_end, kind);
     }
 
-    fn push_span(&mut self, start: usize, end: usize, kind: TokenKind) {
+    fn finish_ident(&mut self, cursor: &mut SliceCursor<'_>, syntax: &SyntaxDef, start: usize, end: usize) {
         if start >= end {
             return;
         }
-        if start > self.emitted_pos {
-            self.emit_raw(start, TokenKind::Normal);
+        let kind = cursor.with_range_bytes(start..end, |word_bytes| {
+            let word = core::str::from_utf8(word_bytes).unwrap_or("");
+            syntax.classify_word(word)
+        });
+        if let Some(kind) = kind {
+            self.push_span(start, end, kind);
         }
-        self.emit_raw(end, kind);
     }
 
-    pub(crate) fn tokenize(mut self) -> (Vec<TokenSpan>, LexState) {
-        let n = self.bytes.len();
-        while self.pos < n {
-            match self.state {
-                LexState::BlockComment { depth } => {
-                    self = self.continue_block_comment(depth);
-                    continue;
-                }
-                LexState::RawString { hashes } => {
-                    self = self.continue_raw_string(hashes);
-                    continue;
-                }
-                LexState::Normal => {}
+    pub(crate) fn flush_tail(
+        &mut self,
+        scan: &ScanCursor,
+        cursor: &mut SliceCursor<'_>,
+        syntax: &SyntaxDef,
+        line_end: usize,
+    ) {
+        let end = scan.pos.min(line_end);
+        match scan.mode {
+            Mode::Ident { start } if scan.pos >= line_end => {
+                self.finish_ident(cursor, syntax, start, end);
             }
-            let (next, entered_block) = self.start_block_comment();
-            self = next;
-            if entered_block {
-                continue;
-            }
-            let (next, done) = self.consume_comment();
-            self = next;
-            if done {
-                break;
-            }
-            let (next, started_raw) = self.start_raw_string();
-            self = next;
-            if started_raw {
-                continue;
-            }
-            let (next, matched_str) = self.consume_string();
-            self = next;
-            if matched_str {
-                continue;
-            }
-            let (next, matched_num) = self.consume_number();
-            self = next;
-            if matched_num {
-                continue;
-            }
-            let (next, matched_ident) = self.consume_ident();
-            self = next;
-            if matched_ident {
-                continue;
-            }
-            self.pos += 1;
+            Mode::Block { start, .. } => self.push_span(start, end, TokenKind::Comment),
+            Mode::Raw { start, .. }
+            | Mode::RawClose { start, .. }
+            | Mode::Quote { start, .. } => self.push_span(start, end, TokenKind::String),
+            Mode::Number { start, .. } => self.push_span(start, end, TokenKind::Number),
+            _ => {}
         }
-        if self.emitted_pos < n {
-            self.emit_raw(n, TokenKind::Normal);
-        }
-        (self.out, self.state)
-    }
-
-    fn start_block_comment(mut self) -> (Self, bool) {
-        let Some(rule) = self.syntax.block_comment() else {
-            return (self, false);
-        };
-        let open = rule.open.as_bytes();
-        if self.bytes[self.pos..].starts_with(open) {
-            let start = self.pos;
-            let end = start + open.len();
-            self.push_span(start, end, TokenKind::Comment);
-            self.pos = end;
-            self.state = LexState::BlockComment {
-                depth: NonZeroUsize::MIN,
-            };
-            (self, true)
-        } else {
-            (self, false)
-        }
-    }
-
-    fn continue_block_comment(mut self, depth: NonZeroUsize) -> Self {
-        let Some(rule) = self.syntax.block_comment() else {
-            self.state = LexState::Normal;
-            return self;
-        };
-        let (open, close) = (rule.open.as_bytes(), rule.close.as_bytes());
-        let start = self.pos;
-        let mut depth = depth.get();
-        while self.pos < self.bytes.len() && depth > 0 {
-            let rest = &self.bytes[self.pos..];
-            if rest.starts_with(close) {
-                self.pos += close.len();
-                depth -= 1;
-            } else if rule.nested && rest.starts_with(open) {
-                self.pos += open.len();
-                depth = depth.saturating_add(1);
-            } else {
-                self.pos += 1;
-            }
-        }
-        self.push_span(start, self.pos, TokenKind::Comment);
-        self.state = NonZeroUsize::new(depth)
-            .map_or(LexState::Normal, |depth| LexState::BlockComment { depth });
-        self
-    }
-
-    fn start_raw_string(mut self) -> (Self, bool) {
-        if !self.syntax.raw_strings() || self.bytes[self.pos] != b'r' {
-            return (self, false);
-        }
-        let mut j = self.pos + 1;
-        let n = self.bytes.len();
-        let mut hashes: usize = 0;
-        while j < n && self.bytes[j] == b'#' {
-            hashes += 1;
-            j += 1;
-        }
-        if j < n
-            && self.bytes[j] == b'"'
-            && let Ok(hashes) = u8::try_from(hashes)
-        {
-            let start = self.pos;
-            let end = j + 1;
-            self.push_span(start, end, TokenKind::String);
-            self.pos = end;
-            self.state = LexState::RawString { hashes };
-            (self, true)
-        } else {
-            (self, false)
-        }
-    }
-
-    fn continue_raw_string(mut self, hashes: u8) -> Self {
-        let n = self.bytes.len();
-        let needed = usize::from(hashes);
-        let start = self.pos;
-        let mut j = self.pos;
-        while j < n {
-            let Some(rel) = memchr::memchr(b'"', &self.bytes[j..]) else {
-                break;
-            };
-            let quote_at = j + rel;
-            let after_quote = quote_at + 1;
-            if after_quote + needed <= n
-                && self.bytes[after_quote..after_quote + needed]
-                    .iter()
-                    .all(|&b| b == b'#')
-            {
-                let end = after_quote + needed;
-                self.push_span(start, end, TokenKind::String);
-                self.pos = end;
-                self.state = LexState::Normal;
-                return self;
-            }
-            j = after_quote;
-        }
-        self.push_span(start, n, TokenKind::String);
-        self.pos = n;
-        self
-    }
-
-    fn consume_comment(mut self) -> (Self, bool) {
-        if let Some(prefix) = self.comment_bytes
-            && self.bytes[self.pos..].starts_with(prefix)
-        {
-            let start = self.pos;
-            self.push_span(start, self.bytes.len(), TokenKind::Comment);
-            (self, true)
-        } else {
-            (self, false)
-        }
-    }
-
-    fn consume_string(mut self) -> (Self, bool) {
-        let b = self.bytes[self.pos];
-        if b != b'"' && b != b'\'' && b != b'`' {
-            return (self, false);
-        }
-        if b == b'\'' && self.syntax.single_quote_char_only() {
-            return self.consume_single_quote_char_or_lifetime();
-        }
-        let quote = b;
-        let start = self.pos;
-        let mut j = self.pos + 1;
-        let n = self.bytes.len();
-        while j < n {
-            let Some(offset) = memchr::memchr2(quote, b'\\', &self.bytes[j..]) else {
-                j = n;
-                break;
-            };
-            j += offset;
-            if self.bytes[j] == b'\\' {
-                j = (j + 2).min(n);
-            } else {
-                j += 1;
-                break;
-            }
-        }
-        self.push_span(start, j, TokenKind::String);
-        self.pos = j;
-        (self, true)
-    }
-
-    fn consume_single_quote_char_or_lifetime(mut self) -> (Self, bool) {
-        if let Some(end) = self.char_literal_end() {
-            let start = self.pos;
-            self.push_span(start, end, TokenKind::String);
-            self.pos = end;
-            return (self, true);
-        }
-        // Not a char literal: consume `'` and any attached lifetime/label identifier as Normal
-        // so `'static` is not highlighted as a keyword.
-        self.pos += 1;
-        let n = self.bytes.len();
-        while self.pos < n && is_ident_byte(self.bytes[self.pos]) {
-            self.pos += 1;
-        }
-        (self, true)
-    }
-
-    fn char_literal_end(&self) -> Option<usize> {
-        let rest = &self.bytes[self.pos + 1..];
-        if let Some(hex) = rest.strip_prefix(b"\\u{") {
-            let k = hex.iter().take_while(|b| is_escape_hex(**b)).count();
-            return hex[k..].starts_with(b"}'").then_some(self.pos + k + 6);
-        }
-        short_char_literal_len(rest).map(|len| self.pos + len)
-    }
-
-    fn consume_number(mut self) -> (Self, bool) {
-        let b = self.bytes[self.pos];
-        if !b.is_ascii_digit() || (self.pos > 0 && is_ident_byte(self.bytes[self.pos - 1])) {
-            return (self, false);
-        }
-        let start = self.pos;
-        let mut j = self.pos;
-        let n = self.bytes.len();
-        while j < n
-            && (self.bytes[j].is_ascii_alphanumeric()
-                || self.bytes[j] == b'_'
-                || self.bytes[j] == b'.')
-        {
-            j += 1;
-        }
-        self.push_span(start, j, TokenKind::Number);
-        self.pos = j;
-        (self, true)
-    }
-
-    fn consume_ident(mut self) -> (Self, bool) {
-        let b = self.bytes[self.pos];
-        if !is_ident_start_byte(b) {
-            return (self, false);
-        }
-        let start = self.pos;
-        let n = self.bytes.len();
-        while self.pos < n && is_ident_byte(self.bytes[self.pos]) {
-            self.pos += 1;
-        }
-        let word_bytes = &self.bytes[start..self.pos];
-        let word = core::str::from_utf8(word_bytes).unwrap_or("");
-        let target_kind = if self.syntax.is_keyword(word) {
-            Some(TokenKind::Keyword)
-        } else if self.syntax.is_type(word) {
-            Some(TokenKind::Type)
-        } else {
-            None
-        };
-        if let Some(kind) = target_kind {
-            self.push_span(start, self.pos, kind);
-        }
-        (self, true)
+        self.push_span(self.emitted_pos.max(self.base), end, TokenKind::Normal);
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-    use alloc::vec;
+fn match_prefix(
+    matched: &mut u32,
+    line: &mut Line<'_>,
+    syntax: &SyntaxDef,
+    pos: usize,
+    pattern: &[u8],
+) -> Result<Option<bool>, ()> {
+    if pattern.is_empty() || pattern.len() > line.end - pos {
+        return Ok(Some(false));
+    }
+    let idx = *matched as usize;
+    let Some(b) = line.at(pos, idx)? else {
+        return Ok(Some(false));
+    };
+    if !syntax.byte_eq(b, pattern[idx]) {
+        return Ok(Some(false));
+    }
+    *matched += 1;
+    Ok((idx + 1 == pattern.len()).then_some(true))
+}
 
-    use super::*;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScanCursor {
+    pos: usize,
+    mode: Mode,
+}
 
-    fn expand(spans: &[TokenSpan]) -> Vec<TokenKind> {
-        let mut out = Vec::new();
-        let mut prev = 0;
-        for span in spans {
-            assert!(span.end > prev, "spans must strictly advance: {spans:?}");
-            out.resize(span.end, span.kind);
-            prev = span.end;
+impl ScanCursor {
+    pub(crate) const fn new(start: usize, state: LexState) -> Self {
+        Self {
+            pos: start,
+            mode: Mode::from_line_state(start, state),
         }
-        out
     }
 
-    fn lex(def: &SyntaxDef, bytes: &[u8], state: LexState) -> (Vec<TokenSpan>, LexState) {
-        LineLexer::new_with_buf(def, bytes, state, Vec::new()).tokenize()
+    pub(crate) const fn pos(&self) -> usize {
+        self.pos
     }
 
-    fn syntax_with(
-        name: &str,
-        ext: &str,
-        line_comment: Option<&str>,
-        keywords: &[&str],
-        types: &[&str],
-    ) -> SyntaxDef {
-        SyntaxDef::new(
-            name,
-            vec![ext.to_string()],
-            Vec::new(),
-            line_comment.map(str::to_string),
-            keywords.iter().map(|s| (*s).to_string()).collect(),
-            types.iter().map(|s| (*s).to_string()).collect(),
-            false,
-        )
+    pub(crate) fn line_state(&self, syntax: &SyntaxDef) -> LexState {
+        self.mode.line_state(syntax)
     }
 
-    #[test]
-    fn tokenize_keywords_and_types() {
-        let def = syntax_with("rust", "rs", Some("//"), &["let", "mut"], &["i32", "String"]);
-        let line = "let mut x: i32 = 42;";
-        let (spans, _) = lex(&def, line.as_bytes(), LexState::Normal);
-        let tokens = expand(&spans);
-        assert_eq!(tokens[0], TokenKind::Keyword);
-        assert_eq!(tokens[2], TokenKind::Keyword);
-        assert_eq!(tokens[4], TokenKind::Keyword);
-        let i32_idx = line.find("i32").unwrap();
-        assert_eq!(tokens[i32_idx], TokenKind::Type);
-        assert_eq!(tokens[i32_idx + 2], TokenKind::Type);
-        let num_idx = line.find("42").unwrap();
-        assert_eq!(tokens[num_idx], TokenKind::Number);
-    }
-
-    #[test]
-    fn tokenize_case_insensitive() {
-        let def = SyntaxDef::new(
-            "sql",
-            vec!["sql".to_string()],
-            Vec::new(),
-            Some("--".to_string()),
-            vec!["select".to_string(), "where".to_string()],
-            vec!["int".to_string(), "varchar".to_string()],
-            true,
-        );
-        let line = "SELECT col FROM t WHERE id: INT;";
-        let tokens = expand(&lex(&def, line.as_bytes(), LexState::Normal).0);
-        assert_eq!(tokens[0], TokenKind::Keyword);
-        assert_eq!(tokens[5], TokenKind::Keyword);
-        let where_idx = line.find("WHERE").unwrap();
-        assert_eq!(tokens[where_idx], TokenKind::Keyword);
-        let int_idx = line.find("INT").unwrap();
-        assert_eq!(tokens[int_idx], TokenKind::Type);
-    }
-
-    #[test]
-    fn tokenize_string_and_number() {
-        let def = syntax_with("rust", "rs", Some("//"), &[], &[]);
-        let line = "let s = \"hello 123\"; let n = 42;";
-        let tokens = expand(&lex(&def, line.as_bytes(), LexState::Normal).0);
-        let str_start = line.find('"').unwrap();
-        let str_end = line.rfind('"').unwrap();
-        assert_eq!(tokens[str_start], TokenKind::String);
-        assert_eq!(tokens[str_end], TokenKind::String);
-        let num_start = line.find("42").unwrap();
-        assert_eq!(tokens[num_start], TokenKind::Number);
-        assert_eq!(tokens[num_start + 1], TokenKind::Number);
-    }
-
-    #[test]
-    fn single_quote_char_only_preserves_lifetimes_and_char_literals() {
-        let def = SyntaxDef::new(
-            "rust",
-            vec!["rs".to_string()],
-            Vec::new(),
-            Some("//".to_string()),
-            vec!["fn".to_string(), "static".to_string(), "loop".to_string()],
-            vec!["Vec".to_string()],
-            false,
-        )
-        .with_single_quote_char_only(true);
-
-        let line = "fn f<'a, 'static>(x: &'a Vec<u8>, c: char) { 'outer: loop {} }";
-        let tokens = expand(&lex(&def, line.as_bytes(), LexState::Normal).0);
-
-        let vec_pos = line.find("Vec").unwrap();
-        assert_eq!(&tokens[vec_pos..vec_pos + 3], &[TokenKind::Type; 3]);
-
-        let static_pos = line.find("'static").unwrap();
-        assert_eq!(&tokens[static_pos..static_pos + 7], &[TokenKind::Normal; 7]);
-
-        let loop_pos = line.find("loop").unwrap();
-        assert_eq!(&tokens[loop_pos..loop_pos + 4], &[TokenKind::Keyword; 4]);
-
-        let chars = "'a' '가' '\\n' '\\'' '\\x7f' '\\u{10FFFF}'";
-        let char_tokens = expand(&lex(&def, chars.as_bytes(), LexState::Normal).0);
-        for (i, &b) in chars.as_bytes().iter().enumerate() {
-            let expected = if b == b' ' {
-                TokenKind::Normal
-            } else {
-                TokenKind::String
-            };
-            assert_eq!(char_tokens[i], expected, "mismatch at byte {i} ({b:?})");
-        }
-
-        let with_invalid_tail = b"'a' \xff";
-        let invalid_tail_tokens = expand(&lex(&def, with_invalid_tail, LexState::Normal).0);
-        assert_eq!(
-            invalid_tail_tokens,
-            [
-                TokenKind::String,
-                TokenKind::String,
-                TokenKind::String,
-                TokenKind::Normal,
-                TokenKind::Normal,
-            ]
-        );
-    }
-
-    #[test]
-    fn multiline_block_comment_and_raw_string_transitions() {
-        let def = SyntaxDef::new(
-            "rust",
-            vec!["rs".to_string()],
-            Vec::new(),
-            Some("//".to_string()),
-            vec!["let".to_string()],
-            Vec::new(),
-            false,
-        )
-        .with_block_comment("/*", "*/", false)
-        .unwrap()
-        .with_raw_strings(true);
-
-        let l1 = "let /* open";
-        let (spans1, s1) = lex(&def, l1.as_bytes(), LexState::Normal);
-        let t1 = expand(&spans1);
-        assert_eq!(t1[0], TokenKind::Keyword);
-        assert_eq!(t1[4], TokenKind::Comment);
-        assert_eq!(
-            s1,
-            LexState::BlockComment {
-                depth: NonZeroUsize::MIN
+    pub(crate) fn run(
+        mut self,
+        doc: &Doc,
+        syntax: &SyntaxDef,
+        range: Range<usize>,
+        budget: Option<usize>,
+        charge_slice_seek: bool,
+        mut sink: Option<&mut TokenEmit>,
+    ) -> (Self, usize) {
+        let mut line = Line::new(doc, range.end, budget, charge_slice_seek);
+        while self.pos < range.end && line.charge_step() {
+            let mut next = self;
+            if next.step(&mut line, syntax, sink.as_deref_mut()).is_err() {
+                line.refund_step();
+                break;
             }
-        );
-
-        let l2 = "still comment */ let x";
-        let (spans2, s2) = lex(&def, l2.as_bytes(), s1);
-        let t2 = expand(&spans2);
-        assert_eq!(t2[0], TokenKind::Comment);
-        assert_eq!(t2[15], TokenKind::Comment);
-        assert_eq!(t2[17], TokenKind::Keyword);
-        assert_eq!(s2, LexState::Normal);
-
-        let r1 = "let s = r#\"multi";
-        let (spans_r1, sr1) = lex(&def, r1.as_bytes(), LexState::Normal);
-        let tr1 = expand(&spans_r1);
-        assert_eq!(tr1[8], TokenKind::String);
-        assert_eq!(sr1, LexState::RawString { hashes: 1 });
-
-        let r2 = "line \"#; let y";
-        let (spans_r2, sr2) = lex(&def, r2.as_bytes(), sr1);
-        let tr2 = expand(&spans_r2);
-        assert_eq!(tr2[0], TokenKind::String);
-        assert_eq!(tr2[6], TokenKind::String);
-        assert_eq!(tr2[9], TokenKind::Keyword);
-        assert_eq!(sr2, LexState::Normal);
+            self = next;
+        }
+        if let Some(sink) = sink {
+            sink.flush_tail(&self, &mut line.cursor, syntax, range.end);
+        }
+        (self, line.budget.unwrap_or(0))
     }
 
-    #[test]
-    fn continue_block_comment_without_spec_resets_to_normal() {
-        let def = SyntaxDef::new(
-            "plain",
-            vec!["txt".to_string()],
-            Vec::new(),
-            None,
-            vec!["let".to_string()],
-            Vec::new(),
-            false,
-        );
-        let line = "let x = 1; */";
-        let (spans, state) = lex(
-            &def,
-            line.as_bytes(),
-            LexState::BlockComment {
-                depth: NonZeroUsize::MIN,
+    fn step(
+        &mut self,
+        line: &mut Line<'_>,
+        syntax: &SyntaxDef,
+        mut sink: Option<&mut TokenEmit>,
+    ) -> Result<(), ()> {
+        let pos = self.pos;
+        let block_rules = syntax.block_comments();
+        self.mode = match self.mode {
+            Mode::Prefix {
+                mut kind,
+                mut matched,
+                after_ident,
+            } => {
+                let pat = loop {
+                    let candidate = match kind {
+                        PrefixKind::Heading => syntax.heading_prefix(),
+                        PrefixKind::BlockOpen(idx) => {
+                            block_rules.get(idx as usize).map(|r| r.open.as_str())
+                        }
+                        PrefixKind::LineComment => syntax.line_comment(),
+                    };
+                    if let Some(pat) = candidate {
+                        break Some(pat.as_bytes());
+                    }
+                    match kind.next(syntax) {
+                        Some(next) => kind = next,
+                        None => break None,
+                    }
+                };
+                if let Some(pat) = pat {
+                    match match_prefix(&mut matched, line, syntax, pos, pat)? {
+                        Some(true) => match kind {
+                            PrefixKind::Heading => {
+                                self.pos = line.end;
+                                if let Some(sink) = sink.as_deref_mut() {
+                                    sink.push_span(pos, line.end, TokenKind::Keyword);
+                                }
+                                Mode::normal(false)
+                            }
+                            PrefixKind::LineComment => {
+                                self.pos = line.end;
+                                if let Some(sink) = sink.as_deref_mut() {
+                                    sink.push_span(pos, line.end, TokenKind::Comment);
+                                }
+                                Mode::normal(false)
+                            }
+                            PrefixKind::BlockOpen(rule) => {
+                                self.pos += pat.len();
+                                Mode::Block {
+                                    start: pos,
+                                    rule,
+                                    depth: NonZeroU32::MIN,
+                                    opening: false,
+                                    matched: 0,
+                                }
+                            }
+                        },
+                        Some(false) => {
+                            kind.next(syntax).map_or(Mode::Token { after_ident }, |next| {
+                                Mode::Prefix {
+                                    kind: next,
+                                    matched: 0,
+                                    after_ident,
+                                }
+                            })
+                        }
+                        None => Mode::Prefix {
+                            kind,
+                            matched,
+                            after_ident,
+                        },
+                    }
+                } else {
+                    self.token(line, syntax, after_ident, sink.as_deref_mut())?
+                }
+            }
+            Mode::Token { after_ident } => {
+                self.token(line, syntax, after_ident, sink.as_deref_mut())?
+            }
+            Mode::Ident { start } => {
+                let b = line.at(pos, 0)?.expect("position within line");
+                if syntax.is_ident_byte(b) {
+                    self.pos += 1;
+                    Mode::Ident { start }
+                } else {
+                    if let Some(sink) = sink.as_deref_mut() {
+                        sink.finish_ident(&mut line.cursor, syntax, start, pos);
+                    }
+                    Mode::normal(false)
+                }
+            }
+            Mode::Number { start, phase } => {
+                self.step_number(line, syntax, sink.as_deref_mut(), start, phase)?
+            }
+            Mode::Quote {
+                start,
+                quote,
+                escaped,
+            } => {
+                let b = line.at(pos, 0)?.expect("position within line");
+                self.pos += 1;
+                if escaped {
+                    Mode::Quote {
+                        start,
+                        quote,
+                        escaped: false,
+                    }
+                } else if b == b'\\' {
+                    Mode::Quote {
+                        start,
+                        quote,
+                        escaped: true,
+                    }
+                } else if b == quote {
+                    if let Some(sink) = sink.as_deref_mut() {
+                        sink.push_span(start, self.pos, TokenKind::String);
+                    }
+                    Mode::normal(false)
+                } else {
+                    Mode::Quote {
+                        start,
+                        quote,
+                        escaped: false,
+                    }
+                }
+            }
+            Mode::UnicodeChar {
+                start,
+                ahead,
+                has_hex,
+            } => match line.at(pos, ahead)? {
+                Some(b) if is_escape_hex(b) => Mode::UnicodeChar {
+                    start,
+                    ahead: ahead + 1,
+                    has_hex: has_hex || b.is_ascii_hexdigit(),
+                },
+                Some(b'}') if has_hex && line.at(pos, ahead + 1)? == Some(b'\'') => {
+                    self.pos += ahead + 2;
+                    if let Some(sink) = sink.as_deref_mut() {
+                        sink.push_span(start, self.pos, TokenKind::String);
+                    }
+                    Mode::normal(false)
+                }
+                _ => {
+                    self.pos += ahead;
+                    if ahead > 4 {
+                        Mode::Ident { start: pos + 1 }
+                    } else {
+                        Mode::normal(false)
+                    }
+                }
             },
-        );
-        assert_eq!(state, LexState::Normal);
-        assert_eq!(expand(&spans)[0], TokenKind::Keyword);
+            Mode::Block {
+                start,
+                rule,
+                depth,
+                opening,
+                mut matched,
+            } => {
+                if let Some(bc) = block_rules.get(rule as usize) {
+                    let pat = if opening { &bc.open } else { &bc.close }.as_bytes();
+                    match match_prefix(&mut matched, line, syntax, pos, pat)? {
+                        Some(true) if opening => {
+                            self.pos += pat.len();
+                            Mode::Block {
+                                start,
+                                rule,
+                                depth: depth.saturating_add(1),
+                                opening: false,
+                                matched: 0,
+                            }
+                        }
+                        Some(true) => {
+                            self.pos += pat.len();
+                            NonZeroU32::new(depth.get() - 1).map_or_else(
+                                || {
+                                    if let Some(sink) = sink.as_deref_mut() {
+                                        sink.push_span(start, self.pos, TokenKind::Comment);
+                                    }
+                                    let after =
+                                        pat.last().is_some_and(|&b| syntax.is_ident_byte(b));
+                                    Mode::normal(after)
+                                },
+                                |d| Mode::Block {
+                                    start,
+                                    rule,
+                                    depth: d,
+                                    opening: false,
+                                    matched: 0,
+                                },
+                            )
+                        }
+                        Some(false) if !opening && bc.nested => Mode::Block {
+                            start,
+                            rule,
+                            depth,
+                            opening: true,
+                            matched: 0,
+                        },
+                        Some(false) => {
+                            self.pos += 1;
+                            Mode::Block {
+                                start,
+                                rule,
+                                depth,
+                                opening: false,
+                                matched: 0,
+                            }
+                        }
+                        None => Mode::Block {
+                            start,
+                            rule,
+                            depth,
+                            opening,
+                            matched,
+                        },
+                    }
+                } else {
+                    Mode::normal(false)
+                }
+            }
+            Mode::RawOpen { start, hashes } => match line.at(pos, 1 + hashes)? {
+                Some(b'#') => Mode::RawOpen {
+                    start,
+                    hashes: hashes.saturating_add(1),
+                },
+                Some(b'"') => {
+                    self.pos += 2 + hashes;
+                    Mode::Raw { start, hashes }
+                }
+                _ => {
+                    self.pos += 1 + hashes;
+                    if hashes == 0 {
+                        Mode::Ident { start }
+                    } else {
+                        Mode::normal(false)
+                    }
+                }
+            },
+            Mode::Raw { start, hashes } => {
+                if !syntax.raw_strings() {
+                    Mode::normal(false)
+                } else if line.at(pos, 0)? == Some(b'"') {
+                    if hashes == 0 {
+                        self.pos += 1;
+                        if let Some(sink) = sink.as_deref_mut() {
+                            sink.push_span(start, self.pos, TokenKind::String);
+                        }
+                        Mode::normal(false)
+                    } else {
+                        Mode::RawClose {
+                            start,
+                            hashes,
+                            matched: 0,
+                        }
+                    }
+                } else {
+                    self.pos += 1;
+                    Mode::Raw { start, hashes }
+                }
+            }
+            Mode::RawClose {
+                start,
+                hashes,
+                matched,
+            } => {
+                if !syntax.raw_strings() {
+                    Mode::normal(false)
+                } else if matched == hashes {
+                    self.pos += 1 + hashes;
+                    if let Some(sink) = sink.as_deref_mut() {
+                        sink.push_span(start, self.pos, TokenKind::String);
+                    }
+                    Mode::normal(false)
+                } else if line.at(pos, 1 + matched)? == Some(b'#') {
+                    Mode::RawClose {
+                        start,
+                        hashes,
+                        matched: matched + 1,
+                    }
+                } else {
+                    self.pos += 1 + matched;
+                    Mode::Raw { start, hashes }
+                }
+            }
+        };
+        Ok(())
     }
+
+    fn step_number(
+        &mut self,
+        line: &mut Line<'_>,
+        syntax: &SyntaxDef,
+        mut sink: Option<&mut TokenEmit>,
+        start: usize,
+        phase: NumberPhase,
+    ) -> Result<Mode, ()> {
+        let pos = self.pos;
+        let Some(b) = line.at(pos, 0)? else {
+            return Ok(Mode::normal(false));
+        };
+        match phase {
+            NumberPhase::RadixPrefix => {
+                if matches!(b, b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+                    self.pos += 1;
+                    return Ok(Mode::Number {
+                        start,
+                        phase: NumberPhase::Digits {
+                            has_dot: true,
+                            has_exp: true,
+                        },
+                    });
+                }
+                self.step_number(
+                    line,
+                    syntax,
+                    sink,
+                    start,
+                    NumberPhase::Digits {
+                        has_dot: false,
+                        has_exp: false,
+                    },
+                )
+            }
+            NumberPhase::Digits { has_dot, has_exp } => {
+                if b.is_ascii_hexdigit() || b == b'_' {
+                    if !has_exp && matches!(b, b'e' | b'E') {
+                        match line.at(pos, 1)? {
+                            Some(d) if d.is_ascii_digit() => {
+                                self.pos += 1;
+                                return Ok(Mode::Number {
+                                    start,
+                                    phase: NumberPhase::ExpDigits,
+                                });
+                            }
+                            Some(b'+' | b'-')
+                                if line.at(pos, 2)?.is_some_and(|d| d.is_ascii_digit()) =>
+                            {
+                                self.pos += 1;
+                                return Ok(Mode::Number {
+                                    start,
+                                    phase: NumberPhase::ExpSign,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    if b.is_ascii_digit() || b == b'_' || (has_dot && has_exp && b.is_ascii_hexdigit()) {
+                        self.pos += 1;
+                        return Ok(Mode::Number {
+                            start,
+                            phase: NumberPhase::Digits { has_dot, has_exp },
+                        });
+                    }
+                } else if !has_dot
+                    && b == b'.'
+                    && line.at(pos, 1)?.is_some_and(|d| d.is_ascii_digit())
+                {
+                    self.pos += 1;
+                    return Ok(Mode::Number {
+                        start,
+                        phase: NumberPhase::Digits {
+                            has_dot: true,
+                            has_exp,
+                        },
+                    });
+                }
+                if let Some(sink) = sink.as_deref_mut() {
+                    sink.push_span(start, pos, TokenKind::Number);
+                }
+                Ok(Mode::normal(false))
+            }
+            NumberPhase::ExpSign => {
+                self.pos += 1;
+                Ok(Mode::Number {
+                    start,
+                    phase: NumberPhase::ExpDigits,
+                })
+            }
+            NumberPhase::ExpDigits => {
+                if b.is_ascii_digit() || b == b'_' {
+                    self.pos += 1;
+                    Ok(Mode::Number {
+                        start,
+                        phase: NumberPhase::ExpDigits,
+                    })
+                } else {
+                    if let Some(sink) = sink.as_deref_mut() {
+                        sink.push_span(start, pos, TokenKind::Number);
+                    }
+                    Ok(Mode::normal(false))
+                }
+            }
+        }
+    }
+
+    fn token(
+        &mut self,
+        line: &mut Line<'_>,
+        syntax: &SyntaxDef,
+        after_ident: bool,
+        mut sink: Option<&mut TokenEmit>,
+    ) -> Result<Mode, ()> {
+        let pos = self.pos;
+        let b = line.at(pos, 0)?.expect("position within line");
+        if b == b'r' && syntax.raw_strings() {
+            return Ok(Mode::RawOpen {
+                start: pos,
+                hashes: 0,
+            });
+        }
+        if b == b'\'' && syntax.is_string_quote(b'\'') && syntax.single_quote_char_only() {
+            let mut rest = [0; 5];
+            let count = (line.end - pos - 1).min(rest.len());
+            for (i, byte) in rest[..count].iter_mut().enumerate() {
+                *byte = line.at(pos, i + 1)?.expect("position within line");
+            }
+            let rest = &rest[..count];
+            if rest.starts_with(b"\\u{") {
+                return Ok(Mode::UnicodeChar {
+                    start: pos,
+                    ahead: 4,
+                    has_hex: false,
+                });
+            }
+            if let Some(len) = short_char_literal_len(rest) {
+                self.pos += len;
+                if let Some(sink) = sink.as_deref_mut() {
+                    sink.push_span(pos, self.pos, TokenKind::String);
+                }
+                return Ok(Mode::normal(false));
+            }
+            self.pos += 1;
+            return Ok(Mode::Ident { start: pos + 1 });
+        }
+        if syntax.is_string_quote(b) {
+            self.pos += 1;
+            return Ok(Mode::Quote {
+                start: pos,
+                quote: b,
+                escaped: false,
+            });
+        }
+        if b.is_ascii_digit() && !after_ident {
+            self.pos += 1;
+            let phase = if b == b'0' {
+                NumberPhase::RadixPrefix
+            } else {
+                NumberPhase::Digits {
+                    has_dot: false,
+                    has_exp: false,
+                }
+            };
+            return Ok(Mode::Number { start: pos, phase });
+        }
+        if syntax.is_ident_start_byte(b) {
+            self.pos += 1;
+            return Ok(Mode::Ident { start: pos });
+        }
+        self.pos += 1;
+        Ok(Mode::normal(syntax.is_ident_byte(b)))
+    }
+}
+
+const fn is_escape_hex(b: u8) -> bool {
+    b.is_ascii_hexdigit() || b == b'_'
+}
+
+// Length including both quotes, given the bytes following the opening quote.
+fn short_char_literal_len(rest: &[u8]) -> Option<usize> {
+    let &first = rest.first()?;
+    if first == b'\\' {
+        return match rest.get(1)? {
+            b'x' => {
+                let hex_ok = rest.get(2)?.is_ascii_hexdigit() && rest.get(3)?.is_ascii_hexdigit();
+                (hex_ok && rest.get(4) == Some(&b'\'')).then_some(6)
+            }
+            _ => (rest.get(2) == Some(&b'\'')).then_some(4),
+        };
+    }
+    if first == b'\'' {
+        return None;
+    }
+    let prefix = &rest[..rest.len().min(4)];
+    let valid = match core::str::from_utf8(prefix) {
+        Ok(s) => s,
+        Err(e) => core::str::from_utf8(&prefix[..e.valid_up_to()]).ok()?,
+    };
+    let ch_len = valid.chars().next()?.len_utf8();
+    (rest.get(ch_len) == Some(&b'\'')).then_some(ch_len + 2)
 }

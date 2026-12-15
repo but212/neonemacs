@@ -31,9 +31,9 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
         &Doc::from_bytes(rust_line.as_bytes()),
         0..rust_line.len(),
     );
-    assert_eq!(token_at(&rust_tokens, 0), TokenKind::Keyword); // "let"
-    assert_eq!(token_at(&rust_tokens, 8), TokenKind::Number); // "10"
-    assert_eq!(token_at(&rust_tokens, 13), TokenKind::Comment); // "// assign"
+    assert_eq!(token_at(&rust_tokens, 0), Some(TokenKind::Keyword)); // "let"
+    assert_eq!(token_at(&rust_tokens, 8), Some(TokenKind::Number)); // "10"
+    assert_eq!(token_at(&rust_tokens, 13), Some(TokenKind::Comment)); // "// assign"
 
     // Python
     assert_eq!(
@@ -46,8 +46,8 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
         &Doc::from_bytes(py_line.as_bytes()),
         0..py_line.len(),
     );
-    assert_eq!(token_at(&py_tokens, 0), TokenKind::Keyword); // "def"
-    assert_eq!(token_at(&py_tokens, 11), TokenKind::Comment); // "# comment"
+    assert_eq!(token_at(&py_tokens, 0), Some(TokenKind::Keyword)); // "def"
+    assert_eq!(token_at(&py_tokens, 11), Some(TokenKind::Comment)); // "# comment"
 
     // C
     assert_eq!(
@@ -60,10 +60,10 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
         &Doc::from_bytes(c_line.as_bytes()),
         0..c_line.len(),
     );
-    assert_eq!(token_at(&c_tokens, 0), TokenKind::Type); // "int"
-    assert_eq!(token_at(&c_tokens, 8), TokenKind::Number); // "0"
+    assert_eq!(token_at(&c_tokens, 0), Some(TokenKind::Type)); // "int"
+    assert_eq!(token_at(&c_tokens, 8), Some(TokenKind::Number)); // "0"
     let ret_idx = c_line.find("return").unwrap();
-    assert_eq!(token_at(&c_tokens, ret_idx), TokenKind::Keyword); // "return"
+    assert_eq!(token_at(&c_tokens, ret_idx), Some(TokenKind::Keyword)); // "return"
 
     // Lua
     assert_eq!(
@@ -76,16 +76,20 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
         &Doc::from_bytes(lua_line.as_bytes()),
         0..lua_line.len(),
     );
-    assert_eq!(token_at(&lua_tokens, 0), TokenKind::Keyword); // "local"
-    assert_eq!(token_at(&lua_tokens, 10), TokenKind::String); // 'str'
-    assert_eq!(token_at(&lua_tokens, 16), TokenKind::Comment); // -- comment
+    assert_eq!(token_at(&lua_tokens, 0), Some(TokenKind::Keyword)); // "local"
+    assert_eq!(token_at(&lua_tokens, 10), Some(TokenKind::String)); // 'str'
+    assert_eq!(token_at(&lua_tokens, 16), Some(TokenKind::Comment)); // -- comment
 }
 
 #[test]
 fn styled_render_preserves_column_and_cursor_positions() {
     let lua = lua::new_state().unwrap();
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua, &RecoveryPolicy::Disabled)
-        .with_current_buffer(|b| {
+    let ed = lua::bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    )
+    .with_current_buffer(|b| {
         b.set_name("test.rs")
             .with_text(Doc::from_bytes(b"fn main() {\n    let x = 42;\n}\n"))
             .set_backing(Backing::None)
