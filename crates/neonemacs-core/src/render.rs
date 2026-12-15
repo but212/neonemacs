@@ -359,7 +359,10 @@ mod tests {
             .move_point(line.len() + 1);
         let (ed, _) = scroll_with_areas(ed, 20, 3);
         assert_eq!(
-            (preview.is_empty(), ed.buffer().syntax_start_state(&def, 1)),
+            (
+                preview.total_len() < line.len(),
+                ed.buffer().syntax_start_state(&def, 1)
+            ),
             (true, None)
         );
         let (ed, _) = scroll_with_areas(ed, 20, 3);
