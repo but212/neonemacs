@@ -8,9 +8,9 @@ mod row;
 use crate::core::render::Rect;
 use crate::core::width::{Metrics, column};
 use crate::core::{Buffer, Editor, Mode, Prefix, Window, line_at};
-use neonemacs_syntax::{HighlightScratch, LexState, SyntaxDef};
 pub use cell::{Cell, CellGlyph};
 use cell::{append_combining_mark, glyph};
+use neonemacs_syntax::{HighlightScratch, LexState, SyntaxDef};
 use row::line_cells_with_scratch;
 use std::fmt::Write as _;
 
@@ -339,8 +339,8 @@ mod tests {
         Backing, Code, Config, Doc, DocBuilder, Eol, Key, MAX_SLICE_BYTES, Setting, Value,
         parse_key, step,
     };
-    use neonemacs_syntax::TokenKind;
     use crate::shell::{RecoveryPolicy, lua, perform_all};
+    use neonemacs_syntax::TokenKind;
     use std::num::NonZeroU8;
 
     const M8: Metrics = Metrics::new(NonZeroU8::new(8).unwrap(), false);
@@ -587,9 +587,7 @@ mod tests {
                 ..w
             });
             let (grid, _) = drawn(ed, 10, 4);
-            grid[..10]
-                .iter()
-                .any(|c| c.style != TokenKind::Normal)
+            grid[..10].iter().any(|c| c.style != TokenKind::Normal)
         };
         assert!(styled(true));
         assert!(!styled(false));
@@ -911,8 +909,8 @@ mod tests {
 
     #[test]
     fn render_windows_reuses_buffers_without_leaving_cells_from_the_previous_frame() {
-        use neonemacs_syntax::SyntaxDef;
         use crate::core::render::scroll_with_areas;
+        use neonemacs_syntax::SyntaxDef;
 
         let def = SyntaxDef::new(
             "rust",

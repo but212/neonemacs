@@ -5,7 +5,6 @@ use crate::core::{
     Backing, Buffer, BufferId, Config, DiskState, Doc, Editor, Eol, FilePath, ShellSpec,
     doc_range_bytes, parse_key_seq,
 };
-use neonemacs_syntax::TokenKind;
 use crate::shell::recovery::{parse_recovery_file, recovery_file_name, write_recovery_file};
 use crate::shell::render::CellGlyph;
 use crate::shell::startup::InitSource;
@@ -16,6 +15,7 @@ use crossterm::event::{
 };
 use crossterm::queue;
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
+use neonemacs_syntax::TokenKind;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{fs, thread};

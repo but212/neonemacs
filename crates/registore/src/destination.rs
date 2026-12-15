@@ -436,12 +436,9 @@ mod tests {
                 }
             }
         };
-        let result = persist_checked(
-            &target,
-            ParentPolicy::RequireExisting,
-            validate,
-            |w| w.write_all(b"new"),
-        );
+        let result = persist_checked(&target, ParentPolicy::RequireExisting, validate, |w| {
+            w.write_all(b"new")
+        });
         assert!(result.is_err());
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_eq!(fs::read(&alias).unwrap(), b"keep");
@@ -534,12 +531,9 @@ mod tests {
             fs::rename(&replacement, &link).unwrap();
             Ok(())
         };
-        let result = persist_checked(
-            &link,
-            ParentPolicy::RequireExisting,
-            validate,
-            |w| w.write_all(b"replace"),
-        );
+        let result = persist_checked(&link, ParentPolicy::RequireExisting, validate, |w| {
+            w.write_all(b"replace")
+        });
         assert_eq!(fs::read(&link).unwrap(), b"keep");
         assert_eq!(fs::read(&original).unwrap(), b"validated");
         assert_eq!(result.unwrap_err().to_string(), "save destination changed");
@@ -599,12 +593,9 @@ mod tests {
                 checks.set(checks.get() + 1);
                 Ok(())
             };
-            let result = persist_checked(
-                &target,
-                ParentPolicy::RequireExisting,
-                validate,
-                |w| w.write_all(b"replace"),
-            );
+            let result = persist_checked(&target, ParentPolicy::RequireExisting, validate, |w| {
+                w.write_all(b"replace")
+            });
             assert_eq!(result.unwrap_err().to_string(), "destination is visited");
             assert_eq!(fs::read(&target).unwrap(), expected_contents);
         }
@@ -631,12 +622,9 @@ mod tests {
             link_dir(&visited, &other);
             Ok(())
         };
-        let result = persist_checked(
-            &target,
-            ParentPolicy::RequireExisting,
-            validate,
-            |w| w.write_all(b"replace"),
-        );
+        let result = persist_checked(&target, ParentPolicy::RequireExisting, validate, |w| {
+            w.write_all(b"replace")
+        });
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_eq!(fs::read(original.join("note.txt")).unwrap(), b"validated");
         assert_eq!(result.unwrap_err().to_string(), "save directory changed");

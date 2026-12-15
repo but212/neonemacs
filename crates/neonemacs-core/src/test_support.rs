@@ -8,11 +8,11 @@ use crate::eol::Eol;
 use crate::file::{Backing, DiskCheckpoint, DiskState, FilePath};
 use crate::keymap::{Code, Key, parse_key};
 use crate::{BufferId, Doc, Editor, dispatch, doc_range_bytes, encode_doc_eol, step};
-use neonemacs_syntax::SyntaxDef;
 use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use neonemacs_syntax::SyntaxDef;
 
 fn no_effects(ed: Editor, fx: &Effects) -> Editor {
     assert!(fx.is_empty(), "effect needs shell: {fx:?}");

@@ -92,7 +92,11 @@ fn large_file_nth_line_start_and_line_navigation_latency() {
 #[test]
 fn lua_comment_dwim_100_lines_on_32mb_buffer_is_fast() {
     let lua = new_state().unwrap();
-    let ed = lua::bootstrap(Editor::new(Config::default()), &lua, &RecoveryPolicy::Disabled);
+    let ed = lua::bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
 
     // Create 32MB buffer with ~100 lines at start
     let mut data = Vec::with_capacity(32 * 1024 * 1024);

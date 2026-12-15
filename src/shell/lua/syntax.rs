@@ -128,8 +128,6 @@ fn parse_syntax_def(name: String, spec: &Table) -> mlua::Result<SyntaxDef> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-
     use crate::core::render::scroll_with_areas;
     use crate::core::{Backing, Config, Doc, Editor, switch_to};
     use crate::shell::lua::new_state;
@@ -328,7 +326,11 @@ mod tests {
         for (line, depth) in [("/* outer /* inner", 2), ("*/ fn still_commented() {}", 1)] {
             let doc = Doc::from_bytes(line.as_bytes());
             let (tokens, next) = highlight_line_with_state(Some(rust), &doc, 0..line.len(), state);
-            assert!(expand(&tokens).iter().all(|&token| token == TokenKind::Comment));
+            assert!(
+                expand(&tokens)
+                    .iter()
+                    .all(|&token| token == TokenKind::Comment)
+            );
             assert_eq!(
                 next,
                 LexState::BlockComment {

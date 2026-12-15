@@ -228,7 +228,8 @@ mod tests {
 
     #[test]
     fn alias_does_not_change_self_insert() {
-        let ed = Editor::default().with_key_aliases(|a| a.alias('ㅛ', AliasTarget::parse("y").unwrap()));
+        let ed =
+            Editor::default().with_key_aliases(|a| a.alias('ㅛ', AliasTarget::parse("y").unwrap()));
         assert_eq!(text(&typ(ed, "ㅛ")), "ㅛ", "I-29");
     }
 

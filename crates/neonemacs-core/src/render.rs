@@ -151,8 +151,8 @@ fn scroll_window(text: &Doc, mut w: Window, area: Rect, m: Metrics) -> Window {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use neonemacs_syntax::{LexState, SyntaxDef};
     use alloc::vec;
+    use neonemacs_syntax::{LexState, SyntaxDef};
 
     fn multiline_editor(doc: Doc) -> (Editor, SyntaxDef) {
         let def = SyntaxDef::new(
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(
             ed.buffer().syntax_start_state(&def, 1),
             Some(LexState::BlockComment {
-                depth: core::num::NonZeroUsize::MIN
+                depth: core::num::NonZeroUsize::MIN,
             })
         );
     }

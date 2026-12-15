@@ -88,8 +88,8 @@ fn persist_checked_normalizes_a_missing_win32_basename() {
             |_| Ok(()),
             |w| w.write_all(b"new"),
         )
-            .unwrap()
-            .unwrap();
+        .unwrap()
+        .unwrap();
         assert_eq!(meta.len(), 3);
         assert_eq!(fs::read(&normal).unwrap(), b"new");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -311,7 +311,10 @@ fn read_bounded_handles_missing_oversized_and_loaded_files() {
     fs::write(&big, b"0123456789").unwrap();
     assert!(matches!(
         read_bounded::<()>(&big, 4, |_| unreachable!()).unwrap(),
-        BoundedRead::TooLarge { len: 10, max_size: 4 }
+        BoundedRead::TooLarge {
+            len: 10,
+            max_size: 4
+        }
     ));
 
     let loaded = read_bounded(&big, 10, |limited| {

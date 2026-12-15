@@ -6,9 +6,7 @@ use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
 
 use crate::width::{column, unit_width};
-use crate::{
-    Doc, DocBuilder, Edit, Editor, Unit, doc_range_bytes, line_end, line_start,
-};
+use crate::{Doc, DocBuilder, Edit, Editor, Unit, doc_range_bytes, line_end, line_start};
 use neonemacs_syntax::SyntaxDef;
 
 // Lua's %s in the bundled text commands: ASCII space and the five ASCII whitespace controls.

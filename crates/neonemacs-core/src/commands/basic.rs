@@ -238,11 +238,11 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use alloc::format;
     use crate::dispatch::run_named;
     use crate::editor::{KillRing, Mode};
     use crate::file::Backing;
     use crate::test_support::{keys, set_mark, text, typ};
+    use alloc::format;
 
     fn builtin(ed: Editor, name: &str) -> Editor {
         let (ed, fx) = run_named(ed, name, vec![]);

@@ -1,11 +1,11 @@
 //! Terminal screen drawing: redraws only the rows that changed, and prints styled cells.
 
 use super::ShellSession;
-use neonemacs_syntax::TokenKind;
 use crate::core::render as core_render;
 use crate::shell::render::{Cell, render_windows_with_scratch};
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::{cursor, queue, terminal};
+use neonemacs_syntax::TokenKind;
 use std::io::{self, Write};
 
 impl ShellSession {

@@ -11,9 +11,7 @@ use weave_tree::{DocError, MAX_SLICE_BYTES};
 
 use crate::undo::{RecordedEdit, UndoLog};
 use crate::{Backing, DiskCheckpoint, DiskState, Doc, Edit, Eol, Replace, line_at};
-use neonemacs_syntax::{
-    LexState, LineStateScan, ScanStep, SyntaxDef, highlight_line_with_state,
-};
+use neonemacs_syntax::{LexState, LineStateScan, ScanStep, SyntaxDef, highlight_line_with_state};
 
 /// The name of the buffer that always exists (I-06, I-26).
 pub const SCRATCH_NAME: &str = "*scratch*";
