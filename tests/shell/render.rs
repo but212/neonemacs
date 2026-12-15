@@ -1,4 +1,4 @@
-//! C-07, C-08, I-22: Syntax highlighting and styled render without character width or cursor distortion.
+//! C-07, C-08, I-16: Syntax highlighting and styled render without character width or cursor distortion.
 
 use crossterm::queue;
 use crossterm::style::{Color, Print, SetForegroundColor};
@@ -115,7 +115,7 @@ fn styled_render_preserves_column_and_cursor_positions() {
     assert_eq!(second[pos_42].style, TokenKind::Number);
     assert_eq!(second[pos_42 + 1].style, TokenKind::Number);
 
-    // Cursor position remains unaffected (I-22)
+    // Cursor position remains unaffected (I-16)
     assert_eq!(cursor, (0, 0));
 }
 

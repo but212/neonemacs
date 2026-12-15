@@ -1,7 +1,7 @@
 //! Editor state.
 //!
 //! `apply` is the single edit point: it enforces the read-only
-//! flag (I-06), records undo (§7), and moves every anchor to a boundary (I-01).
+//! flag (I-05), records undo (§7), and moves every anchor to a boundary (I-01).
 //! Every transition takes the editor by value and returns the new one.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -57,7 +57,7 @@ struct Settings {
     key_aliases: KeyAliases,
     syntax_registry: SyntaxRegistry,
     commands: BTreeSet<String>,
-    /// Directory that relative file paths resolve against (I-37). Empty until the shell sets it.
+    /// Directory that relative file paths resolve against (I-23). Empty until the shell sets it.
     cwd: String,
 }
 
@@ -186,7 +186,7 @@ impl Editor {
     }
 
     /// Adds `note` after the message already shown, joined by `; `. The only place that joins
-    /// notices, so none replaces an earlier one (I-56).
+    /// notices, so none replaces an earlier one (I-35).
     #[must_use]
     pub fn append_message(mut self, note: impl Into<String>) -> Self {
         let note = note.into();
@@ -230,7 +230,7 @@ impl Editor {
         self
     }
 
-    /// The active prompt, only while its input is shown in the echo area (I-47).
+    /// The active prompt, only while its input is shown in the echo area (I-28).
     #[must_use]
     pub const fn echoed_prompt(&self) -> Option<&Prompt> {
         match (&self.mode, &self.echo) {
@@ -329,7 +329,7 @@ impl Editor {
         self
     }
 
-    /// Sets the directory that relative file paths resolve against (I-37).
+    /// Sets the directory that relative file paths resolve against (I-23).
     #[must_use]
     pub fn with_cwd(mut self, cwd: String) -> Self {
         self.settings.cwd = cwd;
@@ -342,7 +342,7 @@ impl Editor {
     }
 
     /// Takes the settings of `from` and keeps everything else: buffers, windows, kill ring, and
-    /// the interaction state (I-58).
+    /// the interaction state (I-34).
     #[must_use]
     pub fn adopt_settings(mut self, from: Self) -> Self {
         self.settings = from.settings;
@@ -350,7 +350,7 @@ impl Editor {
         self
     }
 
-    /// The absolute path that `input` names, resolved against the working directory (I-37).
+    /// The absolute path that `input` names, resolved against the working directory (I-23).
     #[must_use]
     pub fn resolve_path(&self, input: &str) -> FilePath {
         FilePath::resolve(&self.settings.cwd, input)
@@ -447,7 +447,7 @@ impl Editor {
         self.windows.current()
     }
 
-    /// Removes buffer `id`. Windows that showed it move to another buffer (I-08).
+    /// Removes buffer `id`. Windows that showed it move to another buffer (I-06).
     /// Killing the last buffer leaves an empty `*scratch*` (A4).
     #[must_use]
     pub fn kill_buffer_id(mut self, id: BufferId) -> Self {
@@ -485,7 +485,7 @@ impl Editor {
         )
     }
 
-    /// Replaces the selected window with `f` applied to it (I-19).
+    /// Replaces the selected window with `f` applied to it (I-13).
     #[must_use]
     pub fn with_window(self, f: impl FnOnce(Window) -> Window) -> Self {
         let w = f(*self.window());
@@ -510,7 +510,7 @@ impl Editor {
     }
 
     /// Updates buffer `id`, snapping visiting windows' anchors if the document root changes (I-01).
-    /// Changing the selected document's revision clears its command chain even on root reuse (I-38).
+    /// Changing the selected document's revision clears its command chain even on root reuse (I-24).
     /// Rejects file path conflicts and any EOL change, leaving the buffer unchanged, even if `f`
     /// produces a whole-document replacement with [`Buffer::replace_from_disk`]. Use [`Self::apply`]
     /// for undoable EOL edits or [`Self::replace_buffer_snapshot`] for host-supplied text and EOL.
@@ -566,7 +566,7 @@ impl Editor {
         self.pending_writes.contains(request)
     }
 
-    /// Reserves a destination until the host reports success or failure (I-05).
+    /// Reserves a destination until the host reports success or failure (I-04).
     pub(crate) fn begin_write(mut self, request: WriteRequest, mut fx: Effects) -> (Self, Effects) {
         if self
             .pending_writes
@@ -610,7 +610,7 @@ impl Editor {
     }
 
     /// Records a successful write only while the source binding still matches the request.
-    /// Another buffer owning the destination also prevents reconciliation (I-36, I-37).
+    /// Another buffer owning the destination also prevents reconciliation (I-04, I-23).
     fn record_written(
         mut self,
         request: WriteRequest,
@@ -818,7 +818,7 @@ impl Editor {
         self
     }
 
-    /// Adds a buffer or returns the id of the buffer already visiting its path (I-37).
+    /// Adds a buffer or returns the id of the buffer already visiting its path (I-23).
     #[must_use]
     pub fn add_buffer(self, name: &str, text: Doc, backing: Backing) -> (Self, BufferId) {
         let eol = self.config().default_eol();
@@ -1024,7 +1024,7 @@ mod tests {
 
     #[test]
     fn append_message_joins_notices_in_order() {
-        // I-56
+        // I-35
         let ed = Editor::new(Config::default()).append_message("first");
         assert_eq!(ed.message(), "first");
         let ed = ed.append_message("second").append_message("third");
@@ -1033,7 +1033,7 @@ mod tests {
 
     #[test]
     fn adopt_settings_moves_settings_and_keeps_documents() {
-        // I-58
+        // I-34
         let ed = editor_with("kept").set_message("kept message");
         let from = Editor::new(
             Config::default()

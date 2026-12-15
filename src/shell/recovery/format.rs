@@ -12,7 +12,7 @@ pub const MAX_RECOVERY_HEADER_BYTES: usize = 64 * 1024;
 // Independent of max-file-size: a buffer can grow after opening, and CRLF expands on disk.
 pub const MAX_RECOVERY_BODY_BYTES: u64 = 1 << 30;
 
-/// Snapshot of a single modified buffer sent to the background recovery worker (`I-64`).
+/// Snapshot of a single modified buffer sent to the background recovery worker (`I-40`).
 #[derive(Debug, Clone)]
 pub struct RecoverySnapshot {
     pub buffer_id: BufferId,

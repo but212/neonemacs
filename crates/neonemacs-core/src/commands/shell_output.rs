@@ -99,7 +99,7 @@ pub fn lua_done(ed: Editor, result: Result<(), String>) -> Editor {
 const INIT_LOG: &str = "*init-log*";
 
 /// Keeps the whole `text` of a rejected `init.lua` in `*init-log*`, without showing the buffer,
-/// and adds its first line to the echo area (I-55, I-56).
+/// and adds its first line to the echo area (I-35).
 #[must_use]
 pub fn record_init_error(ed: Editor, text: &str) -> Editor {
     let (ed, _) = fill_named_buffer(ed, INIT_LOG, text);
@@ -272,7 +272,7 @@ d
 
     #[test]
     fn a_rejected_init_is_logged_in_full_and_echoed_by_its_first_line() {
-        // I-55
+        // I-35
         let ed = record_init_error(
             Editor::default().set_message("earlier"),
             "init.lua:2: boom

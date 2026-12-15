@@ -1,5 +1,5 @@
 //! Buffer and `BufferPool` state (§4, §5, §7).
-//! Enforces I-08: at least one buffer exists at all times.
+//! Enforces I-06: at least one buffer exists at all times.
 
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeMap;
@@ -16,7 +16,7 @@ use crate::{
     Backing, DiskCheckpoint, DiskState, Doc, Edit, Eol, LexState, Replace, SyntaxDef, line_at,
 };
 
-/// The name of the buffer that always exists (I-08, I-42).
+/// The name of the buffer that always exists (I-06, I-26).
 pub const SCRATCH_NAME: &str = "*scratch*";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -36,7 +36,7 @@ impl Eq for BufferRevision {}
 
 /// The mark of a buffer. Only an active mark makes a region, which is shown on screen. A text
 /// edit, `C-g`, or a copy turns an active mark into an inactive one, which stays for
-/// `exchange-point-and-mark` and Lua (I-47).
+/// `exchange-point-and-mark` and Lua (I-28).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
     Unset,
@@ -229,9 +229,9 @@ pub struct Buffer {
     backing: Backing,
     undo: UndoLog,
     modified: bool,
-    /// Counts changes of the text that `modified` is measured against (I-41).
+    /// Counts changes of the text that `modified` is measured against (I-02).
     epoch: u32,
-    /// Edit and replacement identity (I-38). Pointer identity is used for change detection,
+    /// Edit and replacement identity (I-24). Pointer identity is used for change detection,
     /// while `Buffer` equality compares the unit payload, not the allocation.
     revision: Arc<()>,
     view_only: bool,
@@ -309,7 +309,7 @@ impl Buffer {
         self.modified
     }
 
-    /// The save epoch: it changes whenever the text that `modified` compares against changes (I-41).
+    /// The save epoch: it changes whenever the text that `modified` compares against changes (I-02).
     #[must_use]
     pub const fn epoch(&self) -> u32 {
         self.epoch
@@ -325,7 +325,7 @@ impl Buffer {
         self.mark.pos()
     }
 
-    /// Whether the mark makes a region between it and point (I-47).
+    /// Whether the mark makes a region between it and point (I-28).
     #[must_use]
     pub const fn mark_active(&self) -> bool {
         matches!(self.mark, Mark::Active(_))
@@ -391,7 +391,7 @@ impl Buffer {
     }
 
     /// Clears `modified` after an undo returned the text to the one it was measured against.
-    /// The epoch stays, since that text did not change (I-41).
+    /// The epoch stays, since that text did not change (I-02).
     #[must_use]
     pub const fn restore_clean(mut self) -> Self {
         self.modified = false;
@@ -541,7 +541,7 @@ impl Buffer {
     }
 
     /// Replaces `text` and snaps `saved_point` and `mark` to valid unit boundaries (I-01).
-    /// The undo history described the old text, so it starts over (I-34).
+    /// The undo history described the old text, so it starts over (I-20).
     #[must_use]
     pub fn with_text(mut self, text: Doc) -> Self {
         self.text = text;
@@ -560,7 +560,7 @@ impl Buffer {
         self
     }
 
-    /// Records a completed save with its disk checkpoint (I-05).
+    /// Records a completed save with its disk checkpoint (I-04).
     /// To mark a buffer clean without recording a save, use [`Self::mark_clean`].
     ///
     /// ```compile_fail,E0308
@@ -674,7 +674,7 @@ impl Buffer {
     }
 }
 
-/// A collection of buffers enforcing the invariant that at least one buffer exists (I-08).
+/// A collection of buffers enforcing the invariant that at least one buffer exists (I-06).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BufferPool {
     buffers: Vec<Buffer>,
@@ -704,13 +704,13 @@ impl BufferPool {
     /// Returns the pool index of buffer `id`.
     ///
     /// # Panics
-    /// Panics if `id` is not present in the pool (violating I-08).
+    /// Panics if `id` is not present in the pool (violating I-06).
     #[must_use]
     pub fn index_of(&self, id: BufferId) -> usize {
         self.buffers
             .iter()
             .position(|b| b.id == id)
-            .expect("window refers to a live buffer (I-08)")
+            .expect("window refers to a live buffer (I-06)")
     }
 
     #[must_use]
@@ -751,8 +751,8 @@ impl BufferPool {
         self.find_unbacked(name).or_else(|| self.find_by_name(name))
     }
 
-    /// Adds a buffer with a fresh id, or returns the existing owner of its path (I-37).
-    /// Ids are never reused. A copied scratch backing is treated as unbacked (I-42).
+    /// Adds a buffer with a fresh id, or returns the existing owner of its path (I-23).
+    /// Ids are never reused. A copied scratch backing is treated as unbacked (I-26).
     #[must_use]
     pub fn add(self, name: &str, text: Doc, backing: Backing, eol: Eol) -> (Self, BufferId) {
         if let Some(id) = backing
@@ -786,7 +786,7 @@ impl BufferPool {
     /// Live editor updates must go through `Editor::with_buffer`.
     ///
     /// # Panics
-    /// Panics when `id` is unknown (I-20) or `f` changes the buffer id.
+    /// Panics when `id` is unknown (I-14) or `f` changes the buffer id.
     #[must_use]
     pub fn with_buffer(self, id: BufferId, f: impl FnOnce(Buffer) -> Buffer) -> Self {
         let next = f(self.get_by_id(id).clone());
@@ -806,11 +806,11 @@ impl BufferPool {
     }
 
     /// Applies a trusted update. Before rebinding, the caller must check that no other buffer
-    /// owns the destination path (I-37). Only the existing scratch slot can retain scratch
-    /// backing, and only while it is named `*scratch*` (I-42).
+    /// owns the destination path (I-23). Only the existing scratch slot can retain scratch
+    /// backing, and only while it is named `*scratch*` (I-26).
     ///
     /// # Panics
-    /// Panics when `id` is unknown (I-20) or `f` changes the buffer id.
+    /// Panics when `id` is unknown (I-14) or `f` changes the buffer id.
     #[must_use]
     pub(crate) fn update_trusted(mut self, id: BufferId, f: impl FnOnce(Buffer) -> Buffer) -> Self {
         let i = self.index_of(id);
@@ -837,10 +837,10 @@ impl BufferPool {
 
     /// Removes buffer `id`. If `id` was the only buffer, it is replaced by an empty `*scratch*` buffer.
     ///
-    /// Returns the new pool and the `BufferId` of the replacement buffer that windows should switch to (I-08).
+    /// Returns the new pool and the `BufferId` of the replacement buffer that windows should switch to (I-06).
     ///
     /// # Panics
-    /// Panics if `id` is unknown (I-20).
+    /// Panics if `id` is unknown (I-14).
     #[must_use]
     pub fn kill(mut self, id: BufferId, scratch_eol: Eol) -> (Self, BufferId) {
         let index = self.index_of(id);
@@ -1020,7 +1020,7 @@ mod tests {
 
     #[test]
     fn buffer_pool_starts_with_scratch_and_kill_last_recreates_it() {
-        // I-08, I-42
+        // I-06, I-26
         let pool = BufferPool::new(Eol::Lf);
         assert_eq!(pool.len(), 1);
         let first = pool.iter().next().unwrap();

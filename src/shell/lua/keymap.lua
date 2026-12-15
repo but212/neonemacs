@@ -39,7 +39,7 @@ bind("C-l", "recenter")
 -- Shell execution
 bind("M-!", "shell-command")
 
--- Korean two-set (두벌식) jamo stand for the QWERTY key they share (I-46, I-48)
+-- Korean two-set (두벌식) jamo stand for the QWERTY key they share (I-27, I-29)
 local function alias_row(jamo, ascii)
     local i = 1
     for _, j in utf8.codes(jamo) do

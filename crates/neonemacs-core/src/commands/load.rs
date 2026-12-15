@@ -74,7 +74,7 @@ pub fn revert_now(ed: Editor, id: BufferId) -> (Editor, Option<Effect>) {
 
 /// Applies the result of a file read: a new buffer for `Open`, a reload for `Revert` (C-11, C-12).
 /// A file over `max-file-size` is refused: `Open` makes no buffer, `Revert` keeps the buffer
-/// unchanged (I-04). Only a new buffer triggers a recovery probe.
+/// unchanged (I-03). Only a new buffer triggers a recovery probe.
 pub fn file_read(
     ed: Editor,
     target: ReadTarget,
@@ -96,7 +96,7 @@ pub fn file_read(
     if let ReadTarget::Open { show, .. } = target
         && let Some(id) = ed.buffers().find_by_path(path.as_str()).map(Buffer::id)
     {
-        // A read response can arrive after another open of the same path (I-37).
+        // A read response can arrive after another open of the same path (I-23).
         return (if show { switch_to(ed, id) } else { ed }, None);
     }
     let (doc, disk, eol) = match result {

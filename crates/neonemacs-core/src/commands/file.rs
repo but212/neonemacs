@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 /// Saves the current buffer. A file-backed buffer asks the shell for its disk state first
-/// (`StatDisk`); `disk_inspected` then applies the external-change check (I-04).
+/// (`StatDisk`); `disk_inspected` then applies the external-change check (I-03).
 pub fn save_buffer(ed: Editor) -> (Editor, Option<Effect>) {
     let id = ed.window().buffer;
     match ed.buffer_by_id(id).backing().resolved_path().cloned() {
@@ -48,7 +48,7 @@ pub fn save_buffers_kill_emacs(ed: Editor) -> Editor {
     }
 }
 
-/// Applies the inspection of a save destination (I-04).
+/// Applies the inspection of a save destination (I-03).
 ///
 /// An own-file save asks unless the inspection matches the recorded checkpoint or absence.
 /// A save-as to another path asks if that file exists. A failed inspection never writes.
@@ -193,7 +193,7 @@ pub fn write_file(ed: Editor, input: &str, mut fx: Effects) -> (Editor, Effects)
     (ed, fx)
 }
 
-/// Another buffer may claim the destination while a stat or confirmation is pending (I-37).
+/// Another buffer may claim the destination while a stat or confirmation is pending (I-23).
 fn destination_conflict(ed: &Editor, id: BufferId, path: &FilePath) -> Option<String> {
     let other = ed
         .buffers()
@@ -206,7 +206,7 @@ fn destination_conflict(ed: &Editor, id: BufferId, path: &FilePath) -> Option<St
     ))
 }
 
-/// Switches the buffer between LF and CRLF as an undoable edit (I-31). `apply` refuses a
+/// Switches the buffer between LF and CRLF as an undoable edit (I-20). `apply` refuses a
 /// read-only buffer and sets its message.
 pub fn toggle_eol(ed: Editor) -> Editor {
     let from = ed.buffer().eol();
@@ -900,7 +900,7 @@ mod tests {
         assert_eq!(request.id(), id);
         assert_eq!(request.source_path(), Some(&FilePath::resolve("", "f.txt")));
         assert_eq!(request.path(), &path);
-        // Only `written` moves the buffer (I-36).
+        // Only `written` moves the buffer (I-04).
         assert_eq!(ed.buffer().name(), "f.txt");
     }
 

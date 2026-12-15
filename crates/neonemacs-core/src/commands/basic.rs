@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn the_mark_is_active_until_an_edit_cancel_or_copy() {
-        // I-47
+        // I-28
         let ed = set_mark(keys(typ(Editor::default(), "abc"), "C-a"));
         assert!(ed.buffer().mark_active());
 

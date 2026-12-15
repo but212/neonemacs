@@ -1,4 +1,4 @@
-//! Pure editor transitions. Nothing here touches the file system, a process, Lua, or the terminal (I-14).
+//! Pure editor transitions. Nothing here touches the file system, a process, Lua, or the terminal (I-10).
 
 #![forbid(unsafe_code)]
 #![no_std]

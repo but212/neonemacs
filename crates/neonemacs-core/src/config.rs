@@ -1,5 +1,5 @@
 //! Typed editor settings (docs/context.md §2.6, §4.4). Lua reads and writes them by name through
-//! `get` and `set`, and every value is checked on the way in (I-11).
+//! `get` and `set`, and every value is checked on the way in (I-08).
 
 use crate::Eol;
 use crate::width::Metrics;
@@ -116,7 +116,7 @@ pub enum Value {
 
 macro_rules! define_settings {
     ($($variant:ident => $name:literal),+ $(,)?) => {
-        /// One configurable setting. Every name Lua can pass to `get` and `set` is a variant (I-52).
+        /// One configurable setting. Every name Lua can pass to `get` and `set` is a variant (I-32).
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum Setting {
             $($variant),+

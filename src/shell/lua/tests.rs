@@ -110,7 +110,7 @@ fn config_path_follows_xdg_then_home() {
 
 #[test]
 fn only_the_allowed_libraries_are_reachable() {
-    // I-57
+    // I-36
     let lua = new_state().unwrap();
     let g = lua.globals();
     for name in [
@@ -149,7 +149,7 @@ fn only_the_allowed_libraries_are_reachable() {
 
 #[test]
 fn an_error_names_its_chunk_and_line() {
-    // I-55
+    // I-35
     let lua = new_state().unwrap();
     let ed = Editor::new(Config::default());
     let (_, res) = shell_run_source(
@@ -613,7 +613,7 @@ fn edit_after_yank_invalidates_yank_pop() {
     let (ed, fx) = step(ed, Event::Run("yank".to_owned()));
     let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
 
-    // An edit after the yank means the yank is no longer the last command (I-38).
+    // An edit after the yank means the yank is no longer the last command (I-24).
     let (ed, result) = script(&lua, ed, r#"buffer.insert(0, "  ")"#);
     result.unwrap();
     let before = ed.buffer().text().clone();
@@ -633,7 +633,7 @@ fn test_kill_line_lua_command() {
         &RecoveryPolicy::Disabled,
     );
 
-    // 1. Mid-line kill and consecutive kills merge (I-09)
+    // 1. Mid-line kill and consecutive kills merge (I-07)
     let (ed, id) = ed.add_buffer("test.txt", Doc::from_bytes(b"one\ntwo"), Backing::None);
     let ed = ed.with_window(|w| Window {
         buffer: id,
@@ -653,10 +653,10 @@ fn test_kill_line_lua_command() {
     assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"two"));
     assert_eq!(ed.window().point, 0);
 
-    // Consecutive kills must append into a single kill ring entry (I-09)
+    // Consecutive kills must append into a single kill ring entry (I-07)
     assert_eq!(ed.kill_ring().entries(), &[Doc::from_bytes(b"one\n")]);
 
-    // 2. View-only protection (I-06)
+    // 2. View-only protection (I-05)
     let ed = ed.with_current_buffer(|b| b.set_view_only(true));
     let (ed, res) = script(&lua, ed, r#"run("kill-line")"#);
     res.unwrap();
@@ -702,7 +702,7 @@ fn test_exchange_point_and_mark_lua_command() {
     assert_eq!(ed.buffer().mark(), Some(0));
     assert!(ed.buffer().mark_active());
 
-    // 3. Inactive mark retention and reactivation (I-47)
+    // 3. Inactive mark retention and reactivation (I-28)
     let ed = ed.with_current_buffer(Buffer::deactivate_mark);
     assert!(!ed.buffer().mark_active());
     assert_eq!(ed.buffer().mark(), Some(0));

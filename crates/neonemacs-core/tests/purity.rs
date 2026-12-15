@@ -1,12 +1,12 @@
-//! I-18: no `&mut` in public function or inherent method parameters, trait declarations or
+//! I-12: no `&mut` in public function or inherent method parameters, trait declarations or
 //! implementations, return types, type aliases, or fields. Internal functions and inherent methods
 //! may borrow local state in their parameters. This `syn` AST scan checks both crates' syntax, not
 //! effective visibility through module paths or macro expansion (docs/context.md §4.1).
 //!
-//! I-14: no I/O crate in `neonemacs-core` (`std::fs`, `std::process`, `mlua`, `crossterm`). The
+//! I-10: no I/O crate in `neonemacs-core` (`std::fs`, `std::process`, `mlua`, `crossterm`). The
 //! scan parses source AST, so it catches multi-line signatures and grouped `use` trees, though
 //! it still does not expand macros. The same scans also check the sibling `weave-tree` crate.
-//! I-59: explicit `crate::` references between top-level modules are acyclic, except for the
+//! I-37: explicit `crate::` references between top-level modules are acyclic, except for the
 //! core commands/dispatch pair. This scan does not resolve names or expand macros.
 
 use std::fs;
@@ -141,7 +141,7 @@ fn core_preserves_value_passing_boundaries() {
     let hits = collect_hits(&core, MutSigVisitor::check_source);
     assert!(
         hits.is_empty(),
-        "I-18: &mut in a core signature:\n{}",
+        "I-12: &mut in a core signature:\n{}",
         hits.join("\n")
     );
 }
@@ -265,7 +265,7 @@ fn core_imports_no_io_crate() {
     let hits = collect_hits(&core, IoImportVisitor::check_source);
     assert!(
         hits.is_empty(),
-        "I-14: I/O import in core:\n{}",
+        "I-10: I/O import in core:\n{}",
         hits.join("\n")
     );
 }
@@ -297,7 +297,7 @@ fn weave_tree_preserves_value_passing_boundaries() {
     let hits = collect_hits(&weave, MutSigVisitor::check_source);
     assert!(
         hits.is_empty(),
-        "I-18: &mut in a weave-tree signature:\n{}",
+        "I-12: &mut in a weave-tree signature:\n{}",
         hits.join("\n")
     );
 }
@@ -308,7 +308,7 @@ fn weave_tree_imports_no_io_crate() {
     let hits = collect_hits(&weave, IoImportVisitor::check_source);
     assert!(
         hits.is_empty(),
-        "I-14: I/O import in weave-tree:\n{}",
+        "I-10: I/O import in weave-tree:\n{}",
         hits.join("\n")
     );
 }
@@ -405,7 +405,7 @@ impl<'ast> Visit<'ast> for ModuleEdgeVisitor {
     }
 }
 
-/// I-59: explicit `crate::<module>` references in module files, excluding `lib.rs` and
+/// I-37: explicit `crate::<module>` references in module files, excluding `lib.rs` and
 /// test-support files. Skip the repository's `#[cfg(test)]` modules, functions and imports.
 fn module_edges(src: &Path) -> std::collections::BTreeSet<(String, String)> {
     let mut edges = std::collections::BTreeSet::new();
@@ -464,7 +464,7 @@ fn core_modules_form_no_cycle_but_commands_and_dispatch() {
     let cycles = mutual_pairs(&module_edges(&core));
     let accepted =
         std::collections::BTreeSet::from([("commands".to_owned(), "dispatch".to_owned())]);
-    assert_eq!(cycles, accepted, "I-59: module cycles in core");
+    assert_eq!(cycles, accepted, "I-37: module cycles in core");
 }
 
 #[test]
@@ -473,7 +473,7 @@ fn weave_tree_modules_form_no_cycle() {
     let cycles = mutual_pairs(&module_edges(&weave));
     assert!(
         cycles.is_empty(),
-        "I-59: module cycles in weave-tree: {cycles:?}"
+        "I-37: module cycles in weave-tree: {cycles:?}"
     );
 }
 

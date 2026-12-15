@@ -1,4 +1,4 @@
-//! Terminal input and mode management: converts a crossterm key event into the editor's `Key` (I-12)
+//! Terminal input and mode management: converts a crossterm key event into the editor's `Key` (I-09)
 //! and restores raw mode/alternate screen on drop or panic (§13).
 
 use crate::core::{Code, Key};
@@ -56,7 +56,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Canonical key for a terminal event (I-12). Several terminal encodings
+/// Canonical key for a terminal event (I-09). Several terminal encodings
 /// map to one key: `C-_`, `C-/`, and `C-7` all mean undo.
 #[must_use]
 pub const fn from_terminal(code: KeyCode, mods: KeyModifiers) -> Option<Key> {

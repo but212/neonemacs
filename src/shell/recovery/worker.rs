@@ -1,4 +1,4 @@
-//! Background coalescing backup worker and atomic `.rec` persistence (`I-64`, `I-65`, `I-66`).
+//! Background coalescing backup worker and atomic `.rec` persistence (`I-40`, `I-41`, `I-42`).
 
 use super::dir::RecoveryDir;
 use super::format::{
@@ -34,7 +34,7 @@ struct QueueState {
     shutdown: bool,
 }
 
-/// Single background worker that coalesces per-buffer backup operations (`I-64`, `I-66`).
+/// Single background worker that coalesces per-buffer backup operations (`I-40`, `I-42`).
 pub struct RecoveryWorker {
     dir: RecoveryDir,
     pid: u32,
@@ -74,7 +74,7 @@ impl RecoveryWorker {
         self.enqueue(key, BufferBackupOp::Write(snapshot));
     }
 
-    /// Enqueues a non-blocking removal of the recovery artifact for `(buffer_id, path)` (`I-65`).
+    /// Enqueues a non-blocking removal of the recovery artifact for `(buffer_id, path)` (`I-41`).
     pub fn enqueue_remove(&self, buffer_id: BufferId, path: Option<String>) {
         self.enqueue((buffer_id, path), BufferBackupOp::Remove);
     }
@@ -99,7 +99,7 @@ impl RecoveryWorker {
             .into_values()
     }
 
-    /// Drains pending operations, stops the worker, and removes all recovery files for `self.pid` (`I-65`).
+    /// Drains pending operations, stops the worker, and removes all recovery files for `self.pid` (`I-41`).
     pub fn drain_and_stop(mut self) {
         self.stop_and_join();
         cleanup_pid_files_in(self.dir.dir(), self.pid);
@@ -183,7 +183,7 @@ fn worker_loop(dir: &RecoveryDir, pid: u32, shared: &(Mutex<QueueState>, Condvar
     }
 }
 
-/// Writes one recovery snapshot atomically to `dir` via `registore` (`I-62`, `I-66`).
+/// Writes one recovery snapshot atomically to `dir` via `registore` (`I-42`).
 ///
 /// # Errors
 /// Returns `io::Error` if the snapshot exceeds recovery limits or cannot be persisted.
@@ -224,7 +224,7 @@ pub(super) fn write_recovery_snapshot(
     Ok(name)
 }
 
-/// Removes `.rec` files belonging to `pid` from a validated recovery directory (`I-65`).
+/// Removes `.rec` files belonging to `pid` from a validated recovery directory (`I-41`).
 fn cleanup_pid_files_in(dir: &Dir, pid: u32) {
     let prefix = format!("{pid}-");
     let Ok(entries) = dir.entries() else {

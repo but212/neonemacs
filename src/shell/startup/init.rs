@@ -1,7 +1,7 @@
 //! Reads `init.lua` from the config directory and builds the configured editor (U2).
 //!
-//! The file is classified once, in `read_init` (I-55). `configure` then applies it whole or not at
-//! all (I-54). A failed candidate is discarded. Only startup builds a bundled fallback.
+//! The file is classified once, in `read_init` (I-35). `configure` then applies it whole or not at
+//! all (I-34). A failed candidate is discarded. Only startup builds a bundled fallback.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -69,7 +69,7 @@ fn position(line: &str) -> Option<&str> {
         .then(|| &line[start..=start + CHUNK.len() + digits])
 }
 
-/// The whole text of `e`, with a first line that names `init.lua:<line>:` (I-55). An error that
+/// The whole text of `e`, with a first line that names `init.lua:<line>:` (I-35). An error that
 /// an API function returns holds its line only in the traceback, so the innermost `init.lua`
 /// frame is put in front.
 fn located(e: &mlua::Error) -> String {
@@ -99,7 +99,7 @@ impl ConfigureError {
     }
 }
 
-/// Builds an isolated candidate. A rejected source returns its diagnostic, not a fallback (I-54).
+/// Builds an isolated candidate. A rejected source returns its diagnostic, not a fallback (I-34).
 pub fn configure(
     cwd: &Path,
     source: InitSource,
@@ -120,7 +120,7 @@ pub fn configure(
     })
 }
 
-/// Builds the editor a session starts with. A rejected `init.lua` is logged and echoed (I-55).
+/// Builds the editor a session starts with. A rejected `init.lua` is logged and echoed (I-35).
 ///
 /// # Errors
 /// Returns `mlua::Error` if a Lua state cannot be created.
@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn only_a_missing_file_is_absent() {
-        // I-55
+        // I-35
         let read_init = |xdg: Option<&OsStr>| {
             read_init_path(xdg_path(xdg, None, &[".config"], "init.lua").as_deref())
         };
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn every_lua_error_names_its_line_on_the_first_line() {
-        // I-55: an error that an API function returns carries its line only in the traceback.
+        // I-35: an error that an API function returns carries its line only in the traceback.
         let first = first_line_of_rejection("local x = 1\nset(\"nope\", 1)");
         assert!(first.starts_with("init.lua:2: "), "{first}");
         assert!(first.contains("unknown setting: nope"), "{first}");
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn a_failing_source_applies_nothing() {
-        // I-54: the statements before the error are not kept.
+        // I-34: the statements before the error are not kept.
         let script = "set(\"fill-column\", 85)\nbind(\"C-x 9\", \"forward-char\")\n\
                       command(\"mine\", function() end)\nerror(\"boom\")";
         let Err(ConfigureError::Rejected(text)) = loaded(script) else {
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn file_and_process_libraries_are_not_reachable_from_init() {
-        // I-57
+        // I-36
         for src in ["io.open(\"x\")", "os.execute(\"x\")", "dofile(\"x\")"] {
             assert!(
                 matches!(loaded(src), Err(ConfigureError::Rejected(_))),
@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn start_logs_a_rejected_init_and_stays_silent_otherwise() {
-        // I-55
+        // I-35
         let rejected = InitSource::Loaded("local x = 1\nerror(\"boom\")".to_owned());
         let (ed, _) = start(Path::new(""), rejected, &RecoveryPolicy::Disabled).unwrap();
         assert!(ed.message().starts_with("init.lua: "), "{}", ed.message());

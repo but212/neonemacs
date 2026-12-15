@@ -77,7 +77,7 @@ pub fn bootstrap(mut ed: Editor, lua: &Lua, probe: &RecoveryPolicy) -> Editor {
 ///
 /// Only `string`, `table`, `math`, and `utf8` are loaded next to the base functions; unsafe base
 /// globals (`dofile`, `loadfile`, `load`, `print`, `warn`) are removed and a memory limit is set
-/// so Lua code reaches the file system and processes only through the editor API (I-57).
+/// so Lua code reaches the file system and processes only through the editor API (I-36).
 ///
 /// # Errors
 /// Returns `mlua::Error` if creating the state, setting its memory limit, or installing APIs fails.
@@ -179,10 +179,10 @@ pub(super) fn active_context(lua: &Lua) -> mlua::Result<AppDataRef<'_, LuaContex
         .ok_or_else(|| mlua::Error::RuntimeError("editor API is not active".to_owned()))
 }
 
-/// The editor in `cell`. The cell is full whenever Lua runs (I-21).
+/// The editor in `cell`. The cell is full whenever Lua runs (I-15).
 fn editor_ref(cell: &RefCell<Option<Editor>>) -> Ref<'_, Editor> {
     Ref::map(cell.borrow(), |opt| {
-        opt.as_ref().expect("editor is not in the cell (I-21)")
+        opt.as_ref().expect("editor is not in the cell (I-15)")
     })
 }
 

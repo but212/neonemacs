@@ -1,4 +1,4 @@
-//! C-02, C-03, I-24: Async shell task queue execution without blocking.
+//! C-02, C-03, I-17: Async shell task queue execution without blocking.
 
 use crate::common::{session_type, term_press};
 use crossterm::event::{KeyCode, KeyModifiers};

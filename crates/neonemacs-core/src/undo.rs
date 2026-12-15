@@ -170,7 +170,7 @@ impl From<Edit> for RecordedEdit {
 }
 
 /// One undo unit: its edits, and the save epoch of the buffer if the group opened on clean text
-/// (I-41).
+/// (I-02).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
     edits: Vec<RecordedEdit>,
@@ -222,7 +222,7 @@ impl UndoLog {
 
     /// Appends `edit` to the open group, or starts a new group that remembers `clean_epoch`.
     ///
-    /// `limit` is `Config.undo_limit`, the only undo limit (I-35). Returns the new log and the
+    /// `limit` is `Config.undo_limit`, the only undo limit (I-22). Returns the new log and the
     /// number of oldest groups dropped.
     ///
     /// # Panics
@@ -253,7 +253,7 @@ impl UndoLog {
         self.trim(limit)
     }
 
-    /// Closes the open group and, when `limit > 0`, immediately evicts it if the group exceeds `limit` (I-35).
+    /// Closes the open group and, when `limit > 0`, immediately evicts it if the group exceeds `limit` (I-22).
     #[must_use]
     pub fn close_with_limit(mut self, limit: usize) -> Self {
         self.open = false;

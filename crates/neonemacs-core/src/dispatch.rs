@@ -28,7 +28,7 @@ pub fn handle_key(ed: Editor, key: Key, fx: Effects) -> (Editor, Effects) {
 }
 
 /// The answer character a key means: an alias wins, else the character itself, then ASCII case
-/// folds. Used only where a modal question is answered, never for self-insert (I-46, I-48).
+/// folds. Used only where a modal question is answered, never for self-insert (I-27, I-29).
 #[must_use]
 pub fn answer_char(aliases: &KeyAliases, key: Key) -> Option<char> {
     let c = key.text()?;
@@ -46,7 +46,7 @@ pub fn answer_char(aliases: &KeyAliases, key: Key) -> Option<char> {
 }
 
 /// Answers a yes-or-no question. `y` confirms; `n`, `C-g`, and `Esc` cancel. Any other key
-/// leaves the question open and repeats it (I-46).
+/// leaves the question open and repeats it (I-27).
 #[must_use]
 pub fn answer(
     mut ed: Editor,
@@ -91,7 +91,7 @@ pub fn handle_normal_key(
         }
         Err(ReservedKey::Prefix(prefix)) => return (ed.set_mode(Mode::Normal { prefix }), fx),
     };
-    // An explicit binding wins; plain text never falls back through an alias (I-48).
+    // An explicit binding wins; plain text never falls back through an alias (I-29).
     let binding = ed.keymap().lookup(&keys).or_else(|| {
         if prefix == Prefix::None && key.text().is_some() {
             return None;
@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn alias_does_not_change_self_insert() {
         let ed = Editor::default().with_key_aliases(|a| a.alias('ㅛ', AliasTarget::parse("y").unwrap()));
-        assert_eq!(text(&typ(ed, "ㅛ")), "ㅛ", "I-48");
+        assert_eq!(text(&typ(ed, "ㅛ")), "ㅛ", "I-29");
     }
 
     #[test]
@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn alias_is_ignored_for_plain_text_after_a_failed_lookup() {
         let ed = hangul().with_keymap(|k| k.bind_str("b", "undo").unwrap());
-        assert_eq!(text(&typ(ed, "ㅠ")), "ㅠ", "I-48: no lookup for plain text");
+        assert_eq!(text(&typ(ed, "ㅠ")), "ㅠ", "I-29: no lookup for plain text");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Crash-safe idle auto-backup persistence (`I-61` ~ `I-66`).
+//! Crash-safe idle auto-backup persistence (`I-39` ~ `I-42`).
 
 mod cleanup;
 mod dir;

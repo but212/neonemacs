@@ -22,7 +22,7 @@ impl KillRing {
         &self.entries
     }
 
-    /// Adds a new entry, then drops the oldest entries until at most `max` remain (I-26).
+    /// Adds a new entry, then drops the oldest entries until at most `max` remain (I-18).
     #[must_use]
     pub fn push(mut self, doc: Doc, max: usize) -> Self {
         self.entries.push(doc);

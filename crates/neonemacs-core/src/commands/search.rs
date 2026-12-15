@@ -154,7 +154,7 @@ pub fn start_query_replace(
     replacement: &str,
     kind: MatchKind,
 ) -> (Editor, Result<(), String>) {
-    // Reject read-only buffers before starting the session (I-06).
+    // Reject read-only buffers before starting the session (I-05).
     if ed.buffer().view_only() {
         return (ed, Err("Buffer is read-only".to_owned()));
     }
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn query_replace_unrecognized_keys_hint_and_keep_session() {
-        // I-46: both unknown chars and non-character keys (arrow) hint without ending the session.
+        // I-27: both unknown chars and non-character keys (arrow) hint without ending the session.
         let base = typ(Editor::default(), "foo");
         let base = keys(base, "C-a");
         let base = query_replace(base, "foo", "qux", MatchKind::Literal);

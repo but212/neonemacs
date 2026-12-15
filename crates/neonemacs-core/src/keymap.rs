@@ -1,4 +1,4 @@
-//! Keys, their normalization from the terminal (I-12), the key-string parser,
+//! Keys, their normalization from the terminal (I-09), the key-string parser,
 //! and the survival-set bindings (§3).
 
 use alloc::borrow::ToOwned;
@@ -122,7 +122,7 @@ pub fn parse_single_char(s: &str) -> Option<char> {
     }
 }
 
-/// A single key or a key following `C-x`, not necessarily bindable (I-12).
+/// A single key or a key following `C-x`, not necessarily bindable (I-09).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeySeq {
     Single(Key),
@@ -174,7 +174,7 @@ impl Prefix {
     }
 }
 
-/// A key sequence that normal-mode dispatch does not reserve for cancellation or a prefix (I-12).
+/// A key sequence that normal-mode dispatch does not reserve for cancellation or a prefix (I-09).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BindableKeySeq(KeySeq);
 
@@ -193,7 +193,7 @@ impl TryFrom<KeySeq> for BindableKeySeq {
     }
 }
 
-/// Parses a single key or C-x two-key sequence (I-12), including reserved sequences.
+/// Parses a single key or C-x two-key sequence (I-09), including reserved sequences.
 ///
 /// # Errors
 /// Returns an error message if `s` is empty, contains unrecognized keys, or is an unsupported sequence.
@@ -275,7 +275,7 @@ const fn make_key(c: char, ctrl: bool, meta: bool) -> Key {
     if meta { base.with_meta() } else { base }
 }
 
-/// One ASCII graphic character (`!`..=`~`): what a key alias stands for (I-48).
+/// One ASCII graphic character (`!`..=`~`): what a key alias stands for (I-29).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AliasTarget(char);
 
@@ -299,7 +299,7 @@ impl AliasTarget {
     }
 }
 
-/// Characters typed in another layout that stand for an ASCII key. Empty by default (I-48).
+/// Characters typed in another layout that stand for an ASCII key. Empty by default (I-29).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct KeyAliases(BTreeMap<char, AliasTarget>);
 

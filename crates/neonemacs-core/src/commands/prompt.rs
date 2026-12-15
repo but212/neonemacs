@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn switching_to_a_missing_scratch_makes_the_protected_one() {
-        // I-42: the user cannot end up with an unprotected buffer named *scratch*.
+        // I-26: the user cannot end up with an unprotected buffer named *scratch*.
         let (ed, id) = Editor::default().add_buffer("other", Doc::default(), Backing::None);
         let ed = switch_to_named(ed, "other");
         let ed = kill_named(ed, "*scratch*");

@@ -1,4 +1,4 @@
-//! Encapsulates the interactive shell session, event loop state, and terminal rendering (I-22, I-24).
+//! Encapsulates the interactive shell session, event loop state, and terminal rendering (I-16, I-17).
 
 mod screen;
 #[cfg(test)]
@@ -62,7 +62,7 @@ impl ActiveShell {
         }
     }
 
-    /// Records that a second command was refused. The refusal left its own message (I-24).
+    /// Records that a second command was refused. The refusal left its own message (I-17).
     pub fn set_already_running(&mut self) {
         self.already_running = true;
         BUSY_MESSAGE.clone_into(&mut self.shown);
@@ -161,7 +161,7 @@ impl ShellSession {
     }
 
     /// Builds the settings and the Lua state again from `source`. They replace the current ones
-    /// only when `source` applies whole or is absent; the buffers and windows stay (I-54, I-58).
+    /// only when `source` applies whole or is absent; the buffers and windows stay (I-34).
     pub fn reload_init(&mut self, source: InitSource) {
         let absent = matches!(source, InitSource::Absent);
         let candidate = configure(Path::new(self.ed.cwd()), source, &self.recovery_probe);
@@ -307,7 +307,7 @@ impl ShellSession {
         }
     }
 
-    /// Periodic tick (I-24, I-64).
+    /// Periodic tick (I-17, I-40).
     pub fn tick(&mut self) {
         // 1. Check background shell task (only in Normal mode so active Prompt/Isearch/QueryReplace
         // echo state is never clobbered mid-input; completed output stays buffered in the channel).
@@ -364,7 +364,7 @@ impl ShellSession {
         Ok(())
     }
 
-    /// Draws, then handles waiting events and background tasks in a loop (I-22, I-24).
+    /// Draws, then handles waiting events and background tasks in a loop (I-16, I-17).
     ///
     /// # Errors
     /// Returns `io::Error` if terminal rendering, event polling, or reading fails.

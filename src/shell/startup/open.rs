@@ -7,7 +7,7 @@ use crate::shell::{RecoveryPolicy, perform_all};
 /// Opens every file in the background. The first one that opens is shown. A `+n` sets its starting line.
 ///
 /// The notices of all files follow the earlier message (for example an `init.lua` error), joined
-/// by `; ` (I-56).
+/// by `; ` (I-35).
 pub fn open_files(
     mut ed: Editor,
     lua: Option<&mlua::Lua>,

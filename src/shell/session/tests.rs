@@ -586,7 +586,7 @@ fn reload(session: &mut ShellSession, src: &str) {
 
 #[test]
 fn reload_init_replaces_settings_and_keeps_documents() {
-    // I-58
+    // I-34
     let mut session = make_session();
     session.handle_event(&press(KeyCode::Char('a'), KeyModifiers::NONE));
     session.handle_event(&press(KeyCode::Char('b'), KeyModifiers::NONE));
@@ -632,7 +632,7 @@ fn reload_init_replaces_settings_and_keeps_documents() {
 
 #[test]
 fn a_failed_reload_keeps_the_previous_settings_and_commands() {
-    // I-54
+    // I-34
     let mut session = make_session();
     reload(
         &mut session,

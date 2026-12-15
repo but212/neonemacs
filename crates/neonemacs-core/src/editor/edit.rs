@@ -1,4 +1,4 @@
-//! The edit pipeline (§7, I-01, I-06, I-09, I-38). `apply` is the single edit point: every change
+//! The edit pipeline (§7, I-01, I-05, I-07, I-24). `apply` is the single edit point: every change
 //! to a buffer goes through it, so the read-only check, undo, and anchor moves stay in one place.
 
 use super::{Editor, LastCommand};
@@ -35,7 +35,7 @@ impl Editor {
             return (self, None);
         }
 
-        // The yank offsets describe the text before this edit, so the yank ends here (I-38).
+        // The yank offsets describe the text before this edit, so the yank ends here (I-24).
         if matches!(self.last, LastCommand::Yank { .. }) {
             self.last = LastCommand::Other;
         }
@@ -80,7 +80,7 @@ impl Editor {
     }
 
     /// Deletes `start..end` and pushes the removed `Doc` slice to the kill ring.
-    /// Consecutive kills append to one entry (I-09).
+    /// Consecutive kills append to one entry (I-07).
     #[must_use]
     pub fn kill_range(self, start: usize, end: usize) -> Self {
         let text = self.buffer().text();
@@ -241,7 +241,7 @@ impl Editor {
             self.rebase_undo_chain(dropped, self.buffer().undo().groups().len());
         }
         let (mut ed, closed_dropped) = self.close_undo_group();
-        // The group opened on text equal to the saved one, so undoing all of it restores that text (I-41).
+        // The group opened on text equal to the saved one, so undoing all of it restores that text (I-02).
         if complete && clean_epoch == Some(ed.buffer_by_id(id).epoch()) {
             ed.buffers = ed.buffers.update_trusted(id, Buffer::restore_clean);
         }
@@ -369,7 +369,7 @@ mod tests {
             Some(&Doc::from_bytes("가".as_bytes()))
         );
 
-        // insert_at on view_only buffer must NOT move point (I-06)
+        // insert_at on view_only buffer must NOT move point (I-05)
         let ed_ro = editor_with("hello").with_current_buffer(|b| b.set_view_only(true));
         let ed_ro = ed_ro.insert_at(0, b"x");
         assert_eq!(ed_ro.window().point, 0);
@@ -717,7 +717,7 @@ mod tests {
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"wonderful world"));
         assert_eq!(ed.kill_ring().entries(), &[Doc::from_bytes(b"hello ")]);
 
-        // Consecutive kill "wonderful " -> should append to the same kill ring entry (I-09)
+        // Consecutive kill "wonderful " -> should append to the same kill ring entry (I-07)
         let ed = ed.kill_range(0, 10);
         assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"world"));
         assert_eq!(

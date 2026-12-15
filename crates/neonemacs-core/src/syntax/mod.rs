@@ -1,4 +1,4 @@
-//! 1-pass lightweight syntax tokenizer for buffer display (§5, I-22).
+//! 1-pass lightweight syntax tokenizer for buffer display (§5, I-16).
 //! Pure: no regex, no heap bloat, no external crate dependencies.
 
 use alloc::string::String;
@@ -19,7 +19,7 @@ pub enum TokenKind {
     Number,
 }
 
-/// Reusable scratch buffers for single-line syntax highlighting (`I-18` value-passing).
+/// Reusable scratch buffers for single-line syntax highlighting (`I-12` value-passing).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HighlightScratch {
     tokens: Vec<TokenKind>,
@@ -58,7 +58,7 @@ impl HighlightScratch {
     }
 }
 
-/// Line-boundary lexer state for multi-line constructs (I-51).
+/// Line-boundary lexer state for multi-line constructs (I-31).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LexState {
     #[default]
@@ -78,7 +78,7 @@ struct BlockComment {
     nested: bool,
 }
 
-/// Definition of syntax highlighting rules for a language (I-27, I-49).
+/// Definition of syntax highlighting rules for a language (I-19, I-30).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxDef {
     data: Arc<SyntaxData>,
@@ -101,7 +101,7 @@ struct SyntaxData {
     max_word_bytes: usize,
     case_insensitive: bool,
     /// A line starting with this prefix is a heading, drawn whole as a keyword. A definition with
-    /// a heading prefix does no other highlighting (I-49).
+    /// a heading prefix does no other highlighting (I-30).
     heading_prefix: Option<String>,
 }
 
@@ -109,7 +109,7 @@ impl SyntaxDef {
     /// Longest accepted raw-string opener: `r`, up to 255 hashes, then `"`.
     const MAX_RAW_STRING_OPENER_BYTES: usize = u8::MAX as usize + 2;
 
-    /// Creates a validated and normalized `SyntaxDef` (I-49, I-50).
+    /// Creates a validated and normalized `SyntaxDef` (I-30).
     ///
     /// # Panics
     /// Panics if `name` is empty or if both `extensions` and `filenames` are empty.
@@ -126,7 +126,7 @@ impl SyntaxDef {
         assert!(!name.trim().is_empty(), "syntax name must not be empty");
         assert!(
             !extensions.is_empty() || !filenames.is_empty(),
-            "syntax spec must have at least one extension or filename (I-49)"
+            "syntax spec must have at least one extension or filename (I-30)"
         );
 
         if case_insensitive {
@@ -386,13 +386,13 @@ impl SyntaxDef {
         }
     }
 
-    /// Checks if a word is a keyword using binary search in $O(\log K)$ (I-50).
+    /// Checks if a word is a keyword using binary search in $O(\log K)$ (I-30).
     #[must_use]
     pub fn is_keyword(&self, word: &str) -> bool {
         self.contains_word(&self.data.keywords, word)
     }
 
-    /// Checks if a word is a type using binary search in $O(\log T)$ (I-50).
+    /// Checks if a word is a type using binary search in $O(\log T)$ (I-30).
     #[must_use]
     pub fn is_type(&self, word: &str) -> bool {
         self.contains_word(&self.data.types, word)
@@ -405,7 +405,7 @@ fn cmp_ignore_ascii_case(a: &str, b: &str) -> core::cmp::Ordering {
     a_bytes.cmp(b_bytes)
 }
 
-/// Registry storing syntax definitions for languages (I-27).
+/// Registry storing syntax definitions for languages (I-19).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SyntaxRegistry {
     languages: Vec<SyntaxDef>,
@@ -430,7 +430,7 @@ impl SyntaxRegistry {
     }
 
     /// Finds the syntax definition matching the file or buffer name.
-    /// Priority (I-49): Exact basename match against `filenames` > extension match against `extensions`.
+    /// Priority (I-30): Exact basename match against `filenames` > extension match against `extensions`.
     #[must_use]
     pub fn find_by_filename<'a>(&'a self, name: &str) -> Option<&'a SyntaxDef> {
         let basename = name.rsplit(['/', '\\']).next().unwrap_or(name);
@@ -476,7 +476,7 @@ pub fn highlight_line(
 }
 
 /// Pure state-transition line highlighter: tokenizes `range` starting from `start_state`
-/// and returns `(tokens, end_state)` (I-51).
+/// and returns `(tokens, end_state)` (I-31).
 #[must_use]
 pub fn highlight_line_with_state(
     syntax: Option<&SyntaxDef>,
@@ -586,7 +586,7 @@ fn highlight_aligned_into(
     })
 }
 
-/// Pure state-transition single-line lexer (I-51).
+/// Pure state-transition single-line lexer (I-31).
 struct LineLexer<'a> {
     bytes: &'a [u8],
     syntax: &'a SyntaxDef,
@@ -962,7 +962,7 @@ mod tests {
         )
     }
 
-    /// The language name that `name` (a file or buffer name) resolves to (I-49).
+    /// The language name that `name` (a file or buffer name) resolves to (I-30).
     fn lang<'a>(reg: &'a SyntaxRegistry, name: &str) -> Option<&'a str> {
         reg.find_by_filename(name).map(SyntaxDef::name)
     }

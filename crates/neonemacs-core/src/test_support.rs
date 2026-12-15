@@ -1,6 +1,6 @@
 //! Helpers for unit tests inside the core. They drive `step` and never perform an effect: a
 //! transition that asks the shell for anything panics, so such a test belongs in `tests/`,
-//! where the shell performs the effects (I-14, I-15).
+//! where the shell performs the effects (I-10, I-11).
 
 use crate::config::Config;
 use crate::effect::{Effects, Event};

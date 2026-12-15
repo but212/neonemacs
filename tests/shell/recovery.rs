@@ -76,7 +76,7 @@ fn idle_backup_writes_rec_and_removes_on_save_and_kill() {
         "idle backup should create .rec file"
     );
 
-    // I-62: original file remains untouched
+    // I-42: original file remains untouched
     assert_eq!(fs::read(&target_file).unwrap(), b"init");
 
     let raw = fs::read(&expected_rec).unwrap();
@@ -84,7 +84,7 @@ fn idle_backup_writes_rec_and_removes_on_save_and_kill() {
     assert_eq!(meta.buffer_id, id);
     assert_eq!(body, b"Xinit");
 
-    // I-65: saving (C-x C-s) clears modified and removes .rec file
+    // I-41: saving (C-x C-s) clears modified and removes .rec file
     session.handle_event(&term_press(KeyCode::Char('x'), KeyModifiers::CONTROL));
     session.handle_event(&term_press(KeyCode::Char('s'), KeyModifiers::CONTROL));
     assert!(!session.ed.buffer_by_id(id).modified());
