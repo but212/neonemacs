@@ -17,6 +17,7 @@ pub mod effect;
 mod eol;
 mod file;
 mod keymap;
+mod persistence;
 pub mod render;
 #[cfg(test)]
 mod scenarios;
@@ -28,15 +29,15 @@ pub mod width;
 mod window;
 
 pub use buffer::{Buffer, BufferId, BufferRevision};
-pub use commands::{is_builtin, record_init_error, request_open, switch_to, word_range};
+pub use commands::{is_builtin, record_init_error, word_range};
 pub use config::{Config, Setting, ShellSpec, Value};
 pub use editor::{CANCEL_MESSAGE, Confirm, Editor, LastCommand, MatchKind, Mode, Prompt, Purpose};
 pub use eol::{Eol, EolStreamDecoder, encode_doc_eol};
 pub use file::{Backing, DiskCheckpoint, DiskState, FilePath, ReadOutcome};
 pub use keymap::{
-    AliasTarget, BindableKeySeq, Code, Key, KeySeq, Prefix, parse_key, parse_key_seq,
-    parse_single_char,
+    AliasTarget, Code, Key, KeySeq, Prefix, parse_key, parse_key_seq, parse_single_char,
 };
+pub use persistence::request_open;
 pub use undo::Edit;
 pub(crate) use weave_tree::CHUNK_CAP;
 pub use weave_tree::{DocError, MAX_SLICE_BYTES, Unit};
@@ -138,29 +139,36 @@ use crate::effect::{Effects, Event};
 /// Applies `event` to the editor. Returns the new editor and the effects the shell must perform.
 #[must_use]
 pub fn step(ed: Editor, event: Event) -> (Editor, Effects) {
-    let fx = Vec::new();
     match event {
-        Event::Key(key) => dispatch::handle_key(ed, key, fx),
-        Event::Run(name) => dispatch::run_named(ed, &name, fx),
+        Event::Key(key) => {
+            let (ed, effect) = dispatch::handle_key(ed, key);
+            (ed, effect.into_iter().collect())
+        }
+        Event::Run(name) => dispatch::run_named(ed, &name, Vec::new()),
         Event::Disk {
             target,
             path,
             outcome,
-        } => commands::file::disk_inspected(ed, target, path, outcome, fx),
-        Event::Written { request, result } => (ed.finish_write(request, result), fx),
+        } => {
+            let (ed, effect) = persistence::disk_inspected(ed, target, path, outcome);
+            (ed, effect.into_iter().collect())
+        }
+        Event::Written { request, result } => (ed.finish_write(request, result), Vec::new()),
         Event::FileRead {
             target,
             path,
             result,
         } => {
-            let (ed, effect) = commands::file_read(ed, target, path, result);
+            let (ed, effect) = persistence::file_read(ed, target, path, result);
             (ed, effect.into_iter().collect())
         }
-        Event::RecoveryProbed { id, result } => (commands::recovery_probed(ed, id, result), fx),
-        Event::RecoveryCleanupFailed(error) => (ed.append_message(error), fx),
-        Event::ShellDone(result) => (commands::shell_done(ed, result), fx),
-        Event::LuaDone(result) => (commands::lua_done(ed, result), fx),
-        Event::InitLoaded(load) => (commands::init_loaded(ed, load), fx),
+        Event::RecoveryProbed { id, result } => {
+            (persistence::recovery_probed(ed, id, result), Vec::new())
+        }
+        Event::RecoveryCleanupFailed(error) => (ed.append_message(error), Vec::new()),
+        Event::ShellDone(result) => (commands::shell_done(ed, result), Vec::new()),
+        Event::LuaDone(result) => (commands::lua_done(ed, result), Vec::new()),
+        Event::InitLoaded(load) => (commands::init_loaded(ed, load), Vec::new()),
     }
 }
 

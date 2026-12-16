@@ -19,14 +19,6 @@ pub enum LastCommand {
     Insert {
         count: usize,
     },
-    Undo {
-        next: usize,
-        redo_count: usize,
-    },
-    Redo {
-        next: usize,
-        remaining: usize,
-    },
     Kill,
     /// Goal display column for consecutive next-line and previous-line.
     Vertical {
@@ -227,7 +219,7 @@ impl Mode {
     #[must_use]
     pub const fn normal() -> Self {
         Self::Normal {
-            prefix: Prefix::None,
+            prefix: Prefix::none(),
         }
     }
 }

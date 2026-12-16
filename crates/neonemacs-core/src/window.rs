@@ -104,12 +104,6 @@ impl Layout {
         }
     }
 
-    /// Replaces the window at layout index `i`. Panics when `i` is out of range (I-13).
-    #[must_use]
-    pub fn set_leaf(self, i: usize, w: Window) -> Self {
-        self.replace_leaf(i, |_| Self::Leaf(w))
-    }
-
     fn replace_windows<I: Iterator<Item = Window>>(self, mut windows: I) -> (Self, I) {
         match self {
             Self::Leaf(_) => (
@@ -209,7 +203,7 @@ impl WindowManager {
 
     #[must_use]
     pub fn set_leaf(mut self, i: usize, w: Window) -> Self {
-        self.layout = self.layout.set_leaf(i, w);
+        self.layout = self.layout.replace_leaf(i, |_| Layout::Leaf(w));
         self
     }
 

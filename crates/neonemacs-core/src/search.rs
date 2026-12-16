@@ -7,25 +7,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
-use weave_tree::DocError;
 
 // Edited documents can have slices as small as a byte. Bound the overlap copied at
 // each seam by the edit chunk size, not by the maximum size of a loaded slice.
 const MAX_LITERAL_OVERLAP_NEEDLE: usize = CHUNK_CAP;
-
-fn scan_doc<T>(
-    text: &Doc,
-    range: Range<usize>,
-    reverse: bool,
-    scan: impl FnMut(&[u8]) -> ControlFlow<T>,
-) -> Result<Option<T>, DocError> {
-    let flow = if reverse {
-        text.try_for_each_slice_rev(range, scan)
-    } else {
-        text.try_for_each_slice(range, scan)
-    }?;
-    Ok(flow.break_value())
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Class {
@@ -481,7 +466,13 @@ fn find_long_literal(
         }
         ControlFlow::Continue(())
     };
-    scan_doc(text, range, reverse, scan).ok().flatten()
+    let flow = if reverse {
+        text.try_for_each_slice_rev(range, scan)
+    } else {
+        text.try_for_each_slice(range, scan)
+    }
+    .ok()?;
+    flow.break_value()
 }
 
 fn find_literal_forward(text: &Doc, needle: &[u8], from: usize) -> Option<(usize, usize)> {

@@ -3,31 +3,22 @@
 
 pub mod basic;
 pub mod file;
-pub mod load;
-pub mod prompt;
 pub mod search;
 pub mod shell_output;
 pub mod text;
 
-pub use basic::switch_to;
-pub use file::{confirmed, declined};
-pub use load::{file_read, recovery_probed, request_open};
-pub use prompt::prompt_key;
-pub use search::{isearch_key, query_key};
 pub use shell_output::{init_loaded, lua_done, record_init_error, shell_done};
 pub use text::word_range;
 
 use crate::editor::{Direction, Editor, MatchKind, Purpose};
 use crate::effect::Effect;
-use crate::window::Dir;
+use crate::window::{Dir, WindowManager};
 use basic::{
-    backward_char, delete_backward_char, delete_char, delete_other_windows, forward_char,
-    kill_region, kill_ring_save, move_beginning_of_line, move_end_of_line, next_line, other_window,
-    previous_line, recenter, set_mark_command, split, view_mode, yank, yank_pop,
+    backward_char, delete_backward_char, delete_char, forward_char, kill_region, kill_ring_save,
+    move_beginning_of_line, move_end_of_line, next_line, previous_line, recenter, set_mark_command,
+    split, view_mode, yank, yank_pop,
 };
-use file::{save_buffer, save_buffers_kill_emacs, toggle_eol};
-use load::revert_buffer;
-use prompt::prompt;
+use file::{revert_buffer, save_buffer, save_buffers_kill_emacs, toggle_eol};
 use search::start_isearch;
 use text::{capitalize_word, comment_dwim_cmd, downcase_word, fill_paragraph_cmd, upcase_word};
 
@@ -36,7 +27,10 @@ pub type BuiltinFn = fn(Editor) -> (Editor, Option<Effect>);
 
 macro_rules! state_only {
     ($transition:expr) => {
-        |ed| (($transition)(ed), None)
+        |ed| {
+            let transition: fn(Editor) -> Editor = $transition;
+            (transition(ed), None)
+        }
     };
 }
 
@@ -48,21 +42,24 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("comment-dwim", state_only!(comment_dwim_cmd)),
     ("delete-backward-char", state_only!(delete_backward_char)),
     ("delete-char", state_only!(delete_char)),
-    ("delete-other-windows", state_only!(delete_other_windows)),
+    (
+        "delete-other-windows",
+        state_only!(|ed| ed.with_windows(WindowManager::delete_other_windows)),
+    ),
     ("downcase-word", state_only!(downcase_word)),
     (
         "execute-extended-command",
-        state_only!(|ed| prompt(ed, "M-x ", Purpose::ExecuteCommand)),
+        state_only!(|ed| ed.open_prompt("M-x ", Purpose::ExecuteCommand)),
     ),
     ("fill-paragraph", state_only!(fill_paragraph_cmd)),
     (
         "find-file",
-        state_only!(|ed| prompt(ed, "Find file: ", Purpose::FindFile)),
+        state_only!(|ed| ed.open_prompt("Find file: ", Purpose::FindFile)),
     ),
     ("forward-char", state_only!(forward_char)),
     (
         "goto-line",
-        state_only!(|ed| prompt(ed, "Goto line: ", Purpose::GotoLine)),
+        state_only!(|ed| ed.open_prompt("Goto line: ", Purpose::GotoLine)),
     ),
     (
         "isearch-backward",
@@ -82,7 +79,7 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
     ),
     (
         "kill-buffer",
-        state_only!(|ed| prompt(ed, "Kill buffer: ", Purpose::KillBuffer)),
+        state_only!(|ed| ed.open_prompt("Kill buffer: ", Purpose::KillBuffer)),
     ),
     ("kill-region", state_only!(kill_region)),
     ("kill-ring-save", state_only!(kill_ring_save)),
@@ -92,12 +89,14 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
     ),
     ("move-end-of-line", state_only!(move_end_of_line)),
     ("next-line", state_only!(next_line)),
-    ("other-window", state_only!(other_window)),
+    (
+        "other-window",
+        state_only!(|ed| ed.with_windows(WindowManager::next_window)),
+    ),
     ("previous-line", state_only!(previous_line)),
     (
         "query-replace",
-        state_only!(|ed| prompt(
-            ed,
+        state_only!(|ed| ed.open_prompt(
             "Query replace: ",
             Purpose::QueryFrom {
                 kind: MatchKind::Literal,
@@ -106,8 +105,7 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
     ),
     (
         "query-replace-regexp",
-        state_only!(|ed| prompt(
-            ed,
+        state_only!(|ed| ed.open_prompt(
             "Query replace regexp: ",
             Purpose::QueryFrom {
                 kind: MatchKind::Regex,
@@ -126,7 +124,7 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("set-mark-command", state_only!(set_mark_command)),
     (
         "shell-command",
-        state_only!(|ed| prompt(ed, "Shell command: ", Purpose::ShellCommand)),
+        state_only!(|ed| ed.open_prompt("Shell command: ", Purpose::ShellCommand)),
     ),
     (
         "split-window-below",
@@ -138,7 +136,7 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
     ),
     (
         "switch-to-buffer",
-        state_only!(|ed| prompt(ed, "Switch to buffer: ", Purpose::SwitchBuffer)),
+        state_only!(|ed| ed.open_prompt("Switch to buffer: ", Purpose::SwitchBuffer)),
     ),
     ("toggle-eol", state_only!(toggle_eol)),
     ("undo", state_only!(Editor::undo_command)),
@@ -146,7 +144,7 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("view-mode", state_only!(view_mode)),
     (
         "write-file",
-        state_only!(|ed| prompt(ed, "Write file: ", Purpose::WriteFile)),
+        state_only!(|ed| ed.open_prompt("Write file: ", Purpose::WriteFile)),
     ),
     ("yank", state_only!(yank)),
     ("yank-pop", state_only!(yank_pop)),

@@ -14,6 +14,23 @@ pub enum Eol {
 
 impl Eol {
     #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "lf",
+            Self::Crlf => "crlf",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "lf" => Some(Self::Lf),
+            "crlf" => Some(Self::Crlf),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Lf => "LF",
@@ -206,6 +223,16 @@ mod tests {
                 "raw={raw:?} default={default_eol:?}"
             );
         }
+    }
+
+    #[test]
+    fn as_str_and_parse_round_trip() {
+        for (eol, name) in [(Eol::Lf, "lf"), (Eol::Crlf, "crlf")] {
+            assert_eq!(eol.as_str(), name);
+            assert_eq!(Eol::parse(name), Some(eol));
+        }
+        assert_eq!(Eol::parse("cr"), None);
+        assert_eq!(Eol::parse("LF"), None);
     }
 
     #[test]

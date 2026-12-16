@@ -7,7 +7,7 @@ use crate::Doc;
 use crate::buffer::{Buffer, BufferId};
 use crate::commands::basic::split;
 use crate::editor::Editor;
-use crate::effect::{Effect, Effects, InitLoad};
+use crate::effect::{Effect, InitLoad};
 use crate::file::Backing;
 use crate::window::Dir;
 use alloc::borrow::ToOwned;
@@ -15,15 +15,14 @@ use alloc::format;
 use alloc::string::String;
 
 /// Asks the shell to run `command`. The output comes back as `ShellDone`.
-pub fn run_shell(ed: &Editor, command: &str, mut fx: Effects) -> Effects {
+pub fn run_shell(ed: &Editor, command: &str) -> Option<Effect> {
     if command.is_empty() {
-        return fx;
+        return None;
     }
-    fx.push(Effect::RunShell {
+    Some(Effect::RunShell {
         command: command.to_owned(),
-        shell: ed.config().shell_spec().clone(),
-    });
-    fx
+        shell: ed.config().shell_arc(),
+    })
 }
 
 /// Shows the output of a shell command. One line goes to the echo area; more goes to `*Shell Command Output*` (A9).
@@ -133,7 +132,7 @@ mod tests {
     use crate::effect::Event;
     use crate::test_support::typ;
     use crate::window::Window;
-    use crate::{doc_range_bytes, step, switch_to};
+    use crate::{doc_range_bytes, step};
     use alloc::vec::Vec;
 
     #[test]
@@ -149,13 +148,13 @@ mod tests {
             )
             .unwrap();
         let ed = Editor::new(config);
-        let fx = run_shell(&ed, "echo hi", Vec::new());
+        let effect = run_shell(&ed, "echo hi");
         assert_eq!(
-            fx,
-            [Effect::RunShell {
+            effect,
+            Some(Effect::RunShell {
                 command: "echo hi".to_owned(),
-                shell,
-            }]
+                shell: shell.into(),
+            })
         );
     }
 
@@ -208,7 +207,7 @@ b
     }
 
     #[test]
-    fn shell_output_replacement_resets_undo() {
+    fn shell_output_replacement_is_undoable() {
         let ed = shell_done(
             Editor::default(),
             Ok("a
@@ -217,7 +216,7 @@ b
             .to_owned()),
         );
         let out = output_id(&ed);
-        let ed = switch_to(ed, out);
+        let ed = ed.switch_to(out);
         let ed = typ(ed, "X");
 
         let ed = shell_done(
@@ -228,10 +227,9 @@ d
             .to_owned()),
         );
         let ed = ed.undo_command();
-        assert_eq!(ed.message(), "No further undo information");
         assert_eq!(
             *ed.buffers().get_by_id(output_id(&ed)).text(),
-            Doc::from_bytes(b"c\nd")
+            Doc::from_bytes(b"Xa\nb")
         );
     }
 
@@ -245,7 +243,7 @@ b
             .to_owned()),
         );
         let out = output_id(&ed);
-        let ed = switch_to(ed, out);
+        let ed = ed.switch_to(out);
         let ed = ed.with_window(|w| Window {
             point: 12,
             top: 1,
@@ -372,8 +370,8 @@ more"
         assert_eq!(ed_err.message(), "command failed: 127");
 
         // Shell command with empty string produces no effects
-        let fx = run_shell(&ed, "", Vec::new());
-        assert_eq!(fx, [] as [Effect; 0]);
+        let effect = run_shell(&ed, "");
+        assert_eq!(effect, None);
 
         // Multi-line shell output when windows are already split
         let ed_split = split(ed.clone(), Dir::Below);

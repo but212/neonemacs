@@ -9,7 +9,7 @@ use crate::{Doc, Eol, Key, ShellSpec};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::{any::Any, marker::PhantomData};
+use core::{any::Any, marker::PhantomData, num::NonZeroUsize};
 
 pub type Effects = Vec<Effect>;
 
@@ -23,7 +23,7 @@ pub enum Effect {
     /// Writes a buffer atomically after the I-03 check or a confirmation. The host must
     /// return exactly one [`Event::Written`], including when it skips the write.
     WriteFile(WriteRequest),
-    /// Reads `path`. A file longer than `max_size` produces `ReadOutcome::TooLarge` without reading its body.
+    /// Reads `path`. When `max_size > 0`, a file longer than `max_size` produces `ReadOutcome::TooLarge` without reading its body.
     ReadFile {
         target: ReadTarget,
         path: FilePath,
@@ -38,7 +38,7 @@ pub enum Effect {
     DeleteRecovery(RecoveryCleanup),
     RunShell {
         command: String,
-        shell: ShellSpec,
+        shell: Arc<ShellSpec>,
     },
     RunLua {
         name: String,
@@ -135,7 +135,10 @@ pub enum StatOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadTarget {
     /// A new buffer for the file. `show` selects it in the window.
-    Open { line: Option<usize>, show: bool },
+    Open {
+        line: Option<NonZeroUsize>,
+        show: bool,
+    },
     /// Reload the buffer `id` from its file.
     Revert(BufferId),
 }

@@ -1,15 +1,14 @@
-//! Minibuffer prompts, M-x completions, and command submission (§4, §12).
+//! Minibuffer prompt key handling, M-x completions, and command submission (§4, §12).
 
+use super::{command, run_named_effect};
 use crate::buffer::{Buffer, SCRATCH_NAME};
 use crate::commands::BUILTINS;
-use crate::commands::basic::{kill_buffer, switch_to};
-use crate::commands::file::write_file;
-use crate::commands::load::find_file;
+use crate::commands::basic::kill_buffer;
+use crate::commands::file::{find_file, write_file};
 use crate::commands::search::start_query_replace;
 use crate::commands::shell_output::run_shell;
-use crate::dispatch::{command, run_named};
 use crate::editor::{CANCEL_MESSAGE, Editor, Mode, Prompt, Purpose};
-use crate::effect::Effects;
+use crate::effect::Effect;
 use crate::file::Backing;
 use crate::keymap::{Code, Key};
 use crate::{Doc, goto_line_offset};
@@ -17,10 +16,6 @@ use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-
-pub fn prompt(ed: Editor, label: &str, purpose: Purpose) -> Editor {
-    ed.with_prompt(Prompt::new(label, purpose), None)
-}
 
 /// Matching built-in and registered Lua command names, sorted and deduplicated for `M-x`.
 fn command_names<'a>(ed: &'a Editor, prefix: &str) -> Vec<&'a str> {
@@ -104,17 +99,14 @@ fn common_prefix(names: &[&str]) -> String {
 
 /// Keys inside a prompt: text edits the input, RET submits, C-g cancels, TAB completes.
 #[must_use]
-pub fn prompt_key(ed: Editor, key: Key, fx: Effects) -> (Editor, Effects) {
-    let Mode::Prompt(mut p) = ed.mode().clone() else {
-        return (ed, fx);
-    };
+pub fn prompt_key(ed: Editor, mut p: Prompt, key: Key) -> (Editor, Option<Effect>) {
     if key.is_cancel() {
         let ed = ed.set_mode(Mode::normal()).set_message(CANCEL_MESSAGE);
-        return (ed, fx);
+        return (ed, None);
     }
     if key == Key::plain(Code::Enter) {
         let ed = ed.set_mode(Mode::normal()).clear_message();
-        return submit(ed, p, fx);
+        return submit(ed, p);
     }
     let mut note = None;
     if key == Key::plain(Code::Backspace) {
@@ -143,43 +135,36 @@ pub fn prompt_key(ed: Editor, key: Key, fx: Effects) -> (Editor, Effects) {
     } else if let Some(c) = key.text() {
         p.before.push(c);
     }
-    (ed.with_prompt(p, note), fx)
+    (ed.with_prompt(p, note), None)
 }
 
-fn submit(ed: Editor, p: Prompt, fx: Effects) -> (Editor, Effects) {
+fn submit(ed: Editor, p: Prompt) -> (Editor, Option<Effect>) {
     let input = p.input();
     match p.purpose {
-        Purpose::ExecuteCommand => run_named(ed, &input, fx),
-        Purpose::FindFile => find_file(ed, &input, fx),
-        Purpose::WriteFile => write_file(ed, &input, fx),
-        Purpose::SwitchBuffer => (switch_to_named(ed, &input), fx),
-        Purpose::KillBuffer => (kill_named(ed, &input), fx),
-        Purpose::GotoLine => (goto_line(ed, &input), fx),
+        Purpose::ExecuteCommand => run_named_effect(ed, &input),
+        Purpose::FindFile => find_file(ed, &input),
+        Purpose::WriteFile => write_file(ed, &input),
+        Purpose::SwitchBuffer => (switch_to_named(ed, &input), None),
+        Purpose::KillBuffer => (kill_named(ed, &input), None),
+        Purpose::GotoLine => (goto_line(ed, &input), None),
         Purpose::ShellCommand => {
-            let fx = run_shell(&ed, &input, fx);
-            (ed, fx)
+            let effect = run_shell(&ed, &input);
+            (ed, effect)
         }
         Purpose::QueryFrom { kind } => {
             if input.is_empty() {
-                (ed.set_message("Query replace needs a pattern"), fx)
+                (ed.set_message("Query replace needs a pattern"), None)
             } else {
                 let label = format!("Query replace {input} with: ");
                 (
-                    prompt(ed, &label, Purpose::QueryTo { kind, from: input }),
-                    fx,
+                    ed.open_prompt(&label, Purpose::QueryTo { kind, from: input }),
+                    None,
                 )
             }
         }
         Purpose::QueryTo { kind, from } => {
-            let (ed, ()) = command(ed, |ed| {
-                let (ed, result) = start_query_replace(ed, &from, &input, kind);
-                let ed = match result {
-                    Ok(()) => ed,
-                    Err(msg) => ed.set_message(msg),
-                };
-                (ed, ())
-            });
-            (ed, fx)
+            let (ed, ()) = command(ed, |ed| (start_query_replace(ed, &from, &input, kind), ()));
+            (ed, None)
         }
     }
 }
@@ -190,14 +175,14 @@ fn switch_to_named(ed: Editor, name: &str) -> Editor {
     }
     let found = ed.buffers().find_named(name).map(Buffer::id);
     if let Some(id) = found {
-        switch_to(ed, id)
+        ed.switch_to(id)
     } else {
         let (ed, id) = if name == SCRATCH_NAME {
             ed.add_scratch()
         } else {
             ed.add_buffer(name, Doc::default(), Backing::None)
         };
-        switch_to(ed, id)
+        ed.switch_to(id)
     }
 }
 
@@ -224,8 +209,6 @@ fn goto_line(ed: Editor, input: &str) -> Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::effect::Effect;
-    use crate::keymap::Prefix;
     use crate::test_support::{keys, typ};
     use crate::width::Metrics;
 
@@ -261,7 +244,6 @@ mod tests {
             "prefix_"
         );
         assert_eq!(common_prefix(&["short", "shorthand"]), "short");
-        // UTF-8 multibyte characters and emojis
         assert_eq!(common_prefix(&["가나다라", "가나다마"]), "가나다");
         assert_eq!(common_prefix(&["가나", "각"]), "");
         assert_eq!(common_prefix(&["🦀rust", "🦀ruby"]), "🦀ru");
@@ -270,7 +252,6 @@ mod tests {
     #[test]
     fn completion_multi_candidate_and_no_match() {
         let ed = Editor::default();
-        // Multi candidate expands to common prefix and formats candidate notes
         let p = Prompt {
             label: "M-x ".into(),
             before: "is".into(),
@@ -283,7 +264,6 @@ mod tests {
         assert!(note.contains("isearch-forward"));
         assert!(note.contains("isearch-backward"));
 
-        // No match candidate
         let p_none = Prompt {
             label: "M-x ".into(),
             before: "nonexistent_command_prefix".into(),
@@ -294,7 +274,6 @@ mod tests {
         assert_eq!(p_none.input(), "nonexistent_command_prefix");
         assert_eq!(note_none.as_deref(), Some("No match"));
 
-        // Buffer candidates completion
         let (ed, _) = ed.add_buffer("alpha_1", Doc::default(), Backing::None);
         let (ed, _) = ed.add_buffer("alpha_2", Doc::default(), Backing::None);
         let p_buf = Prompt {
@@ -308,20 +287,6 @@ mod tests {
         let note_buf = note_buf.expect("should produce buffer candidates note");
         assert!(note_buf.contains("alpha_1"));
         assert!(note_buf.contains("alpha_2"));
-    }
-
-    #[test]
-    fn prompt_key_non_prompt_mode_is_noop() {
-        let ed = Editor::default();
-        assert_eq!(
-            ed.mode(),
-            &Mode::Normal {
-                prefix: Prefix::None
-            }
-        );
-        let (same_ed, same_fx) = prompt_key(ed.clone(), Key::plain(Code::Char('a')), Vec::new());
-        assert_eq!(same_ed.mode(), ed.mode());
-        assert_eq!(same_fx, [] as [Effect; 0]);
     }
 
     #[test]
@@ -382,7 +347,6 @@ mod tests {
 
     #[test]
     fn switching_to_a_missing_scratch_makes_the_protected_one() {
-        // I-26: the user cannot end up with an unprotected buffer named *scratch*.
         let (ed, id) = Editor::default().add_buffer("other", Doc::default(), Backing::None);
         let ed = switch_to_named(ed, "other");
         let ed = kill_named(ed, "*scratch*");
@@ -394,7 +358,6 @@ mod tests {
 
     #[test]
     fn switching_prefers_the_buffer_without_a_file_among_equal_names() {
-        // A file named like `*init-log*` must not hide the log, whichever was made first.
         use crate::file::{DiskState, FilePath};
         let path = FilePath::resolve("", "*init-log*");
         let (ed, file) = Editor::default().add_buffer(
@@ -422,7 +385,6 @@ mod tests {
         let ed = switch_to_named(ed, "*init-log*");
         assert_eq!(ed.window().buffer, log);
 
-        // `kill-buffer` resolves the name the same way.
         let ed = kill_named(ed, "*init-log*");
         assert!(ed.buffers().iter().all(|b| b.id() != log));
         assert!(ed.buffers().iter().any(|b| b.id() == file));

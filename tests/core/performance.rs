@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use neonemacs::core::effect::Event;
 use neonemacs::core::render::scroll_with_areas;
 use neonemacs::core::{
-    Backing, Config, Doc, Edit, Editor, Eol, EolStreamDecoder, Setting, Value, Window, switch_to,
+    Backing, Config, Doc, Edit, Editor, Eol, EolStreamDecoder, Setting, Value, Window,
 };
 use neonemacs::shell::RecoveryPolicy;
 use neonemacs::shell::lua::{self, new_state};
@@ -13,13 +13,16 @@ use neonemacs::shell::render::render_windows_into;
 
 use crate::common::handle;
 
+fn open_buffer(ed: Editor, name: &str, bytes: &[u8]) -> Editor {
+    let (ed, id) = ed.add_buffer(name, Doc::from_bytes(bytes), Backing::None);
+    ed.switch_to(id)
+}
+
 #[test]
 fn editor_apply_must_not_deep_clone_entire_buffer() {
-    let ed = Editor::new(Config::default());
     let size = 32 * 1024 * 1024;
     let large_bytes = vec![b'a'; size];
-    let (ed, id) = ed.add_buffer("large", Doc::from_bytes(&large_bytes), Backing::None);
-    let ed = switch_to(ed, id);
+    let ed = open_buffer(Editor::default(), "large", &large_bytes);
 
     let edit = Edit::insert(0, b"x".as_slice());
 
@@ -92,11 +95,7 @@ fn large_file_nth_line_start_and_line_navigation_latency() {
 #[test]
 fn lua_comment_dwim_100_lines_on_32mb_buffer_is_fast() {
     let lua = new_state().unwrap();
-    let ed = lua::bootstrap(
-        Editor::new(Config::default()),
-        &lua,
-        &RecoveryPolicy::Disabled,
-    );
+    let ed = lua::bootstrap(Editor::default(), &lua, &RecoveryPolicy::Disabled);
 
     // Create 32MB buffer with ~100 lines at start
     let mut data = Vec::with_capacity(32 * 1024 * 1024);
@@ -107,8 +106,7 @@ fn lua_comment_dwim_100_lines_on_32mb_buffer_is_fast() {
     let pad = (32 * 1024 * 1024) - data.len();
     data.resize(data.len() + pad, b' ');
 
-    let (ed, id) = ed.add_buffer("test.rs", Doc::from_bytes(&data), Backing::None);
-    let ed = switch_to(ed, id);
+    let ed = open_buffer(ed, "test.rs", &data);
 
     // Mark region covering first 100 lines (from 0 to 1200)
     let ed = ed.with_current_buffer(|b| b.set_mark(Some(1200)));
@@ -134,10 +132,8 @@ fn oversized_closed_undo_group_is_evicted_on_boundary() {
     let config = Config::default()
         .set(Setting::UndoLimit, Value::Int(4096))
         .unwrap();
-    let ed = Editor::new(config);
     let large = vec![b'a'; 16 * 1024];
-    let (ed, id) = ed.add_buffer("undo-limit", Doc::from_bytes(&large), Backing::None);
-    let ed = switch_to(ed, id);
+    let ed = open_buffer(Editor::new(config), "undo-limit", &large);
 
     let (ed, _) = ed.apply(Edit::delete(0, 8192));
     let ed = ed.end_command();
@@ -149,37 +145,33 @@ fn oversized_closed_undo_group_is_evicted_on_boundary() {
 
 #[test]
 fn ultra_long_single_line_scroll_and_frame_stay_bounded() {
-    let ed = Editor::new(Config::default());
     let size = 10 * 1024 * 1024;
     let line = vec![b'x'; size];
-    let (ed, id) = ed.add_buffer("long-line", Doc::from_bytes(&line), Backing::None);
-    let ed = switch_to(ed, id);
+    let ed = open_buffer(Editor::default(), "long-line", &line);
+    let mut grid = Vec::new();
+    let mut assert_frame_within = |ed: Editor, point: usize, limit_ms: u64, label: &str| {
+        let ed = ed.move_point(point);
+        let start = Instant::now();
+        let (ed, windows) = scroll_with_areas(ed, 120, 40);
+        let cursor = render_windows_into(&ed, 120, 40, windows, &mut grid);
+        let elapsed = start.elapsed();
+        assert_eq!(grid.len(), 120 * 40);
+        assert!(cursor.0 < 120 && cursor.1 < 40);
+        assert!(
+            elapsed < Duration::from_millis(limit_ms),
+            "{label} took {elapsed:?} (expected < {limit_ms}ms)"
+        );
+        ed
+    };
 
     // 1. Near line start: must not copy or highlight the 10MB tail.
-    let ed = ed.move_point(200);
-    let start = Instant::now();
-    let (ed, windows) = scroll_with_areas(ed, 120, 40);
-    let mut grid = Vec::new();
-    let cursor = render_windows_into(&ed, 120, 40, windows, &mut grid);
-    let elapsed_head = start.elapsed();
-    assert_eq!(grid.len(), 120 * 40);
-    assert!(cursor.0 < 120 && cursor.1 < 40);
-    assert!(
-        elapsed_head < Duration::from_millis(60),
-        "scroll + frame near start of 10MB single line took {elapsed_head:?} (expected < 60ms)"
-    );
-
+    let ed = assert_frame_within(ed, 200, 60, "scroll + frame near start of 10MB single line");
     // 2. Scrolled 5MB horizontally into the 10MB single line: must skip off-screen glyph allocations.
-    let ed = ed.move_point(size / 2);
-    let start = Instant::now();
-    let (ed, windows) = scroll_with_areas(ed, 120, 40);
-    let cursor = render_windows_into(&ed, 120, 40, windows, &mut grid);
-    let elapsed_mid = start.elapsed();
-    assert_eq!(grid.len(), 120 * 40);
-    assert!(cursor.0 < 120 && cursor.1 < 40);
-    assert!(
-        elapsed_mid < Duration::from_millis(150),
-        "scroll + frame at 5MB offset of 10MB single line took {elapsed_mid:?} (expected < 150ms)"
+    assert_frame_within(
+        ed,
+        size / 2,
+        150,
+        "scroll + frame at 5MB offset of 10MB single line",
     );
 }
 

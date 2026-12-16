@@ -152,7 +152,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use alloc::vec;
-    use neonemacs_syntax::{LexState, SyntaxDef};
+    use neonemacs_syntax::{LexState, SyntaxDef, TokenSpans};
 
     fn multiline_editor(doc: Doc) -> (Editor, SyntaxDef) {
         let def = SyntaxDef::new(
@@ -348,11 +348,12 @@ mod tests {
             true,
         )
         .with_raw_strings(true);
-        let preview = def.highlight_line_within_budget(
+        let (preview, _) = def.highlight_line_with_scratch(
             &doc,
             0..line.len(),
             LexState::Normal,
             SYNTAX_CACHE_BUDGET,
+            TokenSpans::new(),
         );
         let (ed, _) = multiline_editor(doc);
         let ed = ed

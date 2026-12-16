@@ -16,7 +16,7 @@ mod kill_ring;
 use crate::Doc;
 use crate::buffer::{Buffer, BufferId, BufferPool, BufferRevision};
 use crate::config::Config;
-use crate::effect::{Effect, Effects, RecoveredFile, WriteRequest};
+use crate::effect::{Effect, RecoveredFile, WriteRequest};
 use crate::eol::Eol;
 use crate::file::{Backing, DiskCheckpoint, DiskState, FilePath};
 use crate::keymap::{KeyAliases, Keymap};
@@ -165,7 +165,7 @@ impl Editor {
             b.backing().is_scratch() && !b.modified()
                 // EOL inverses describe the previous encoding; do not change their baseline.
                 && !b.undo().groups().iter().flat_map(crate::undo::Group::edits)
-                    .any(|entry| matches!(entry.edit, crate::undo::Edit::SetEol { .. }))
+                    .any(crate::undo::UndoEntry::is_set_eol)
         });
         if let Some(id) = scratch.map(Buffer::id) {
             let eol = ed.config().default_eol();
@@ -249,6 +249,10 @@ impl Editor {
         };
         self.mode = Mode::Prompt(prompt);
         self
+    }
+
+    pub(crate) fn open_prompt(self, label: &str, purpose: Purpose) -> Self {
+        self.with_prompt(Prompt::new(label, purpose), None)
     }
 
     #[must_use]
@@ -485,6 +489,13 @@ impl Editor {
         )
     }
 
+    /// Shows buffer `id` in the selected window. The old buffer keeps its point.
+    #[must_use]
+    pub fn switch_to(self, id: BufferId) -> Self {
+        let index = self.windows().selected();
+        self.show_buffer_in_window(index, id)
+    }
+
     /// Replaces the selected window with `f` applied to it (I-13).
     #[must_use]
     pub fn with_window(self, f: impl FnOnce(Window) -> Window) -> Self {
@@ -528,35 +539,25 @@ impl Editor {
             );
         }
         let root_changed = !old.text().has_same_root(next.text());
-        let revision_changed = !Arc::ptr_eq(old.revision(), next.revision());
+        let revision_changed = old.revision() != next.revision();
         let old_groups = old.undo().groups().len();
+        let enforce_undo_limit = next.undo().groups().len() > old_groups && !next.undo().is_open();
         let installed;
         (self.buffers, installed) = self.buffers.try_replace(id, next);
         if !installed {
             return self.set_message("Another buffer is visiting that file");
         }
+        if enforce_undo_limit {
+            let limit = self.settings.config.undo_limit();
+            self.buffers = self.buffers.update_trusted(id, |b| b.close_undo(limit));
+        }
         if self.window().buffer == id && revision_changed {
             self.selected_document_replaced();
-        } else {
-            self.reconcile_undo_groups(id, old_groups);
         }
         if root_changed {
             self.snap_window_anchors(id, false)
         } else {
             self
-        }
-    }
-
-    fn reconcile_undo_groups(&mut self, id: BufferId, old_groups: usize) {
-        if self.window().buffer != id {
-            return;
-        }
-        let groups = self.buffer().undo().groups().len();
-        if groups < old_groups {
-            self.rebase_undo_chain(old_groups - groups, groups);
-        } else if groups > old_groups {
-            // Installing an untrimmed snapshot must not resurrect an older chain.
-            self.clear_undo_chain();
         }
     }
 
@@ -567,7 +568,7 @@ impl Editor {
     }
 
     /// Reserves a destination until the host reports success or failure (I-04).
-    pub(crate) fn begin_write(mut self, request: WriteRequest, mut fx: Effects) -> (Self, Effects) {
+    pub(crate) fn begin_write(mut self, request: WriteRequest) -> (Self, Option<Effect>) {
         if self
             .pending_writes
             .iter()
@@ -578,12 +579,11 @@ impl Editor {
                     "Save already in progress for {}",
                     request.path().as_str()
                 )),
-                fx,
+                None,
             );
         }
         self.pending_writes.push(request.clone());
-        fx.push(Effect::WriteFile(request));
-        (self, fx)
+        (self, Some(Effect::WriteFile(request)))
     }
 
     /// Releases the destination even if the source was closed or the write failed.
@@ -644,7 +644,6 @@ impl Editor {
         } else {
             format!("Wrote {}; current revision not saved", path.as_str())
         };
-        let old_groups = buffer.undo().groups().len();
         let undo_limit = self.config().undo_limit();
         self.buffers = self.buffers.update_trusted(id, |b| {
             let b = if b.backing().resolved_path() == Some(path) {
@@ -658,7 +657,6 @@ impl Editor {
             let b = b.record_saved(checkpoint, undo_limit);
             if current { b } else { b.mark_modified() }
         });
-        self.reconcile_undo_groups(id, old_groups);
         self.set_message(message)
     }
 
@@ -687,7 +685,8 @@ impl Editor {
         id: BufferId,
         f: impl FnOnce(Buffer) -> Buffer,
     ) -> Self {
-        self.buffers = self.buffers.update_trusted(id, f);
+        let limit = self.settings.config.undo_limit();
+        self.buffers = self.buffers.update_trusted(id, |b| f(b).close_undo(limit));
         if self.window().buffer == id {
             self.selected_document_replaced();
         }
@@ -771,15 +770,6 @@ impl Editor {
         let id = self.window().buffer;
         self.buffers = self.buffers.update_trusted(id, Buffer::deactivate_mark);
         self
-    }
-
-    /// Snaps `point` and resets `top` for every window displaying buffer `id` (I-01).
-    #[must_use]
-    pub fn snap_windows_for_buffer(mut self, id: BufferId) -> Self {
-        if self.window().buffer == id {
-            self.clear_command_chain();
-        }
-        self.snap_window_anchors(id, true)
     }
 
     fn selected_document_replaced(&mut self) {
@@ -870,14 +860,14 @@ mod tests {
         assert_eq!(
             ed.mode,
             Mode::Normal {
-                prefix: Prefix::CtlX
+                prefix: Prefix::with_keys(alloc::vec![Key::ctrl('x')])
             }
         );
         let ed = press(ed, Key::ctrl('g'));
         assert_eq!(
             ed.mode,
             Mode::Normal {
-                prefix: Prefix::None
+                prefix: Prefix::none()
             }
         );
         assert_eq!(ed.message(), "Quit");
@@ -1074,24 +1064,6 @@ mod tests {
             assert_eq!((w.buffer, w.point, w.top), (id, 3, 0));
         }
         assert_eq!(*ed.window(), unrelated);
-    }
-
-    #[test]
-    fn with_windows_and_snap_windows_for_buffer() {
-        let ed = Editor::new(Config::default())
-            .with_current_buffer(|b| b.with_text(Doc::from_bytes("가나다라".as_bytes())))
-            .with_window(|w| Window {
-                point: 9,
-                top: 6,
-                ..w
-            })
-            .with_windows(|wm| wm.split(Dir::Below));
-        let id = ed.window().buffer;
-        let ed = ed
-            .with_buffer(id, |b| b.with_text(Doc::from_bytes("가".as_bytes())))
-            .snap_windows_for_buffer(id);
-        assert_eq!(ed.window().point, 3);
-        assert_eq!(ed.window().top, 0);
     }
 
     #[test]

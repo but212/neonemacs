@@ -6,8 +6,8 @@
 //! I-10: no I/O crate in `neonemacs-core` (`std::fs`, `std::process`, `mlua`, `crossterm`). The
 //! scan parses source AST, so it catches multi-line signatures and grouped `use` trees, though
 //! it still does not expand macros. The same scans also check the sibling `weave-tree` crate.
-//! I-37: explicit `crate::` references between top-level modules are acyclic, except for the
-//! core commands/dispatch pair. This scan does not resolve names or expand macros.
+//! I-37: explicit `crate::` references between top-level modules are acyclic.
+//! This scan does not resolve names or expand macros.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -481,12 +481,10 @@ fn mutual_pairs(
 }
 
 #[test]
-fn core_modules_form_no_cycle_but_commands_and_dispatch() {
+fn core_modules_form_no_cycle() {
     let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let cycles = mutual_pairs(&module_edges(&core));
-    let accepted =
-        std::collections::BTreeSet::from([("commands".to_owned(), "dispatch".to_owned())]);
-    assert_eq!(cycles, accepted, "I-37: module cycles in core");
+    assert!(cycles.is_empty(), "I-37: module cycles in core: {cycles:?}");
 }
 
 #[test]
