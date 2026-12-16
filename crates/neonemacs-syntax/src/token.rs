@@ -137,6 +137,17 @@ impl TokenSpans {
         (left, right)
     }
 
+    /// Clears the span buffer and shrinks any capacity exceeding `max_bytes`.
+    #[must_use]
+    pub fn trim_to(mut self, max_bytes: usize) -> Self {
+        self.spans.clear();
+        let max_spans = max_bytes / core::mem::size_of::<TokenSpan>();
+        if self.spans.capacity() > max_spans {
+            self.spans.shrink_to(max_spans);
+        }
+        self
+    }
+
     pub(crate) fn clear(&mut self) {
         self.spans.clear();
     }
@@ -149,13 +160,6 @@ impl TokenSpans {
             last.len = merged;
         } else {
             self.spans.push(TokenSpan { len, kind });
-        }
-    }
-
-    pub(crate) fn shrink_to_bytes(&mut self, max_bytes: usize) {
-        let max_spans = max_bytes / core::mem::size_of::<TokenSpan>();
-        if self.spans.capacity() > max_spans {
-            self.spans.shrink_to(max_spans);
         }
     }
 }

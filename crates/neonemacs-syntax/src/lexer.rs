@@ -1,7 +1,6 @@
 //! Unified resumable single-line byte-slice lexer (`I-31`).
 
 use core::num::{NonZeroU32, NonZeroUsize};
-use core::ops::Range;
 
 use crate::Doc;
 use crate::cursor::SliceCursor;
@@ -44,7 +43,9 @@ impl PrefixKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NumberPhase {
     RadixPrefix,
-    Digits { has_dot: bool, has_exp: bool },
+    DecInt,
+    DecFrac,
+    RadixDigits,
     ExpSign,
     ExpDigits,
 }
@@ -240,7 +241,13 @@ impl TokenEmit {
         self.emit_raw(abs_end, kind);
     }
 
-    fn finish_ident(&mut self, cursor: &mut SliceCursor<'_>, syntax: &SyntaxDef, start: usize, end: usize) {
+    fn finish_ident(
+        &mut self,
+        cursor: &mut SliceCursor<'_>,
+        syntax: &SyntaxDef,
+        start: usize,
+        end: usize,
+    ) {
         if start >= end {
             return;
         }
@@ -266,9 +273,9 @@ impl TokenEmit {
                 self.finish_ident(cursor, syntax, start, end);
             }
             Mode::Block { start, .. } => self.push_span(start, end, TokenKind::Comment),
-            Mode::Raw { start, .. }
-            | Mode::RawClose { start, .. }
-            | Mode::Quote { start, .. } => self.push_span(start, end, TokenKind::String),
+            Mode::Raw { start, .. } | Mode::RawClose { start, .. } | Mode::Quote { start, .. } => {
+                self.push_span(start, end, TokenKind::String)
+            }
             Mode::Number { start, .. } => self.push_span(start, end, TokenKind::Number),
             _ => {}
         }
@@ -323,13 +330,13 @@ impl ScanCursor {
         mut self,
         doc: &Doc,
         syntax: &SyntaxDef,
-        range: Range<usize>,
+        end: usize,
         budget: Option<usize>,
         charge_slice_seek: bool,
         mut sink: Option<&mut TokenEmit>,
     ) -> (Self, usize) {
-        let mut line = Line::new(doc, range.end, budget, charge_slice_seek);
-        while self.pos < range.end && line.charge_step() {
+        let mut line = Line::new(doc, end, budget, charge_slice_seek);
+        while self.pos < end && line.charge_step() {
             let mut next = self;
             if next.step(&mut line, syntax, sink.as_deref_mut()).is_err() {
                 line.refund_step();
@@ -338,7 +345,7 @@ impl ScanCursor {
             self = next;
         }
         if let Some(sink) = sink {
-            sink.flush_tail(&self, &mut line.cursor, syntax, range.end);
+            sink.flush_tail(&self, &mut line.cursor, syntax, end);
         }
         (self, line.budget.unwrap_or(0))
     }
@@ -402,13 +409,12 @@ impl ScanCursor {
                             }
                         },
                         Some(false) => {
-                            kind.next(syntax).map_or(Mode::Token { after_ident }, |next| {
-                                Mode::Prefix {
+                            kind.next(syntax)
+                                .map_or(Mode::Token { after_ident }, |next| Mode::Prefix {
                                     kind: next,
                                     matched: 0,
                                     after_ident,
-                                }
-                            })
+                                })
                         }
                         None => Mode::Prefix {
                             kind,
@@ -436,7 +442,7 @@ impl ScanCursor {
                 }
             }
             Mode::Number { start, phase } => {
-                self.step_number(line, syntax, sink.as_deref_mut(), start, phase)?
+                self.step_number(line, sink.as_deref_mut(), start, phase)?
             }
             Mode::Quote {
                 start,
@@ -614,7 +620,7 @@ impl ScanCursor {
                     Mode::normal(false)
                 } else if matched == hashes {
                     self.pos += 1 + hashes;
-                    if let Some(sink) = sink.as_deref_mut() {
+                    if let Some(sink) = sink {
                         sink.push_span(start, self.pos, TokenKind::String);
                     }
                     Mode::normal(false)
@@ -636,8 +642,7 @@ impl ScanCursor {
     fn step_number(
         &mut self,
         line: &mut Line<'_>,
-        syntax: &SyntaxDef,
-        mut sink: Option<&mut TokenEmit>,
+        sink: Option<&mut TokenEmit>,
         start: usize,
         phase: NumberPhase,
     ) -> Result<Mode, ()> {
@@ -651,67 +656,60 @@ impl ScanCursor {
                     self.pos += 1;
                     return Ok(Mode::Number {
                         start,
-                        phase: NumberPhase::Digits {
-                            has_dot: true,
-                            has_exp: true,
-                        },
+                        phase: NumberPhase::RadixDigits,
                     });
                 }
-                self.step_number(
-                    line,
-                    syntax,
-                    sink,
-                    start,
-                    NumberPhase::Digits {
-                        has_dot: false,
-                        has_exp: false,
-                    },
-                )
+                self.step_number(line, sink, start, NumberPhase::DecInt)
             }
-            NumberPhase::Digits { has_dot, has_exp } => {
+            NumberPhase::RadixDigits => {
                 if b.is_ascii_hexdigit() || b == b'_' {
-                    if !has_exp && matches!(b, b'e' | b'E') {
-                        match line.at(pos, 1)? {
-                            Some(d) if d.is_ascii_digit() => {
-                                self.pos += 1;
-                                return Ok(Mode::Number {
-                                    start,
-                                    phase: NumberPhase::ExpDigits,
-                                });
-                            }
-                            Some(b'+' | b'-')
-                                if line.at(pos, 2)?.is_some_and(|d| d.is_ascii_digit()) =>
-                            {
-                                self.pos += 1;
-                                return Ok(Mode::Number {
-                                    start,
-                                    phase: NumberPhase::ExpSign,
-                                });
-                            }
-                            _ => {}
+                    self.pos += 1;
+                    Ok(Mode::Number {
+                        start,
+                        phase: NumberPhase::RadixDigits,
+                    })
+                } else {
+                    if let Some(sink) = sink {
+                        sink.push_span(start, pos, TokenKind::Number);
+                    }
+                    Ok(Mode::normal(false))
+                }
+            }
+            NumberPhase::DecInt | NumberPhase::DecFrac => {
+                if matches!(b, b'e' | b'E') {
+                    match line.at(pos, 1)? {
+                        Some(d) if d.is_ascii_digit() => {
+                            self.pos += 1;
+                            return Ok(Mode::Number {
+                                start,
+                                phase: NumberPhase::ExpDigits,
+                            });
                         }
+                        Some(b'+' | b'-')
+                            if line.at(pos, 2)?.is_some_and(|d| d.is_ascii_digit()) =>
+                        {
+                            self.pos += 1;
+                            return Ok(Mode::Number {
+                                start,
+                                phase: NumberPhase::ExpSign,
+                            });
+                        }
+                        _ => {}
                     }
-                    if b.is_ascii_digit() || b == b'_' || (has_dot && has_exp && b.is_ascii_hexdigit()) {
-                        self.pos += 1;
-                        return Ok(Mode::Number {
-                            start,
-                            phase: NumberPhase::Digits { has_dot, has_exp },
-                        });
-                    }
-                } else if !has_dot
+                } else if b.is_ascii_digit() || b == b'_' {
+                    self.pos += 1;
+                    return Ok(Mode::Number { start, phase });
+                } else if matches!(phase, NumberPhase::DecInt)
                     && b == b'.'
                     && line.at(pos, 1)?.is_some_and(|d| d.is_ascii_digit())
                 {
                     self.pos += 1;
                     return Ok(Mode::Number {
                         start,
-                        phase: NumberPhase::Digits {
-                            has_dot: true,
-                            has_exp,
-                        },
+                        phase: NumberPhase::DecFrac,
                     });
                 }
-                if let Some(sink) = sink.as_deref_mut() {
+                if let Some(sink) = sink {
                     sink.push_span(start, pos, TokenKind::Number);
                 }
                 Ok(Mode::normal(false))
@@ -731,7 +729,7 @@ impl ScanCursor {
                         phase: NumberPhase::ExpDigits,
                     })
                 } else {
-                    if let Some(sink) = sink.as_deref_mut() {
+                    if let Some(sink) = sink {
                         sink.push_span(start, pos, TokenKind::Number);
                     }
                     Ok(Mode::normal(false))
@@ -745,7 +743,7 @@ impl ScanCursor {
         line: &mut Line<'_>,
         syntax: &SyntaxDef,
         after_ident: bool,
-        mut sink: Option<&mut TokenEmit>,
+        sink: Option<&mut TokenEmit>,
     ) -> Result<Mode, ()> {
         let pos = self.pos;
         let b = line.at(pos, 0)?.expect("position within line");
@@ -771,7 +769,7 @@ impl ScanCursor {
             }
             if let Some(len) = short_char_literal_len(rest) {
                 self.pos += len;
-                if let Some(sink) = sink.as_deref_mut() {
+                if let Some(sink) = sink {
                     sink.push_span(pos, self.pos, TokenKind::String);
                 }
                 return Ok(Mode::normal(false));
@@ -792,10 +790,7 @@ impl ScanCursor {
             let phase = if b == b'0' {
                 NumberPhase::RadixPrefix
             } else {
-                NumberPhase::Digits {
-                    has_dot: false,
-                    has_exp: false,
-                }
+                NumberPhase::DecInt
             };
             return Ok(Mode::Number { start: pos, phase });
         }
@@ -827,11 +822,8 @@ fn short_char_literal_len(rest: &[u8]) -> Option<usize> {
     if first == b'\'' {
         return None;
     }
-    let prefix = &rest[..rest.len().min(4)];
-    let valid = match core::str::from_utf8(prefix) {
-        Ok(s) => s,
-        Err(e) => core::str::from_utf8(&prefix[..e.valid_up_to()]).ok()?,
+    let (weave_tree::Unit::Char(_), ch_len) = weave_tree::Unit::decode_prefix(rest)? else {
+        return None;
     };
-    let ch_len = valid.chars().next()?.len_utf8();
     (rest.get(ch_len) == Some(&b'\'')).then_some(ch_len + 2)
 }

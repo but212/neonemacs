@@ -33,14 +33,7 @@ impl LineStateScan {
     }
 
     #[must_use]
-    pub fn advance(
-        mut self,
-        doc: &Doc,
-        syntax: &SyntaxDef,
-        start: usize,
-        end: usize,
-        budget: usize,
-    ) -> ScanStep {
+    pub fn advance(mut self, doc: &Doc, syntax: &SyntaxDef, end: usize, budget: usize) -> ScanStep {
         let mut cursor = self.cursor;
         if cursor.pos() >= end {
             return ScanStep::Complete {
@@ -54,7 +47,7 @@ impl LineStateScan {
                 remaining: budget,
             };
         }
-        let (next, remaining) = cursor.run(doc, syntax, start..end, Some(budget), true, None);
+        let (next, remaining) = cursor.run(doc, syntax, end, Some(budget), true, None);
         cursor = next;
         if cursor.pos() >= end {
             ScanStep::Complete {
@@ -91,12 +84,11 @@ mod tests {
         let state = LexState::RawString { hashes: 0 };
         let scan = LineStateScan::new(0, state);
         let steps = bytes.len();
-        let ScanStep::Pending { scan, .. } = scan.advance(&doc, &syntax, 0, bytes.len(), steps)
-        else {
+        let ScanStep::Pending { scan, .. } = scan.advance(&doc, &syntax, bytes.len(), steps) else {
             panic!("expected pending scan");
         };
         assert!(matches!(
-            scan.advance(&doc, &syntax, 0, bytes.len(), steps),
+            scan.advance(&doc, &syntax, bytes.len(), steps),
             ScanStep::Complete {
                 state: LexState::Normal,
                 ..
@@ -114,7 +106,7 @@ mod tests {
         let budget = steps + slices * SLICE_SEEK_WORK;
         let scan = LineStateScan::new(0, state);
         assert_eq!(
-            scan.advance(&doc, &syntax, 0, bytes.len(), budget),
+            scan.advance(&doc, &syntax, bytes.len(), budget),
             ScanStep::Complete {
                 state: LexState::Normal,
                 remaining: 0,
@@ -128,7 +120,7 @@ mod tests {
         let doc = Doc::from_bytes(b"hello");
         let scan = LineStateScan::new(3, LexState::RawString { hashes: 1 });
         assert_eq!(
-            scan.advance(&doc, &syntax, 3, 2, 100),
+            scan.advance(&doc, &syntax, 2, 100),
             ScanStep::Complete {
                 state: LexState::RawString { hashes: 1 },
                 remaining: 100,
@@ -145,12 +137,13 @@ mod tests {
             .with_single_quote_char_only(true);
         let line = br##"/* nested /* inner */ still */ r#"raw "# "str" 'a' '\u{1f600}' 'life 123"##;
         let doc = Doc::from_bytes(line);
-        let (_, expected) = highlight_line_with_state(Some(&syntax), &doc, 0..line.len(), LexState::Normal);
+        let (_, expected) =
+            highlight_line_with_state(Some(&syntax), &doc, 0..line.len(), LexState::Normal);
 
         for step_budget in (SLICE_SEEK_WORK + 1)..=(SLICE_SEEK_WORK + 8) {
             let mut scan = LineStateScan::new(0, LexState::Normal);
             let final_state = loop {
-                match scan.advance(&doc, &syntax, 0, line.len(), step_budget) {
+                match scan.advance(&doc, &syntax, line.len(), step_budget) {
                     ScanStep::Pending { scan: next, .. } => scan = next,
                     ScanStep::Complete { state, .. } => break state,
                 }
@@ -166,8 +159,12 @@ mod tests {
     fn multiline_string_state_resumes_across_lines() {
         let syntax = dummy_syntax("py", "py").with_multiline_strings(true);
         let doc = Doc::from_bytes(br#""hello"#);
-        let step = LineStateScan::new(0, LexState::Normal)
-            .advance(&doc, &syntax, 0, 6, SLICE_SEEK_WORK + 100);
+        let step = LineStateScan::new(0, LexState::Normal).advance(
+            &doc,
+            &syntax,
+            6,
+            SLICE_SEEK_WORK + 100,
+        );
         assert_eq!(
             step,
             ScanStep::Complete {
@@ -176,8 +173,12 @@ mod tests {
             }
         );
         let doc2 = Doc::from_bytes(br#"world""#);
-        let step2 = LineStateScan::new(0, LexState::QuotedString { quote: b'"' })
-            .advance(&doc2, &syntax, 0, 6, SLICE_SEEK_WORK + 100);
+        let step2 = LineStateScan::new(0, LexState::QuotedString { quote: b'"' }).advance(
+            &doc2,
+            &syntax,
+            6,
+            SLICE_SEEK_WORK + 100,
+        );
         assert_eq!(
             step2,
             ScanStep::Complete {
@@ -195,8 +196,12 @@ mod tests {
             .with_block_comment("(*", "*)", true)
             .unwrap();
         let doc = Doc::from_bytes(b"(* outer (* inner *)");
-        let step = LineStateScan::new(0, LexState::Normal)
-            .advance(&doc, &syntax, 0, 20, SLICE_SEEK_WORK + 100);
+        let step = LineStateScan::new(0, LexState::Normal).advance(
+            &doc,
+            &syntax,
+            20,
+            SLICE_SEEK_WORK + 100,
+        );
         assert!(matches!(
             step,
             ScanStep::Complete {
@@ -216,22 +221,27 @@ mod tests {
             let doc = Doc::from_bytes(bytes);
             let mut scan = LineStateScan::new(0, LexState::Normal);
             for _ in 0..=(bytes.len() + 1) * 4 {
-                match scan.advance(&doc, syntax, 0, bytes.len(), SLICE_SEEK_WORK + 1) {
+                match scan.advance(&doc, syntax, bytes.len(), SLICE_SEEK_WORK + 1) {
                     ScanStep::Pending { scan: next, .. } => scan = next,
                     ScanStep::Complete { state, .. } => return state,
                 }
             }
-            panic!("scan did not terminate for {:?}", core::str::from_utf8(bytes));
+            panic!(
+                "scan did not terminate for {:?}",
+                core::str::from_utf8(bytes)
+            );
         };
 
         let multi_heading = dummy_syntax("md", "md")
-            .with_heading_prefix(Some("##".into()))
+            .try_with_heading_prefix(Some("##".into()))
+            .unwrap()
             .with_block_comment("<!--", "-->", false)
             .unwrap();
         assert_eq!(run_bounded(&multi_heading, b"## heading"), LexState::Normal);
 
         let block_after_heading = dummy_syntax("md", "md")
-            .with_heading_prefix(Some("#".into()))
+            .try_with_heading_prefix(Some("#".into()))
+            .unwrap()
             .with_block_comment("<!--", "-->", false)
             .unwrap();
         assert_eq!(

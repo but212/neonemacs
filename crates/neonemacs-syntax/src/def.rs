@@ -2,7 +2,6 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::token::TokenKind;
@@ -47,6 +46,26 @@ pub struct SyntaxDef {
     data: Arc<SyntaxData>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ByteSet([u64; 4]);
+
+impl ByteSet {
+    const fn from_bytes(bytes: &[u8]) -> Self {
+        let mut bits = [0u64; 4];
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            bits[(b >> 6) as usize] |= 1u64 << (b & 63);
+            i += 1;
+        }
+        Self(bits)
+    }
+
+    const fn contains(self, b: u8) -> bool {
+        (self.0[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SyntaxData {
     name: String,
@@ -54,14 +73,12 @@ struct SyntaxData {
     filenames: Vec<String>,
     line_comment: Option<String>,
     block_comments: Vec<BlockComment>,
-    keywords: Vec<String>,
-    types: Vec<String>,
-    extra_words: Vec<(TokenKind, Vec<String>)>,
+    word_lists: Vec<(TokenKind, Vec<String>)>,
     max_word_bytes: usize,
     case_insensitive: bool,
-    ident_extra: Vec<u8>,
+    ident_extra: ByteSet,
     unicode_ident: bool,
-    string_quotes: Vec<u8>,
+    string_quotes: ByteSet,
     multiline_strings: bool,
     /// When true, `'` only highlights single-character literals (`'a'`, `'\n'`) as strings so
     /// lifetimes and labels (`'a`, `'static`) are not tokenized as strings.
@@ -85,8 +102,8 @@ impl SyntaxDef {
         mut extensions: Vec<String>,
         mut filenames: Vec<String>,
         line_comment: Option<String>,
-        mut keywords: Vec<String>,
-        mut types: Vec<String>,
+        keywords: Vec<String>,
+        types: Vec<String>,
         case_insensitive: bool,
     ) -> Result<Self, SyntaxDefError> {
         let name = name.into();
@@ -102,14 +119,22 @@ impl SyntaxDef {
             return Err(SyntaxDefError::EmptyLineComment);
         }
 
-        normalize_non_empty(&mut keywords, case_insensitive);
-        normalize_non_empty(&mut types, case_insensitive);
-        let max_word_bytes = keywords
-            .iter()
-            .chain(&types)
-            .map(String::len)
-            .max()
-            .unwrap_or(0);
+        let mut word_lists = Vec::new();
+        let mut max_word_bytes = 0;
+        insert_word_list(
+            &mut word_lists,
+            &mut max_word_bytes,
+            TokenKind::Keyword,
+            keywords,
+            case_insensitive,
+        );
+        insert_word_list(
+            &mut word_lists,
+            &mut max_word_bytes,
+            TokenKind::Type,
+            types,
+            case_insensitive,
+        );
 
         Ok(Self {
             data: Arc::new(SyntaxData {
@@ -118,14 +143,12 @@ impl SyntaxDef {
                 filenames,
                 line_comment,
                 block_comments: Vec::new(),
-                keywords,
-                types,
-                extra_words: Vec::new(),
+                word_lists,
                 max_word_bytes,
                 case_insensitive,
-                ident_extra: Vec::new(),
+                ident_extra: ByteSet::default(),
                 unicode_ident: false,
-                string_quotes: vec![b'"', b'\'', b'`'],
+                string_quotes: ByteSet::from_bytes(b"\"'`"),
                 multiline_strings: false,
                 single_quote_char_only: false,
                 raw_strings: false,
@@ -170,17 +193,10 @@ impl SyntaxDef {
         self.data.line_comment.as_deref()
     }
 
-    #[must_use]
-    pub fn case_insensitive(&self) -> bool {
-        self.data.case_insensitive
-    }
-
     /// Whether a line's highlighting can depend on preceding lines.
     #[must_use]
     pub fn has_multiline_state(&self) -> bool {
-        !self.data.block_comments.is_empty()
-            || self.data.raw_strings
-            || self.data.multiline_strings
+        !self.data.block_comments.is_empty() || self.data.raw_strings || self.data.multiline_strings
     }
 
     #[must_use]
@@ -210,18 +226,6 @@ impl SyntaxDef {
         self.data.max_word_bytes
     }
 
-    pub(crate) fn keyword_count(&self) -> usize {
-        self.data.keywords.len()
-    }
-
-    pub(crate) fn type_count(&self) -> usize {
-        self.data.types.len()
-    }
-
-    pub(crate) fn extra_word_lists(&self) -> &[(TokenKind, Vec<String>)] {
-        &self.data.extra_words
-    }
-
     /// Appends a block-comment delimiter pair, optionally allowing nested comments.
     ///
     /// # Errors
@@ -238,49 +242,42 @@ impl SyntaxDef {
             return Err(SyntaxDefError::EmptyBlockCommentDelimiter);
         }
         let open_prefix = if self.data.case_insensitive {
-            open.to_ascii_lowercase().starts_with(&close.to_ascii_lowercase())
+            open.to_ascii_lowercase()
+                .starts_with(&close.to_ascii_lowercase())
         } else {
             open.starts_with(&close)
         };
         if nested && open_prefix {
             return Err(SyntaxDefError::UnreachableNestedBlockComment);
         }
-        Arc::make_mut(&mut self.data).block_comments.push(BlockComment {
-            open,
-            close,
-            nested,
-        });
+        Arc::make_mut(&mut self.data)
+            .block_comments
+            .push(BlockComment {
+                open,
+                close,
+                nested,
+            });
         Ok(self)
     }
 
     /// Registers an additional word list mapped to any [`TokenKind`].
     #[must_use]
-    pub fn with_words(mut self, kind: TokenKind, mut words: Vec<String>) -> Self {
+    pub fn with_words(mut self, kind: TokenKind, words: Vec<String>) -> Self {
         let data = Arc::make_mut(&mut self.data);
-        normalize_non_empty(&mut words, data.case_insensitive);
-        if words.is_empty() {
-            return self;
-        }
-        if let Some(max_len) = words.iter().map(String::len).max() {
-            data.max_word_bytes = data.max_word_bytes.max(max_len);
-        }
-        if let Some((_, existing)) = data.extra_words.iter_mut().find(|(k, _)| *k == kind) {
-            existing.extend(words);
-            normalize_non_empty(existing, data.case_insensitive);
-        } else {
-            data.extra_words.push((kind, words));
-        }
+        insert_word_list(
+            &mut data.word_lists,
+            &mut data.max_word_bytes,
+            kind,
+            words,
+            data.case_insensitive,
+        );
         self
     }
 
     /// Configures extra ASCII bytes allowed in identifiers (e.g. `b"-"` or `b"$?!"`).
     #[must_use]
     pub fn with_ident_extra(mut self, bytes: &[u8]) -> Self {
-        let data = Arc::make_mut(&mut self.data);
-        data.ident_extra.clear();
-        data.ident_extra.extend_from_slice(bytes);
-        data.ident_extra.sort_unstable();
-        data.ident_extra.dedup();
+        Arc::make_mut(&mut self.data).ident_extra = ByteSet::from_bytes(bytes);
         self
     }
 
@@ -294,11 +291,7 @@ impl SyntaxDef {
     /// Configures which ASCII quote bytes start string literals (empty disables quoted strings).
     #[must_use]
     pub fn with_string_quotes(mut self, quotes: &[u8]) -> Self {
-        let data = Arc::make_mut(&mut self.data);
-        data.string_quotes.clear();
-        data.string_quotes.extend_from_slice(quotes);
-        data.string_quotes.sort_unstable();
-        data.string_quotes.dedup();
+        Arc::make_mut(&mut self.data).string_quotes = ByteSet::from_bytes(quotes);
         self
     }
 
@@ -331,12 +324,6 @@ impl SyntaxDef {
     }
 
     #[must_use]
-    pub fn with_heading_prefix(self, prefix: Option<String>) -> Self {
-        self.try_with_heading_prefix(prefix)
-            .expect("valid heading prefix")
-    }
-
-    #[must_use]
     pub fn with_single_quote_char_only(mut self, enabled: bool) -> Self {
         Arc::make_mut(&mut self.data).single_quote_char_only = enabled;
         self
@@ -346,18 +333,18 @@ impl SyntaxDef {
         b.is_ascii_alphabetic()
             || b == b'_'
             || (self.data.unicode_ident && b >= 0x80)
-            || self.data.ident_extra.binary_search(&b).is_ok()
+            || self.data.ident_extra.contains(b)
     }
 
     pub(crate) fn is_ident_byte(&self, b: u8) -> bool {
         b.is_ascii_alphanumeric()
             || b == b'_'
             || (self.data.unicode_ident && b >= 0x80)
-            || self.data.ident_extra.binary_search(&b).is_ok()
+            || self.data.ident_extra.contains(b)
     }
 
     pub(crate) fn is_string_quote(&self, b: u8) -> bool {
-        self.data.string_quotes.binary_search(&b).is_ok()
+        self.data.string_quotes.contains(b)
     }
 
     pub(crate) fn byte_eq(&self, a: u8, b: u8) -> bool {
@@ -377,16 +364,24 @@ impl SyntaxDef {
         }
     }
 
+    fn contains_word_of_kind(&self, kind: TokenKind, word: &str) -> bool {
+        self.data
+            .word_lists
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .is_some_and(|(_, list)| self.contains_word(list, word))
+    }
+
     /// Checks if a word is a keyword using binary search in $O(\log K)$ (`I-30`).
     #[must_use]
     pub fn is_keyword(&self, word: &str) -> bool {
-        self.contains_word(&self.data.keywords, word)
+        self.contains_word_of_kind(TokenKind::Keyword, word)
     }
 
     /// Checks if a word is a type using binary search in $O(\log T)$ (`I-30`).
     #[must_use]
     pub fn is_type(&self, word: &str) -> bool {
-        self.contains_word(&self.data.types, word)
+        self.contains_word_of_kind(TokenKind::Type, word)
     }
 
     /// Estimates worst-case work to tokenize a line of `len` bytes for cache-pass budgeting.
@@ -407,34 +402,56 @@ impl SyntaxDef {
             let depth = usize::BITS - count.saturating_sub(1).leading_zeros();
             depth as usize + usize::from(count != 0)
         };
-        let extra_steps: usize = self
-            .extra_word_lists()
+        let word_steps: usize = self
+            .data
+            .word_lists
             .iter()
             .map(|(_, list)| search_steps(list.len()))
             .sum();
-        let word_work = len.saturating_mul(
-            search_steps(self.keyword_count())
-                + search_steps(self.type_count())
-                + extra_steps,
-        );
+        let word_work = len.saturating_mul(word_steps);
         len.saturating_add(comparisons).saturating_add(word_work)
     }
 
     /// Classifies `word` against keywords, types, and any custom word lists.
     #[must_use]
     pub fn classify_word(&self, word: &str) -> Option<TokenKind> {
-        if self.is_keyword(word) {
-            return Some(TokenKind::Keyword);
-        }
-        if self.is_type(word) {
-            return Some(TokenKind::Type);
-        }
-        for (kind, list) in &self.data.extra_words {
+        for (kind, list) in &self.data.word_lists {
             if self.contains_word(list, word) {
                 return Some(*kind);
             }
         }
         None
+    }
+}
+
+fn insert_word_list(
+    word_lists: &mut Vec<(TokenKind, Vec<String>)>,
+    max_word_bytes: &mut usize,
+    kind: TokenKind,
+    mut words: Vec<String>,
+    case_insensitive: bool,
+) {
+    normalize_non_empty(&mut words, case_insensitive);
+    if words.is_empty() {
+        return;
+    }
+    if let Some(max_len) = words.iter().map(String::len).max() {
+        *max_word_bytes = (*max_word_bytes).max(max_len);
+    }
+    if let Some((_, existing)) = word_lists.iter_mut().find(|(k, _)| *k == kind) {
+        existing.extend(words);
+        normalize_non_empty(existing, case_insensitive);
+    } else {
+        let insert_at = match kind {
+            TokenKind::Keyword => 0,
+            TokenKind::Type => usize::from(
+                word_lists
+                    .first()
+                    .is_some_and(|(k, _)| *k == TokenKind::Keyword),
+            ),
+            _ => word_lists.len(),
+        };
+        word_lists.insert(insert_at, (kind, words));
     }
 }
 
@@ -613,11 +630,48 @@ mod tests {
             &["let", "fn", "let", "async"],
             &["u32", "String", "u32"],
         )
-        .with_words(TokenKind::Constant, vec!["true".to_string(), "false".to_string()]);
+        .with_words(
+            TokenKind::Constant,
+            vec!["true".to_string(), "false".to_string()],
+        );
         assert_eq!(def.classify_word("fn"), Some(TokenKind::Keyword));
         assert_eq!(def.classify_word("String"), Some(TokenKind::Type));
         assert_eq!(def.classify_word("true"), Some(TokenKind::Constant));
         assert_eq!(def.classify_word("foo"), None);
+    }
+
+    #[test]
+    fn with_words_merges_keyword_and_type_consistently_with_precedence() {
+        let def = syntax_with("rust", "rs", None, &["fn"], &["u32"])
+            .with_words(TokenKind::Constant, vec!["shared".to_string()])
+            .with_words(
+                TokenKind::Keyword,
+                vec!["async".to_string(), "shared".to_string()],
+            )
+            .with_words(
+                TokenKind::Type,
+                vec!["String".to_string(), "shared".to_string()],
+            );
+
+        assert!(def.is_keyword("fn"));
+        assert!(def.is_keyword("async"));
+        assert!(def.is_keyword("shared"));
+        assert_eq!(def.classify_word("async"), Some(TokenKind::Keyword));
+        assert_eq!(def.classify_word("shared"), Some(TokenKind::Keyword));
+
+        assert!(def.is_type("u32"));
+        assert!(def.is_type("String"));
+        assert_eq!(def.classify_word("String"), Some(TokenKind::Type));
+
+        // Keyword > Type > custom precedence holds even when added after custom words.
+        let type_over_custom = syntax_with("demo", "demo", None, &[], &[])
+            .with_words(TokenKind::Constant, vec!["both".to_string()])
+            .with_words(TokenKind::Type, vec!["both".to_string()]);
+        assert!(type_over_custom.is_type("both"));
+        assert_eq!(
+            type_over_custom.classify_word("both"),
+            Some(TokenKind::Type)
+        );
     }
 
     #[test]

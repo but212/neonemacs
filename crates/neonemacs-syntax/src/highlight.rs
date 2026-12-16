@@ -7,58 +7,30 @@ use crate::Doc;
 use crate::cursor::SliceCursor;
 use crate::def::SyntaxDef;
 use crate::lexer::{ScanCursor, TokenEmit};
-use crate::token::{LexState, TokenKind, TokenSpan, TokenSpans};
-
-/// Reusable scratch buffer for single-line syntax highlighting (`I-12` value-passing).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HighlightScratch {
-    spans: TokenSpans,
-}
-
-impl HighlightScratch {
-    /// Creates an empty `HighlightScratch` with no heap allocations.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            spans: TokenSpans::new(),
-        }
-    }
-
-    /// Returns the run-length encoded token spans from the last `highlight_line_with_scratch` call.
-    #[must_use]
-    pub fn spans(&self) -> &[TokenSpan] {
-        self.spans.as_slice()
-    }
-
-    /// Clears the span buffer and shrinks any capacity exceeding `max_bytes`.
-    #[must_use]
-    pub fn trim_to(mut self, max_bytes: usize) -> Self {
-        self.spans.clear();
-        self.spans.shrink_to_bytes(max_bytes);
-        self
-    }
-}
+use crate::token::{LexState, TokenKind, TokenSpans};
 
 impl SyntaxDef {
-    /// Tokenizes as far into `range` as `budget` allows using the unified resumable scanner.
+    /// Pure state-only line scanner: returns the end-of-line [`LexState`] for `range`
+    /// starting from `start_state`, without allocating token spans or searching word lists (`I-31`).
     #[must_use]
-    pub fn highlight_line_within_budget(
+    pub fn lex_line_state(
         &self,
-        text: &Doc,
+        doc: &Doc,
         range: Range<usize>,
         start_state: LexState,
-        budget: usize,
-    ) -> TokenSpans {
-        let mut spans = TokenSpans::new();
-        let _ = highlight_line_into_buf(
-            Some(self),
-            text,
-            range,
-            start_state,
-            Some(budget),
-            &mut spans,
-        );
-        spans
+    ) -> LexState {
+        let total = doc.total_bytes();
+        let start = range.start.min(total);
+        let end = range.end.min(total);
+        if start >= end {
+            return start_state;
+        }
+        if !self.has_multiline_state() {
+            return LexState::Normal;
+        }
+        let (cursor, _) =
+            ScanCursor::new(start, start_state).run(doc, self, end, None, false, None);
+        cursor.line_state(self)
     }
 
     /// Tokenizes as far into `range` as `budget` allows into `scratch`, returning `(scratch, end_state)`.
@@ -69,15 +41,15 @@ impl SyntaxDef {
         range: Range<usize>,
         start_state: LexState,
         budget: usize,
-        mut scratch: HighlightScratch,
-    ) -> (HighlightScratch, LexState) {
+        mut scratch: TokenSpans,
+    ) -> (TokenSpans, LexState) {
         let end_state = highlight_line_into_buf(
             Some(self),
             text,
             range,
             start_state,
             Some(budget),
-            &mut scratch.spans,
+            &mut scratch,
         );
         (scratch, end_state)
     }
@@ -199,14 +171,8 @@ fn highlight_line_into_buf(
     }
     let buf = core::mem::take(spans);
     let mut sink = TokenEmit::new(start, buf);
-    let (cursor, _) = ScanCursor::new(start, start_state).run(
-        doc,
-        syntax,
-        start..end,
-        budget,
-        false,
-        Some(&mut sink),
-    );
+    let (cursor, _) =
+        ScanCursor::new(start, start_state).run(doc, syntax, end, budget, false, Some(&mut sink));
     *spans = sink.into_spans();
     cursor.line_state(syntax)
 }
@@ -228,6 +194,7 @@ mod tests {
 
     use super::*;
     use crate::def::SyntaxRegistry;
+    use crate::token::TokenSpan;
 
     fn expand(spans: &[TokenSpan]) -> Vec<TokenKind> {
         let mut out = Vec::new();
@@ -265,7 +232,8 @@ mod tests {
             Vec::new(),
             false,
         )
-        .with_heading_prefix(prefix.map(str::to_owned))
+        .try_with_heading_prefix(prefix.map(str::to_owned))
+        .unwrap()
     }
 
     #[test]
@@ -308,13 +276,39 @@ mod tests {
         let def = syntax_with("notes", "md", None, &["let"], &[]);
         let doc = Doc::from_bytes(b"let x = 1");
         assert!(
-            def.highlight_line_within_budget(&doc, 0..9, LexState::Normal, 0)
+            def.highlight_line_with_scratch(&doc, 0..9, LexState::Normal, 0, TokenSpans::new())
+                .0
                 .is_empty()
         );
         // 4 steps: 'l', 'e', 't', and ' ' finishes the "let" identifier.
-        let prefix = def.highlight_line_within_budget(&doc, 0..9, LexState::Normal, 4);
+        let (prefix, _) =
+            def.highlight_line_with_scratch(&doc, 0..9, LexState::Normal, 4, TokenSpans::new());
         assert_eq!(prefix.total_len(), 3);
         assert_eq!(expand(&prefix), [TokenKind::Keyword; 3]);
+    }
+
+    #[test]
+    fn lex_line_state_matches_highlighter_and_preserves_empty_range_state() {
+        let rust = syntax_with("rust", "rs", Some("//"), &["let"], &[])
+            .with_block_comment("/*", "*/", true)
+            .unwrap()
+            .with_raw_strings(true);
+        let doc = Doc::from_bytes(b"/* outer /* inner\n*/ still\n*/ r#\"raw\nend\"# let");
+        let mut state = LexState::Normal;
+        for range in [0..17, 18..26, 27..36, 37..46] {
+            let expected = highlight_line_with_state(Some(&rust), &doc, range.clone(), state).1;
+            let got = rust.lex_line_state(&doc, range, state);
+            assert_eq!(got, expected);
+            state = got;
+        }
+        assert_eq!(state, LexState::Normal);
+
+        let carried = LexState::RawString { hashes: 2 };
+        assert_eq!(rust.lex_line_state(&doc, 5..5, carried), carried);
+        assert_eq!(rust.lex_line_state(&doc, 999..1000, carried), carried);
+
+        let plain = syntax_with("plain", "txt", None, &["let"], &[]);
+        assert_eq!(plain.lex_line_state(&doc, 0..5, carried), LexState::Normal);
     }
 
     #[test]

@@ -14,7 +14,7 @@ mod line_state;
 mod token;
 
 pub use def::{SyntaxDef, SyntaxDefError, SyntaxRegistry};
-pub use highlight::{HighlightScratch, highlight_line, highlight_line_with_state};
+pub use highlight::{highlight_line, highlight_line_with_state};
 pub use line_state::{LineStateScan, ScanStep};
 pub use token::{LexState, TokenKind, TokenSpan, TokenSpans, token_at};
-pub use weave_tree::WeaveTree as Doc;
+pub(crate) use weave_tree::WeaveTree as Doc;
