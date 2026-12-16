@@ -17,7 +17,6 @@ use mlua::Table;
 use crate::core::effect::Event;
 use crate::core::{
     Backing, Buffer, Config, Doc, DocBuilder, Setting, Value, Window, doc_range_bytes, step,
-    switch_to,
 };
 use crate::shell::{perform_all, run_source as shell_run_source};
 
@@ -547,7 +546,7 @@ fn comment_dwim_preserves_remapped_mark_across_lines() {
         Doc::from_bytes(b"aaa\nbbb\nccc\n"),
         Backing::None,
     );
-    let ed = switch_to(ed, id);
+    let ed = ed.switch_to(id);
     // Point at 0, mark at 8 (start of "ccc\n")
     let ed = ed
         .move_point(0)
@@ -944,7 +943,9 @@ fn comment_dwim_handles_a_region_larger_than_the_lua_instruction_budget() {
     let blank_lines = "\n".repeat(150_000);
     let original = Doc::from_bytes(format!("first{blank_lines}last\n").as_bytes());
     let (ed, id) = ed.add_buffer("large.rs", original.clone(), Backing::None);
-    let ed = switch_to(ed, id).with_current_buffer(|b| b.set_mark(Some(original.total_bytes())));
+    let ed = ed
+        .switch_to(id)
+        .with_current_buffer(|b| b.set_mark(Some(original.total_bytes())));
     let (ed, fx) = step(ed, Event::Run("comment-dwim".to_owned()));
     let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert_eq!(ed.message(), "");

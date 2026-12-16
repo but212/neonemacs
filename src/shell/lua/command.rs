@@ -50,7 +50,7 @@ pub(super) fn install_command_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
                 ctx.depth.set(ctx.depth.get() + 1);
                 (
                     Rc::clone(&ctx.cell),
-                    is_builtin(&name).then(|| Rc::clone(&ctx.probe)),
+                    is_builtin(&name).then(|| ctx.probe.clone()),
                 )
             };
             let result = if let Some(probe) = probe {
@@ -157,8 +157,13 @@ mod tests {
         let lua = new_state().unwrap();
         let ed = Editor::new(Config::default());
         let path_arg = ed.resolve_path(path.to_str().unwrap());
-        let (ed, fx) = request_open(ed, path_arg, None, true, Vec::new());
-        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
+        let (ed, fx) = request_open(ed, path_arg, None, true);
+        let ed = perform_all(
+            ed,
+            None,
+            fx.into_iter().collect(),
+            &RecoveryPolicy::Disabled,
+        );
         let ed = perform_event(ed, None, Event::Key(Key::plain(Code::Char('x'))));
 
         let (ed, result) = script(

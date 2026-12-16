@@ -23,6 +23,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 
@@ -78,7 +79,11 @@ pub enum ShellOutcome {
 
 /// Runs `command` in a background thread without blocking the editor UI (I-17).
 #[must_use]
-pub fn spawn_shell(command: String, shell: ShellSpec) -> mpsc::Receiver<Result<String, String>> {
+pub fn spawn_shell(
+    command: String,
+    shell: impl Into<Arc<ShellSpec>>,
+) -> mpsc::Receiver<Result<String, String>> {
+    let shell = shell.into();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let res = run_shell_capped(&command, &shell, MAX_SHELL_OUTPUT);
@@ -244,7 +249,7 @@ pub(crate) fn run_source(
     probe: &RecoveryPolicy,
 ) -> (Editor, mlua::Result<()>) {
     with_owned_editor(ed, |cell| {
-        lua::with_api(lua, Rc::clone(cell), Rc::new(probe.clone()), |lua| {
+        lua::with_api(lua, Rc::clone(cell), probe.clone(), |lua| {
             lua.load(source).set_name(name).exec()
         })
     })
@@ -315,7 +320,7 @@ fn perform(
         Effect::RunLua { name } => Event::LuaDone(lua.map_or_else(
             || Err(format!("No command named {name}")),
             |lua| {
-                lua::with_api(lua, Rc::clone(cell), Rc::new(probe.clone()), |lua| {
+                lua::with_api(lua, Rc::clone(cell), probe.clone(), |lua| {
                     lua::call_lua(lua, &name)
                 })
                 .map_err(|e| e.to_string())
@@ -517,7 +522,7 @@ mod tests {
         ));
         let shell = perform(Effect::RunShell {
             command: "echo hi".to_owned(),
-            shell: ShellSpec::default(),
+            shell: Arc::new(ShellSpec::default()),
         });
         assert!(matches!(shell, Some(Event::ShellDone(Ok(s))) if s.starts_with("hi")));
         let lua_missing = perform(Effect::RunLua {
@@ -611,12 +616,15 @@ mod tests {
             panic!("expected a save-as write");
         };
         let request = request.clone();
+        let StatOutcome::Present(checkpoint) = file::inspect_disk(&destination) else {
+            panic!("expected destination metadata");
+        };
         let (ed, owner) = ed.add_buffer(
             "saved.txt",
             Doc::from_bytes(b"keep"),
             Backing::File {
                 path,
-                disk: file::disk_state(&destination),
+                disk: DiskState::Known(checkpoint),
             },
         );
         let ed = perform_all(ed, None, effects, &RecoveryPolicy::Disabled);

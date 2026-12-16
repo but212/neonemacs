@@ -256,7 +256,7 @@ fn find_file_probes_configured_directory_even_without_a_worker() {
         0,
         &RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: Some(FilePath::resolve("", path).as_str().to_owned()),
+            path: FilePath::resolve("", path).as_str().to_owned(),
             name: "notes.txt".to_owned(),
             doc: Doc::from_bytes(b"unsaved"),
             eol: Eol::Lf,
@@ -766,12 +766,8 @@ fn idle_backup_reports_both_first_failures_after_a_prompt() {
         },
     );
     for (id, path) in &targets {
-        fs::create_dir(rec_dir.join(recovery_file_name(
-            std::process::id(),
-            *id,
-            Some(path.as_str()),
-        )))
-        .unwrap();
+        fs::create_dir(rec_dir.join(recovery_file_name(std::process::id(), *id, path.as_str())))
+            .unwrap();
     }
     session.ed = step(session.ed, CoreEvent::Run("find-file".to_owned())).0;
     assert!(matches!(session.ed.mode(), Mode::Prompt(_)));
@@ -832,11 +828,7 @@ fn idle_backup_retries_an_unchanged_snapshot_after_a_write_failure() {
     let prompt = session.ed.message().to_owned();
 
     // An existing directory at the destination makes the atomic rename fail.
-    let destination = rec_dir.join(recovery_file_name(
-        std::process::id(),
-        id,
-        Some(path.as_str()),
-    ));
+    let destination = rec_dir.join(recovery_file_name(std::process::id(), id, path.as_str()));
     fs::create_dir(&destination).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     let failed_at = loop {

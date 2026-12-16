@@ -129,7 +129,7 @@ fn parse_syntax_def(name: String, spec: &Table) -> mlua::Result<SyntaxDef> {
 #[cfg(test)]
 mod tests {
     use crate::core::render::scroll_with_areas;
-    use crate::core::{Backing, Config, Doc, Editor, switch_to};
+    use crate::core::{Backing, Config, Doc, Editor};
     use crate::shell::lua::new_state;
     use crate::shell::lua::tests::{bootstrapped, script};
     use crate::shell::render::render_windows_into;
@@ -378,7 +378,7 @@ mod tests {
             Doc::from_bytes(b"/* r#\" */\nfn main() {}"),
             Backing::None,
         );
-        let (ed, windows) = scroll_with_areas(switch_to(ed, id), 80, 5);
+        let (ed, windows) = scroll_with_areas(ed.switch_to(id), 80, 5);
         let mut grid = Vec::new();
         render_windows_into(&ed, 80, 5, windows, &mut grid);
         assert_eq!(grid[80].style, TokenKind::Keyword);

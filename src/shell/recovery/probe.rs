@@ -1,12 +1,13 @@
 //! Orphan `.rec` snapshot discovery, PID liveness checks, and body decoding (`I-42`).
 
 use super::cleanup::{CleanupPlan, RecoverySnapshotRef};
-use super::dir::RecoveryDir;
+use super::dir::{RecoveryDir, open_snapshot_in};
 use super::format::{
     MAX_RECOVERY_BODY_BYTES, check_body_size, is_recovery_file_name, read_recovery_header,
 };
 use crate::core::effect::RecoveredFile;
-use crate::core::{Doc, DocBuilder, Eol, EolStreamDecoder, FilePath};
+use crate::core::{Doc, Eol, FilePath};
+use crate::shell::file::{decode_eol_stream, decode_raw_stream};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -54,7 +55,7 @@ pub(super) fn find_latest_recovery_in(
         {
             continue;
         }
-        let Ok(mut file) = dir.open_snapshot(name_path) else {
+        let Ok(mut file) = open_snapshot_in(dir.dir(), name_path) else {
             continue;
         };
         let Ok(file_meta) = file.metadata() else {
@@ -102,23 +103,9 @@ pub(super) fn find_latest_recovery_in(
 fn decode_recovery_body(file: &mut impl Read, eol: Eol, body_len: u64) -> io::Result<Doc> {
     let mut limited = file.take(body_len);
     let doc = match eol {
-        Eol::Lf => registore::read_chunks(
-            &mut limited,
-            DocBuilder::new(),
-            |b, chunk| b.try_push_bytes(chunk),
-            |_| io::ErrorKind::OutOfMemory.into(),
-        )?
-        .try_finish(),
-        Eol::Crlf => registore::read_chunks(
-            &mut limited,
-            EolStreamDecoder::new(),
-            |d, chunk| d.try_push_chunk(chunk),
-            |_| io::ErrorKind::OutOfMemory.into(),
-        )?
-        .try_finish()
-        .map(|(doc, _)| doc),
-    }
-    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        Eol::Lf => decode_raw_stream(&mut limited)?,
+        Eol::Crlf => decode_eol_stream(&mut limited)?.0,
+    };
     if limited.limit() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -213,7 +200,7 @@ mod tests {
             500,
             &RecoverySnapshot {
                 buffer_id: BufferId(1),
-                path: Some(target_path.to_owned()),
+                path: target_path.to_owned(),
                 name: "note.txt".to_owned(),
                 doc: Doc::from_bytes(b"same-pid"),
                 eol: Eol::Lf,
@@ -221,19 +208,13 @@ mod tests {
         )
         .unwrap();
 
-        // No path (*scratch*) -> ignored.
-        write_recovery_file(
-            dir.path(),
-            100,
-            &RecoverySnapshot {
-                buffer_id: BufferId(1),
-                path: None,
-                name: "*scratch*".to_owned(),
-                doc: Doc::from_bytes(b"scratch"),
-                eol: Eol::Lf,
-            },
-        )
-        .unwrap();
+        // No path (legacy *scratch* header) -> ignored.
+        let mut raw_scratch = REC_MAGIC.to_vec();
+        let scratch_hdr = b"pid=100\nbuffer_id=1\neol=lf\ntimestamp=100\nname=*scratch*\n";
+        raw_scratch.extend_from_slice(&u32::try_from(scratch_hdr.len()).unwrap().to_le_bytes());
+        raw_scratch.extend_from_slice(scratch_hdr);
+        raw_scratch.extend_from_slice(b"scratch");
+        fs::write(dir.path().join("100-1-0000000000000000.rec"), raw_scratch).unwrap();
 
         // Corrupt .rec -> skipped.
         fs::write(dir.path().join("99-1-deadbeef.rec"), b"BAD").unwrap();
@@ -244,7 +225,7 @@ mod tests {
             101,
             &RecoverySnapshot {
                 buffer_id: BufferId(2),
-                path: Some(target_path.to_owned()),
+                path: target_path.to_owned(),
                 name: "note.txt".to_owned(),
                 doc: Doc::from_bytes(b"old"),
                 eol: Eol::Lf,
@@ -259,7 +240,7 @@ mod tests {
             102,
             &RecoverySnapshot {
                 buffer_id: BufferId(3),
-                path: Some(target_path.to_owned()),
+                path: target_path.to_owned(),
                 name: "note.txt".to_owned(),
                 doc: Doc::from_bytes(b"line1\nline2"),
                 eol: Eol::Crlf,
@@ -301,7 +282,7 @@ mod tests {
             200,
             &RecoverySnapshot {
                 buffer_id: BufferId(1),
-                path: Some(target_path.to_owned()),
+                path: target_path.to_owned(),
                 name: "shared.txt".to_owned(),
                 doc: Doc::from_bytes(b"live-instance"),
                 eol: Eol::Lf,
@@ -321,7 +302,7 @@ mod tests {
             dead_pid,
             &RecoverySnapshot {
                 buffer_id: BufferId(2),
-                path: Some(target_path.to_owned()),
+                path: target_path.to_owned(),
                 name: "shared.txt".to_owned(),
                 doc: Doc::from_bytes(b"crashed-instance"),
                 eol: Eol::Lf,
@@ -347,7 +328,7 @@ mod tests {
             888,
             &RecoverySnapshot {
                 buffer_id: BufferId(1),
-                path: Some(target_path.to_owned()),
+                path: target_path.to_owned(),
                 name: "lf_with_cr.txt".to_owned(),
                 doc: Doc::from_bytes(b"a\r\nb"),
                 eol: Eol::Lf,
@@ -372,7 +353,7 @@ mod tests {
         // Unmatched path with a large body and an oversized header file must both be skipped cleanly.
         let other_snap = RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: Some("/work/other.txt".to_owned()),
+            path: "/work/other.txt".to_owned(),
             name: "other.txt".to_owned(),
             doc: Doc::from_bytes(b"0123456789abcdef"),
             eol: Eol::Lf,
@@ -390,7 +371,7 @@ mod tests {
                 102,
                 &RecoverySnapshot {
                     buffer_id: BufferId(2),
-                    path: Some(target_path.to_owned()),
+                    path: target_path.to_owned(),
                     name: "note.txt".to_owned(),
                     doc: Doc::from_bytes(b"0123456789"),
                     eol: Eol::Lf,
@@ -406,7 +387,7 @@ mod tests {
             103,
             &RecoverySnapshot {
                 buffer_id: BufferId(3),
-                path: Some(target_path.to_owned()),
+                path: target_path.to_owned(),
                 name: "note.txt".to_owned(),
                 doc: Doc::from_bytes(b"good"),
                 eol: Eol::Lf,
@@ -436,7 +417,7 @@ mod tests {
         let dir = private_tempdir();
         let snap = RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: Some(r"\\server\share/note.txt".to_owned()),
+            path: r"\\server\share/note.txt".to_owned(),
             name: "note.txt".to_owned(),
             doc: Doc::from_bytes(b"edited\n"),
             eol: Eol::Crlf,
@@ -466,7 +447,7 @@ mod tests {
             100,
             &RecoverySnapshot {
                 buffer_id: BufferId(1),
-                path: Some(target.to_owned()),
+                path: target.to_owned(),
                 name: "note.txt".to_owned(),
                 doc: Doc::from_bytes(b"outside of recovery directory"),
                 eol: Eol::Lf,

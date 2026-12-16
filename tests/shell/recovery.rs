@@ -1,9 +1,10 @@
 use crate::common::{private_tempdir, session_type, term_press};
 use crossterm::event::{KeyCode, KeyModifiers};
+use neonemacs::core::effect::StatOutcome;
 use neonemacs::core::{
-    Backing, BufferId, Config, Doc, Editor, Eol, FilePath, Mode, Setting, Value,
+    Backing, BufferId, Config, DiskState, Doc, Editor, Eol, FilePath, Mode, Setting, Value,
 };
-use neonemacs::shell::file::disk_state;
+use neonemacs::shell::file::inspect_disk;
 use neonemacs::shell::recovery::{
     RecoverySnapshot, parse_recovery_file, recovery_file_name, write_recovery_file,
 };
@@ -34,7 +35,11 @@ fn make_file_session(file_path: &Path, rec_dir: &Path) -> (ShellSession, BufferI
         &RecoveryPolicy::Disabled,
     );
     let fp = FilePath::resolve("", file_path.to_str().unwrap());
-    let disk = disk_state(file_path);
+    let disk = match inspect_disk(file_path) {
+        StatOutcome::Present(checkpoint) => DiskState::Known(checkpoint),
+        StatOutcome::Missing => DiskState::Missing,
+        StatOutcome::Failed(_) => DiskState::Unknown,
+    };
     let ed = ed.with_current_buffer(|b| {
         b.set_name("note.txt")
             .set_backing(Backing::File { path: fp, disk })
@@ -69,7 +74,7 @@ fn idle_backup_writes_rec_and_removes_on_save_and_kill() {
     let expected_rec = rec_dir.join(recovery_file_name(
         std::process::id(),
         id,
-        session.ed.buffer_by_id(id).file_path(),
+        session.ed.buffer_by_id(id).file_path().unwrap(),
     ));
     assert!(
         wait_until(Duration::from_secs(2), || expected_rec.exists()),
@@ -130,7 +135,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
         u32::MAX - 2,
         &RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: Some(resolved_a.as_str().to_owned()),
+            path: resolved_a.as_str().to_owned(),
             name: "crash_a.txt".to_owned(),
             doc: Doc::from_bytes(b"recovered-a"),
             eol: Eol::Lf,
@@ -142,7 +147,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
         u32::MAX - 1,
         &RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: Some(resolved_a.as_str().to_owned()),
+            path: resolved_a.as_str().to_owned(),
             name: "crash_a.txt".to_owned(),
             doc: Doc::from_bytes(b"recovered-a"),
             eol: Eol::Lf,
@@ -154,7 +159,7 @@ fn open_files_prompts_and_restores_orphan_rec_files_sequentially() {
         u32::MAX,
         &RecoverySnapshot {
             buffer_id: BufferId(2),
-            path: Some(resolved_b.as_str().to_owned()),
+            path: resolved_b.as_str().to_owned(),
             name: "crash_b.txt".to_owned(),
             doc: Doc::from_bytes(b"recovered-b"),
             eol: Eol::Lf,
@@ -226,11 +231,9 @@ fn recovery_confirmation_keeps_snapshot_in_replaced_directory_and_reports_it() {
     fs::write(&target, b"on-disk").unwrap();
     let mut snap = RecoverySnapshot {
         buffer_id: BufferId(1),
-        path: Some(
-            FilePath::resolve("", target.to_str().unwrap())
-                .as_str()
-                .to_owned(),
-        ),
+        path: FilePath::resolve("", target.to_str().unwrap())
+            .as_str()
+            .to_owned(),
         name: "note.txt".to_owned(),
         doc: Doc::from_bytes(b"original backup"),
         eol: Eol::Lf,
@@ -316,7 +319,7 @@ fn interactive_find_file_probes_session_recovery_dir_and_disabled_never_probes()
         u32::MAX - 3,
         &RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: Some(resolved.as_str().to_owned()),
+            path: resolved.as_str().to_owned(),
             name: "note.txt".to_owned(),
             doc: Doc::from_bytes(b"from-isolated-rec"),
             eol: Eol::Lf,

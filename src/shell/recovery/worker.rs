@@ -25,7 +25,7 @@ pub(in crate::shell) struct BackupFailure {
     pub(in crate::shell) error: io::Error,
 }
 
-type BackupKey = (BufferId, Option<String>);
+type BackupKey = (BufferId, String);
 
 #[derive(Default)]
 struct QueueState {
@@ -75,7 +75,7 @@ impl RecoveryWorker {
     }
 
     /// Enqueues a non-blocking removal of the recovery artifact for `(buffer_id, path)` (`I-41`).
-    pub fn enqueue_remove(&self, buffer_id: BufferId, path: Option<String>) {
+    pub fn enqueue_remove(&self, buffer_id: BufferId, path: String) {
         self.enqueue((buffer_id, path), BufferBackupOp::Remove);
     }
 
@@ -174,7 +174,7 @@ fn worker_loop(dir: &RecoveryDir, pid: u32, shared: &(Mutex<QueueState>, Condvar
             BufferBackupOp::Remove => {
                 let _ = dir
                     .dir()
-                    .remove_file(recovery_file_name(pid, buffer_id, path.as_deref()));
+                    .remove_file(recovery_file_name(pid, buffer_id, &path));
                 if let Ok(mut state) = lock.lock() {
                     state.failed_writes.remove(&(buffer_id, path));
                 }
@@ -209,7 +209,7 @@ pub(super) fn write_recovery_snapshot(
 ) -> io::Result<String> {
     check_body_size(encoded_body_len(snap), MAX_RECOVERY_BODY_BYTES)?;
     let header = encode_header(pid, snap, timestamp_secs)?;
-    let name = recovery_file_name(pid, snap.buffer_id, snap.path.as_deref());
+    let name = recovery_file_name(pid, snap.buffer_id, &snap.path);
     #[cfg(unix)]
     let perms = {
         use std::os::unix::fs::PermissionsExt;
@@ -251,7 +251,7 @@ mod tests {
         let dir = private_tempdir();
         let snap = RecoverySnapshot {
             buffer_id: BufferId(7),
-            path: Some("/tmp/dir\nname\\file.txt".to_owned()),
+            path: "/tmp/dir\nname\\file.txt".to_owned(),
             name: "file.txt".to_owned(),
             doc: Doc::from_bytes(b"hello\nworld"),
             eol: Eol::Crlf,
@@ -276,20 +276,22 @@ mod tests {
 
         worker.enqueue_write(RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: None,
-            name: "*scratch*".to_owned(),
+            path: "/work/note.txt".to_owned(),
+            name: "note.txt".to_owned(),
             doc: Doc::from_bytes(b"first"),
             eol: Eol::Lf,
         });
         worker.enqueue_write(RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: None,
-            name: "*scratch*".to_owned(),
+            path: "/work/note.txt".to_owned(),
+            name: "note.txt".to_owned(),
             doc: Doc::from_bytes(b"latest"),
             eol: Eol::Lf,
         });
 
-        let expected = dir.path().join(recovery_file_name(9001, BufferId(1), None));
+        let expected = dir
+            .path()
+            .join(recovery_file_name(9001, BufferId(1), "/work/note.txt"));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
             if let Ok(bytes) = fs::read(&expected)
@@ -319,7 +321,7 @@ mod tests {
             9002,
             &RecoverySnapshot {
                 buffer_id: BufferId(1),
-                path: Some("a.txt".to_owned()),
+                path: "a.txt".to_owned(),
                 name: "a.txt".to_owned(),
                 doc: Doc::from_bytes(b"old"),
                 eol: Eol::Lf,
@@ -332,15 +334,14 @@ mod tests {
         {
             let (lock, cvar) = &*worker.shared;
             let mut state = lock.lock().unwrap();
+            state
+                .pending
+                .insert((BufferId(1), "a.txt".to_owned()), BufferBackupOp::Remove);
             state.pending.insert(
-                (BufferId(1), Some("a.txt".to_owned())),
-                BufferBackupOp::Remove,
-            );
-            state.pending.insert(
-                (BufferId(1), Some("b.txt".to_owned())),
+                (BufferId(1), "b.txt".to_owned()),
                 BufferBackupOp::Write(RecoverySnapshot {
                     buffer_id: BufferId(1),
-                    path: Some("b.txt".to_owned()),
+                    path: "b.txt".to_owned(),
                     name: "b.txt".to_owned(),
                     doc: Doc::from_bytes(b"new"),
                     eol: Eol::Lf,
@@ -352,7 +353,7 @@ mod tests {
 
         let new_file = dir
             .path()
-            .join(recovery_file_name(9002, BufferId(1), Some("b.txt")));
+            .join(recovery_file_name(9002, BufferId(1), "b.txt"));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
             if !old_file.exists() && new_file.exists() {
@@ -371,7 +372,7 @@ mod tests {
         let dir = private_tempdir();
         let snap = RecoverySnapshot {
             buffer_id: BufferId(9),
-            path: Some("dir/file.txt".to_owned()),
+            path: "dir/file.txt".to_owned(),
             name: "my-buf".to_owned(),
             doc: Doc::from_bytes(b"body"),
             eol: Eol::Lf,
@@ -398,8 +399,8 @@ mod tests {
             4321,
             &RecoverySnapshot {
                 buffer_id: BufferId(1),
-                path: None,
-                name: "*scratch*".to_owned(),
+                path: "/work/note.txt".to_owned(),
+                name: "note.txt".to_owned(),
                 doc: Doc::from_bytes(b"x"),
                 eol: Eol::Lf,
             },
@@ -417,7 +418,7 @@ mod tests {
         let dir = private_tempdir();
         let snap = RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: None,
+            path: "/work/note.txt".to_owned(),
             name: "a".repeat(MAX_RECOVERY_HEADER_BYTES),
             doc: Doc::default(),
             eol: Eol::Lf,
@@ -444,7 +445,7 @@ mod tests {
             1234,
             &RecoverySnapshot {
                 buffer_id: BufferId(1),
-                path: Some("/secret/.env".to_owned()),
+                path: "/secret/.env".to_owned(),
                 name: ".env".to_owned(),
                 doc: Doc::from_bytes(b"SECRET=1"),
                 eol: Eol::Lf,

@@ -4,7 +4,7 @@ use super::LINE_SCAN_BYTES;
 use super::cell::{Cell, CellGlyph, append_combining_mark, glyph};
 use crate::core::width::{Metrics, pos_and_column, unit_width};
 use crate::core::{Doc, Unit, unit_char};
-use neonemacs_syntax::{HighlightScratch, LexState, SyntaxDef, TokenKind, TokenSpan};
+use neonemacs_syntax::{LexState, SyntaxDef, TokenKind, TokenSpan, TokenSpans};
 
 pub(super) const SYNTAX_PREFIX_BUDGET: usize = 4096;
 const LINE_HIGHLIGHT_WORK_BUDGET: usize = 256 * 1024;
@@ -20,7 +20,7 @@ pub(super) fn line_cells_with_scratch(
     left: usize,
     metrics: Metrics,
     marks: &[Option<(usize, usize)>],
-    highlight: &mut HighlightScratch,
+    highlight: &mut TokenSpans,
 ) {
     let (start, end) = (line.start, line.end);
     let width = cells.len();
@@ -64,7 +64,7 @@ pub(super) fn line_cells_with_scratch(
                 LINE_HIGHLIGHT_WORK_BUDGET,
                 std::mem::take(highlight),
             );
-            token_spans = highlight.spans();
+            token_spans = highlight.as_slice();
         }
     }
 
@@ -186,7 +186,7 @@ mod tests {
         metrics: Metrics,
         marks: &[Option<(usize, usize)>],
     ) {
-        let mut scratch = HighlightScratch::new();
+        let mut scratch = TokenSpans::new();
         line_cells_with_scratch(
             cells,
             syntax,
@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn an_unhighlighted_line_does_not_reuse_styles_from_the_previous_line() {
         let def = test_syntax(None, &["let"]);
-        let mut highlight = HighlightScratch::new();
+        let mut highlight = TokenSpans::new();
         let mut cells = [Cell::space(), Cell::space(), Cell::space()];
         let text = Doc::from_bytes(b"let\nabc");
         line_cells_with_scratch(
@@ -387,7 +387,9 @@ mod tests {
     fn long_line_highlighting_checks_full_heading_prefix_beyond_right_edge() {
         let m = M8;
         let prefix = format!("{}###", " ".repeat(18));
-        let def = test_syntax(None, &[]).with_heading_prefix(Some(prefix));
+        let def = test_syntax(None, &[])
+            .try_with_heading_prefix(Some(prefix))
+            .unwrap();
         for (ending, expected) in [("###", TokenKind::Keyword), ("##!", TokenKind::Normal)] {
             let input = format!("{}{ending}{}", " ".repeat(18), "x".repeat(5000));
             let text = Doc::from_bytes(input.as_bytes());
@@ -417,7 +419,9 @@ mod tests {
         ] {
             let prefix = "#".repeat(len);
             let doc = Doc::from_bytes(prefix.as_bytes());
-            let def = test_syntax(None, &[]).with_heading_prefix(Some(prefix));
+            let def = test_syntax(None, &[])
+                .try_with_heading_prefix(Some(prefix))
+                .unwrap();
             let mut cells = vec![Cell::space(); 4];
             line_cells_into(
                 &mut cells,
@@ -471,7 +475,8 @@ mod tests {
             vec![],
             false,
         )
-        .with_heading_prefix(Some("#".to_owned()));
+        .try_with_heading_prefix(Some("#".to_owned()))
+        .unwrap();
         let heading = Doc::from_bytes(format!("# {}", "a".repeat(5000)).as_bytes());
         let mut cells = vec![Cell::space(); 10];
         line_cells_into(
@@ -571,7 +576,8 @@ mod tests {
             vec![],
             false,
         )
-        .with_heading_prefix(Some("#".to_owned()));
+        .try_with_heading_prefix(Some("#".to_owned()))
+        .unwrap();
 
         let non_heading_line = b"abc#def\n";
         let non_heading = huge_doc_with_prefix(non_heading_line);
@@ -742,7 +748,9 @@ mod tests {
 
     #[test]
     fn heading_prefix_still_highlights_non_heading_lines() {
-        let def = test_syntax(None, &["let"]).with_heading_prefix(Some("#".to_owned()));
+        let def = test_syntax(None, &["let"])
+            .try_with_heading_prefix(Some("#".to_owned()))
+            .unwrap();
         let text = Doc::from_bytes(b"let x = 1");
         let mut cells = vec![Cell::space(); 10];
         line_cells_into(

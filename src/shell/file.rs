@@ -2,20 +2,12 @@
 
 use crate::core::effect::StatOutcome;
 use crate::core::{
-    DiskCheckpoint, DiskState, Doc, Eol, EolStreamDecoder, ReadOutcome, encode_doc_eol,
+    DiskCheckpoint, Doc, DocBuilder, Eol, EolStreamDecoder, ReadOutcome, encode_doc_eol,
 };
-use registore::{
-    BoundedRead, ParentPolicy, SaveDestination, persist_checked, read_bounded, read_chunks,
-};
-use std::fs;
-use std::io;
+use registore::{SaveDestination, persist_checked, read_chunks};
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::Path;
-
-fn checkpoint_of(meta: &fs::Metadata) -> Option<DiskCheckpoint> {
-    meta.modified()
-        .ok()
-        .map(|mtime| disk_checkpoint(mtime, meta.len()))
-}
 
 fn disk_checkpoint(mtime: std::time::SystemTime, size: u64) -> DiskCheckpoint {
     DiskCheckpoint {
@@ -23,17 +15,6 @@ fn disk_checkpoint(mtime: std::time::SystemTime, size: u64) -> DiskCheckpoint {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default(),
         size,
-    }
-}
-
-/// Reads a buffer baseline. Metadata errors other than `NotFound` leave it unknown.
-/// Use [`inspect_disk`] for a save destination check.
-#[must_use]
-pub fn disk_state(path: &Path) -> DiskState {
-    match fs::metadata(path) {
-        Ok(meta) => checkpoint_of(&meta).map_or(DiskState::Unknown, DiskState::Known),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => DiskState::Missing,
-        Err(_) => DiskState::Unknown,
     }
 }
 
@@ -54,33 +35,56 @@ fn stat_outcome(meta: io::Result<fs::Metadata>) -> StatOutcome {
     }
 }
 
+/// Decodes a chunked stream into a normalized `Doc` and detected majority `Eol`.
+pub(crate) fn decode_eol_stream(reader: impl Read) -> io::Result<(Doc, Option<Eol>)> {
+    read_chunks(reader, EolStreamDecoder::new(), |d, chunk| {
+        d.try_push_chunk(chunk)
+            .map_err(|_| io::ErrorKind::OutOfMemory.into())
+    })?
+    .try_finish()
+    .map_err(|_| io::ErrorKind::OutOfMemory.into())
+}
+
+/// Decodes a chunked stream directly into a `Doc` without EOL normalization.
+pub(crate) fn decode_raw_stream(reader: impl Read) -> io::Result<Doc> {
+    read_chunks(reader, DocBuilder::new(), |b, chunk| {
+        b.try_push_bytes(chunk)
+            .map_err(|_| io::ErrorKind::OutOfMemory.into())
+    })?
+    .try_finish()
+    .map_err(|_| io::ErrorKind::OutOfMemory.into())
+}
+
 /// Reads `path` in 64 KiB blocks directly into a `Doc` B-Tree without allocating a flat buffer.
 /// Reports missing or oversized files without building a document.
 ///
 /// # Errors
 /// Returns `io::Error` if reading file metadata or blocks, or allocating the document, fails.
 pub fn read_raw(path: &Path, max_size: u64) -> io::Result<ReadOutcome> {
-    match read_bounded(path, max_size, |limited| {
-        read_chunks(
-            limited,
-            EolStreamDecoder::new(),
-            |d, chunk| d.try_push_chunk(chunk),
-            |_| io::ErrorKind::OutOfMemory.into(),
-        )?
-        .try_finish()
-        .map_err(|_| io::ErrorKind::OutOfMemory.into())
-    })? {
-        BoundedRead::Missing => Ok(ReadOutcome::Missing),
-        BoundedRead::TooLarge { len, max_size } => Ok(ReadOutcome::TooLarge { len, max_size }),
-        BoundedRead::Loaded {
-            value: (doc, eol),
-            metadata,
-        } => Ok(ReadOutcome::Loaded {
-            doc,
-            checkpoint: checkpoint_of(&metadata),
-            eol,
-        }),
+    let limit = if max_size == 0 { u64::MAX } else { max_size };
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReadOutcome::Missing),
+        Err(e) => return Err(e),
+    };
+    let metadata = file.metadata()?;
+    let len = metadata.len();
+    if len > limit {
+        return Ok(ReadOutcome::TooLarge {
+            len,
+            max_size: limit,
+        });
     }
+    let (doc, eol) = decode_eol_stream(file.take(len))?;
+    let checkpoint = metadata
+        .modified()
+        .ok()
+        .map(|mtime| disk_checkpoint(mtime, len));
+    Ok(ReadOutcome::Loaded {
+        doc,
+        checkpoint,
+        eol,
+    })
 }
 
 /// Streams `doc` slices to `path` atomically, encoding line endings according to `eol`.
@@ -114,7 +118,7 @@ pub fn save_doc_checked(
         })?;
     }
 
-    let meta = persist_checked(path, ParentPolicy::CreateAndRollback, validate, |w| {
+    let meta = persist_checked(path, validate, |w| {
         encode_doc_eol(doc, eol, |chunk| w.write_all(chunk))
     })?;
 
@@ -225,7 +229,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.txt");
         assert_eq!(read_raw(&path, 0).unwrap(), ReadOutcome::Missing);
-        assert_eq!(disk_state(&path), DiskState::Missing);
+        assert_eq!(inspect_disk(&path), StatOutcome::Missing);
         fs::write(&path, b"").unwrap();
         assert!(matches!(
             read_raw(&path, 0).unwrap(),
@@ -288,5 +292,17 @@ mod tests {
         };
         assert!(matches!(checkpoint, Some(DiskCheckpoint { size: 10, .. })));
         assert_eq!(doc, Doc::from_bytes(b"0123456789"));
+    }
+
+    #[test]
+    fn read_raw_treats_zero_max_size_as_unlimited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unlimited.txt");
+        fs::write(&path, b"hello").unwrap();
+
+        let ReadOutcome::Loaded { doc, .. } = read_raw(&path, 0).unwrap() else {
+            panic!("expected loaded file when max_size == 0");
+        };
+        assert_eq!(doc, Doc::from_bytes(b"hello"));
     }
 }

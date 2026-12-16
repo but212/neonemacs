@@ -7,10 +7,10 @@ mod row;
 
 use crate::core::render::Rect;
 use crate::core::width::{Metrics, column};
-use crate::core::{Buffer, Editor, Mode, Prefix, Window, line_at};
+use crate::core::{Buffer, Editor, Mode, Window, line_at};
 pub use cell::{Cell, CellGlyph};
 use cell::{append_combining_mark, glyph};
-use neonemacs_syntax::{HighlightScratch, LexState, SyntaxDef};
+use neonemacs_syntax::{LexState, SyntaxDef, TokenSpans};
 use row::line_cells_with_scratch;
 use std::fmt::Write as _;
 
@@ -33,7 +33,7 @@ fn reversed_ranges(ed: &Editor) -> [Option<(usize, usize)>; 2] {
 /// Reusable per-frame scratch buffers for terminal cell-grid assembly.
 #[derive(Debug, Default)]
 pub struct RenderScratch {
-    highlight: HighlightScratch,
+    highlight: TokenSpans,
     status_buf: String,
 }
 
@@ -42,7 +42,7 @@ impl RenderScratch {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            highlight: HighlightScratch::new(),
+            highlight: TokenSpans::new(),
             status_buf: String::new(),
         }
     }
@@ -133,6 +133,7 @@ pub fn render_windows_with_scratch(
     }
 
     if rows > 0 && cols > 0 {
+        let prefix_label: String;
         let message = if let Some(p) = ed.echoed_prompt() {
             let width = p.cursor_width(m);
             let want = (width + 1).saturating_sub(cols);
@@ -142,12 +143,10 @@ pub fn render_windows_with_scratch(
             rest
         } else {
             match ed.mode() {
-                Mode::Normal {
-                    prefix: Prefix::CtlX,
-                } if ed.config().echo_prefix() => "C-x-",
-                Mode::Normal {
-                    prefix: Prefix::Meta,
-                } if ed.config().echo_prefix() => "ESC-",
+                Mode::Normal { prefix } if !prefix.is_empty() && ed.config().echo_prefix() => {
+                    prefix_label = prefix.describe();
+                    &prefix_label
+                }
                 _ => ed.message(),
             }
         };
@@ -172,7 +171,7 @@ fn window_cells_into(
     metrics: Metrics,
     marks: &[Option<(usize, usize)>],
     point_col: usize,
-    highlight: &mut HighlightScratch,
+    highlight: &mut TokenSpans,
 ) -> (usize, usize) {
     let text = buf.text();
     let height = area.text_height();

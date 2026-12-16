@@ -42,12 +42,12 @@ const MAX_HOOK_TICKS: usize = 500;
 pub(super) struct LuaContext {
     pub(super) cell: Rc<RefCell<Option<Editor>>>,
     pub(super) depth: Cell<usize>,
-    pub(super) probe: Rc<RecoveryPolicy>,
+    pub(super) probe: RecoveryPolicy,
     hook_ticks: Cell<usize>,
 }
 
 /// The default extended keymap bundled into the binary (§3, §12).
-pub const BUNDLED_KEYMAP: &str = include_str!("keymap.lua");
+const BUNDLED_KEYMAP: &str = include_str!("keymap.lua");
 
 /// All bundled scripts loaded during bootstrap, in evaluation order.
 pub const BUNDLED_SCRIPTS: &[(&str, &str)] = &[
@@ -198,7 +198,7 @@ fn mutate_editor(cell: &RefCell<Option<Editor>>, f: impl FnOnce(Editor) -> Edito
 pub(super) fn with_api<R>(
     lua: &Lua,
     cell: Rc<RefCell<Option<Editor>>>,
-    probe: Rc<RecoveryPolicy>,
+    probe: RecoveryPolicy,
     body: impl FnOnce(&Lua) -> mlua::Result<R>,
 ) -> mlua::Result<R> {
     struct ApiGuard<'a>(&'a Lua);

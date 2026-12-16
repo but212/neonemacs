@@ -66,11 +66,6 @@ impl RecoveryDir {
     pub(super) fn reopen_verified(&self) -> io::Result<Dir> {
         reopen_same_directory(&self.path, self.id)
     }
-
-    /// Opens a snapshot file inside this directory without following symlinks.
-    pub(super) fn open_snapshot(&self, name: &Path) -> io::Result<File> {
-        open_snapshot_in(&self.dir, name)
-    }
 }
 
 pub(super) fn open_recovery_directory(dir: &Path, migrate_legacy: bool) -> io::Result<Dir> {

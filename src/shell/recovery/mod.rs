@@ -40,7 +40,7 @@ mod tests {
             100,
             &RecoverySnapshot {
                 buffer_id: BufferId(1),
-                path: Some("/work/note.txt".to_owned()),
+                path: "/work/note.txt".to_owned(),
                 name: "note.txt".to_owned(),
                 doc: Doc::from_bytes(b"unsaved"),
                 eol: Eol::Lf,
@@ -123,7 +123,7 @@ mod tests {
         let target = "/work/note.txt";
         let mut snap = RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: Some(target.to_owned()),
+            path: target.to_owned(),
             name: "note.txt".to_owned(),
             doc: Doc::from_bytes(b"original"),
             eol: Eol::Lf,
@@ -152,7 +152,7 @@ mod tests {
 
         worker.enqueue_remove(snap.buffer_id, snap.path.clone());
         snap.buffer_id = BufferId(2);
-        let new_name = recovery_file_name(9003, snap.buffer_id, Some(target));
+        let new_name = recovery_file_name(9003, snap.buffer_id, target);
         worker.enqueue_write(snap);
         let old_file = moved.join(original.file_name().unwrap());
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -185,7 +185,7 @@ mod tests {
         let target = "/work/note.txt";
         let mut snap = RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: Some(target.to_owned()),
+            path: target.to_owned(),
             name: "note.txt".to_owned(),
             doc: Doc::from_bytes(b"original"),
             eol: Eol::Lf,

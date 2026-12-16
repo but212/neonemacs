@@ -1,6 +1,6 @@
 //! Terminal screen drawing: redraws only the rows that changed, and prints styled cells.
 
-use super::ShellSession;
+use super::{ShellSession, with_editor};
 use crate::core::render as core_render;
 use crate::shell::render::{Cell, render_windows_with_scratch};
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
@@ -28,9 +28,9 @@ impl ShellSession {
         cols: usize,
         rows: usize,
     ) -> io::Result<()> {
-        let (ed, windows) =
-            core_render::scroll_with_areas(std::mem::take(&mut self.ed), cols, rows);
-        self.ed = ed;
+        let windows = with_editor(&mut self.ed, |ed| {
+            core_render::scroll_with_areas(ed, cols, rows)
+        });
         let cursor_pos = render_windows_with_scratch(
             &self.ed,
             cols,

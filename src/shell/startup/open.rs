@@ -1,7 +1,7 @@
 //! Opens the startup files. Each one is read like `find-file` does (§12).
 
 use super::args::FileArg;
-use crate::core::{Buffer, Editor, Mode, request_open, switch_to};
+use crate::core::{Buffer, Editor, Mode, request_open};
 use crate::shell::{RecoveryPolicy, perform_all};
 
 /// Opens every file in the background. The first one that opens is shown. A `+n` sets its starting line.
@@ -22,8 +22,8 @@ pub fn open_files(
         ed = ed.clear_message();
         ed = if let Some(raw_path) = f.path.to_str() {
             let path = ed.resolve_path(raw_path);
-            let (ed, fx) = request_open(ed, path, f.line, false, Vec::new());
-            perform_all(ed, lua, fx, probe)
+            let (ed, fx) = request_open(ed, path, f.line, false);
+            perform_all(ed, lua, fx.into_iter().collect(), probe)
         } else {
             ed.append_message(format!(
                 "Cannot open {}: path is not valid UTF-8",
@@ -50,7 +50,7 @@ pub fn open_files(
     }
 
     match ed.buffers().iter().nth(first_new).map(Buffer::id) {
-        Some(id) => switch_to(ed, id),
+        Some(id) => ed.switch_to(id),
         None => ed,
     }
 }
@@ -174,7 +174,7 @@ mod tests {
             dead_pid,
             &RecoverySnapshot {
                 buffer_id: BufferId(1),
-                path: Some(resolved.as_str().to_owned()),
+                path: resolved.as_str().to_owned(),
                 name: "a.txt".to_owned(),
                 doc: Doc::from_bytes(b"recovered"),
                 eol: Eol::Lf,
