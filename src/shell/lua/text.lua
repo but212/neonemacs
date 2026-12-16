@@ -13,23 +13,23 @@ end
 -- forward-word: move point forward to end of next word
 command("forward-word", function()
     local p = buffer.point()
-    buffer.set_point(forward_word_end(p))
+    buffer.point(forward_word_end(p))
 end)
 
 -- backward-word: move point backward to start of previous word
 command("backward-word", function()
     local p = buffer.point()
-    buffer.set_point(backward_word_start(p))
+    buffer.point(backward_word_start(p))
 end)
 
 -- beginning-of-buffer: move point to beginning of buffer (M-<)
 command("beginning-of-buffer", function()
-    buffer.set_point(0)
+    buffer.point(0)
 end)
 
 -- end-of-buffer: move point to end of buffer (M->)
 command("end-of-buffer", function()
-    buffer.set_point(buffer.len())
+    buffer.point(buffer.len())
 end)
 
 -- kill-word: kill from point to end of word (M-d)
@@ -53,7 +53,7 @@ end)
 -- kill-line: kill to end of line, or the newline when already at the end (C-k)
 command("kill-line", function()
     local p = buffer.point()
-    local le = buffer.line_end(p)
+    local _, _, le = buffer.line(p)
     local e = (le == p and p < buffer.len()) and (p + 1) or le
     if p < e then
         buffer.kill(p, e)
@@ -61,8 +61,8 @@ command("kill-line", function()
 end)
 
 local function mark_whole_buffer()
-    buffer.set_point(0)
-    buffer.set_mark(buffer.len())
+    buffer.point(0)
+    buffer.mark(buffer.len())
     message("Mark set")
 end
 
@@ -76,6 +76,37 @@ command("exchange-point-and-mark", function()
         return
     end
     local p = buffer.point()
-    buffer.set_mark(p)
-    buffer.set_point(m)
+    buffer.mark(p)
+    buffer.point(m)
+end)
+
+-- view-mode: toggle read-only state on current buffer
+command("view-mode", function()
+    local on = not buffer.view_only()
+    buffer.view_only(on)
+    message(on and "View mode on" or "View mode off")
+end)
+
+-- recenter: put the line holding point on the middle row (C-l)
+command("recenter", function()
+    local half = math.floor(window.height() / 2)
+    local line = buffer.line(buffer.point())
+    window.top(buffer.line_offset(math.max(0, line - half)))
+end)
+
+-- Window management
+command("split-window-below", function()
+    window.split("below")
+end)
+
+command("split-window-right", function()
+    window.split("right")
+end)
+
+command("delete-other-windows", function()
+    window.focus("only")
+end)
+
+command("other-window", function()
+    window.focus("next")
 end)

@@ -12,6 +12,7 @@ mod settings;
 mod syntax;
 #[cfg(test)]
 pub(crate) mod tests;
+mod window;
 
 use crate::core::Editor;
 use crate::shell::{RecoveryPolicy, run_source, with_editor_cell};
@@ -22,6 +23,7 @@ use settings::install_settings_api;
 use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
 use syntax::install_syntax_api;
+use window::install_window_api;
 
 pub(crate) use command::call_lua;
 
@@ -76,7 +78,7 @@ pub fn bootstrap(mut ed: Editor, lua: &Lua, probe: &RecoveryPolicy) -> Editor {
 /// The editor API globals are published when an editor is bound for an invocation.
 ///
 /// Only `string`, `table`, `math`, and `utf8` are loaded next to the base functions; unsafe base
-/// globals (`dofile`, `loadfile`, `load`, `print`, `warn`) are removed and a memory limit is set
+/// globals (`dofile`, `loadfile`, `load`, `print`, `warn`, `collectgarbage`) are removed and a memory limit is set
 /// so Lua code reaches the file system and processes only through the editor API (I-36).
 ///
 /// # Errors
@@ -85,8 +87,9 @@ pub fn new_state() -> mlua::Result<Lua> {
     let libs = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8;
     let lua = Lua::new_with(libs, LuaOptions::default())?;
     lua.set_memory_limit(LUA_MEMORY_LIMIT)?;
+    lua.gc_set_mode(mlua::state::GcMode::Generational(Default::default()));
     let g = lua.globals();
-    for name in ["dofile", "loadfile", "load", "print", "warn"] {
+    for name in ["dofile", "loadfile", "load", "print", "warn", "collectgarbage"] {
         g.set(name, mlua::Value::Nil)?;
     }
     guard_protected_calls(&lua)?;
@@ -97,6 +100,7 @@ pub fn new_state() -> mlua::Result<Lua> {
     install_command_api(&lua, &api)?;
     install_syntax_api(&lua, &api)?;
     install_buffer_api(&lua, &api)?;
+    install_window_api(&lua, &api)?;
     lua.set_named_registry_value(EDITOR_API, api)?;
     Ok(lua)
 }

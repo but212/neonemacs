@@ -3,8 +3,7 @@
 use crate::buffer::BufferId;
 use crate::editor::{Confirm, Editor, LastCommand};
 use crate::width::{column, pos_and_column};
-use crate::window::{Dir, Window};
-use crate::{Doc, Edit, line_at, line_end, line_start};
+use crate::{Doc, Edit, line_end, line_start};
 
 pub fn forward_char(ed: Editor) -> Editor {
     let p = ed.window().point;
@@ -73,17 +72,6 @@ fn vertical(ed: Editor, down: bool) -> Editor {
         ed.set_message(msg)
     };
     ed.set_last(LastCommand::Vertical { col: goal })
-}
-
-/// `recenter` (C-l): puts the line holding point on the middle row. Text and point are unchanged.
-pub fn recenter(ed: Editor) -> Editor {
-    let half = (ed.window().height as usize) / 2;
-    let text = ed.buffer().text();
-    let line = line_at(text, ed.window().point);
-    let top = text
-        .line_to_offset(line.saturating_sub(half))
-        .expect("line < total_lines");
-    ed.with_window(|w| Window { top, ..w })
 }
 
 pub fn set_mark_command(ed: Editor) -> Editor {
@@ -187,17 +175,6 @@ pub fn yank_pop(ed: Editor) -> Editor {
     }
 }
 
-pub fn view_mode(ed: Editor) -> Editor {
-    let on = !ed.buffer().view_only();
-    ed.set_view_only(on)
-        .set_message(if on { "View mode on" } else { "View mode off" })
-}
-
-/// Replaces the selected leaf with a split of two windows that show the same buffer.
-pub fn split(ed: Editor, dir: Dir) -> Editor {
-    ed.with_windows(|wm| wm.split(dir))
-}
-
 /// Kills buffer `id`. A modified buffer asks first.
 #[must_use]
 pub fn kill_buffer(ed: Editor, id: BufferId) -> Editor {
@@ -221,6 +198,7 @@ mod tests {
     use crate::editor::{KillRing, Mode};
     use crate::file::Backing;
     use crate::test_support::{keys, set_mark, text, typ};
+    use crate::window::{Dir, Window};
     use alloc::format;
 
     fn builtin(ed: Editor, name: &str) -> Editor {
@@ -235,7 +213,7 @@ mod tests {
         assert!(applied.is_some());
         let ed = ed.boundary();
         let storage = ed.buffer().undo().groups()[0].edits().as_ptr();
-        let ed = view_mode(ed);
+        let ed = ed.set_view_only(true);
         assert!(ed.buffer().view_only());
         assert_eq!(ed.buffer().undo().groups()[0].edits().as_ptr(), storage);
     }
@@ -295,11 +273,6 @@ mod tests {
         assert_eq!(ed.window().point, 8);
     }
 
-    /// Byte offset of line `i` in `l0\nl1\n...`: three bytes per line below 10, four from 10.
-    fn ls(i: usize) -> usize {
-        if i < 10 { 3 * i } else { 30 + 4 * (i - 10) }
-    }
-
     fn kill_ring_of(ed: Editor, entries: &[Doc]) -> Editor {
         ed.with_kill_ring(|_| {
             entries
@@ -310,37 +283,17 @@ mod tests {
     }
 
     #[test]
-    fn recenter_is_safe_before_first_render() {
+    fn set_window_top_snaps_to_line_start() {
         let text_5: String = (0..5).map(|i| format!("l{i}\n")).collect();
         let ed = typ(Editor::default(), &text_5);
         assert_eq!(ed.window().height, 0);
-        let ed = builtin(ed, "recenter");
-        // With no known height the point's own line becomes the top.
+        let p = ed.window().point;
+        let ed = ed.set_window_top(p);
         let t = ed.buffer().text();
         let line = t
             .offset_to_line(t.floor_boundary(ed.window().point))
             .unwrap();
         assert_eq!(ed.window().top, t.line_to_offset(line).unwrap());
-    }
-
-    #[test]
-    fn recenter_puts_point_line_on_middle_row_and_clamps_to_start() {
-        let text_30: String = (0..30).map(|i| format!("l{i}\n")).collect();
-        let base = typ(Editor::default(), &text_30).with_window(|w| Window { height: 10, ..w });
-        let ed = base.clone().with_window(|w| Window {
-            point: ls(20),
-            top: 0,
-            ..w
-        });
-        let before = ed.buffer().text().total_bytes();
-        let ed = builtin(ed, "recenter");
-        assert_eq!(ed.window().top, ls(15));
-        assert_eq!(ed.window().point, ls(20));
-        assert_eq!(ed.buffer().text().total_bytes(), before);
-
-        let ed = base.with_window(|w| Window { point: 3 * 2, ..w });
-        let ed = builtin(ed, "recenter");
-        assert_eq!(ed.window().top, 0);
     }
 
     #[test]
@@ -454,12 +407,12 @@ mod tests {
     #[test]
     fn windows_keep_independent_points() {
         let ed = typ(Editor::default(), "abcd");
-        let ed = builtin(ed, "split-window-below");
+        let ed = ed.split_window(Dir::Below);
         assert_eq!(ed.windows().leaf_count(), 2);
         let ed = ed.with_window(|w| Window { point: 3, ..w });
-        let ed = builtin(ed, "other-window");
+        let ed = ed.other_window();
         assert_eq!(ed.window().point, 4);
-        let ed = builtin(ed, "delete-other-windows");
+        let ed = ed.delete_other_windows();
         assert_eq!(ed.windows().leaf_count(), 1);
         assert_eq!(ed.window().point, 4);
     }

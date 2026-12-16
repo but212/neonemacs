@@ -310,7 +310,8 @@ mod tests {
     #[test]
     fn default_eol_reaches_scratch_after_text_only_undo() {
         let (ed, _) =
-            loaded(r#"buffer.insert(0, "x"); run("undo"); set("default-eol", "crlf")"#).unwrap();
+            loaded(r#"buffer.replace(0, 0, "x"); run("undo"); set("default-eol", "crlf")"#)
+                .unwrap();
         assert_eq!(ed.buffer().text().total_bytes(), 0);
         assert!(!ed.buffer().modified());
         assert_eq!(ed.buffer().eol(), Eol::Crlf);

@@ -5,7 +5,6 @@
 
 use crate::Doc;
 use crate::buffer::{Buffer, BufferId};
-use crate::commands::basic::split;
 use crate::editor::Editor;
 use crate::effect::{Effect, InitLoad};
 use crate::file::Backing;
@@ -73,7 +72,7 @@ fn fill_named_buffer(ed: Editor, name: &str, text: &str) -> (Editor, BufferId) {
 fn show_output(ed: Editor, text: &str) -> Editor {
     let (mut ed, id) = fill_named_buffer(ed, "*Shell Command Output*", text);
     if ed.windows().leaf_count() == 1 {
-        ed = split(ed, Dir::Below);
+        ed = ed.split_window(Dir::Below);
     }
     let orig = ed.windows().selected();
     let other = if orig + 1 < ed.windows().leaf_count() {
@@ -374,7 +373,7 @@ more"
         assert_eq!(effect, None);
 
         // Multi-line shell output when windows are already split
-        let ed_split = split(ed.clone(), Dir::Below);
+        let ed_split = ed.clone().split_window(Dir::Below);
         assert_eq!(ed_split.windows().leaf_count(), 2);
         let ed_out1 = shell_done(ed_split, Ok("line 1\r\nline 2".into()));
         assert_eq!(ed_out1.windows().leaf_count(), 2);

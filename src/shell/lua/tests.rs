@@ -42,7 +42,7 @@ fn string_reads_release_app_data_before_lua_gc() {
     let ed = Editor::new(config)
         .with_current_buffer(|b| b.with_text(Doc::from_bytes(payload.as_bytes())));
 
-    for read in ["buffer.get_text()", r#"get("shell-file-name")"#] {
+    for read in ["buffer.text()", r#"get("shell-file-name")"#] {
         let lua = new_state().unwrap();
         let attempts = Rc::new(Cell::new(0));
         let rejected = Rc::new(Cell::new(0));
@@ -123,6 +123,7 @@ fn only_the_allowed_libraries_are_reachable() {
         "load",
         "print",
         "warn",
+        "collectgarbage",
         "require",
     ] {
         assert!(
@@ -139,7 +140,7 @@ fn only_the_allowed_libraries_are_reachable() {
         "=t",
         r#"
         assert(("x"):upper() == "X")
-        assert(load == nil and print == nil and warn == nil)
+        assert(load == nil and print == nil and warn == nil and collectgarbage == nil)
         "#,
         &RecoveryPolicy::Disabled,
     );
@@ -613,7 +614,7 @@ fn edit_after_yank_invalidates_yank_pop() {
     let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
 
     // An edit after the yank means the yank is no longer the last command (I-24).
-    let (ed, result) = script(&lua, ed, r#"buffer.insert(0, "  ")"#);
+    let (ed, result) = script(&lua, ed, r#"buffer.replace(0, 0, "  ")"#);
     result.unwrap();
     let before = ed.buffer().text().clone();
 
@@ -692,7 +693,7 @@ fn test_exchange_point_and_mark_lua_command() {
     assert_eq!(ed.message(), "No mark set in this buffer");
 
     // 2. With active mark
-    let (ed, res) = script(&lua, ed, "buffer.set_mark(5)");
+    let (ed, res) = script(&lua, ed, "buffer.mark(5)");
     res.unwrap();
     assert!(ed.buffer().mark_active());
     let (ed, res) = script(&lua, ed, r#"run("exchange-point-and-mark")"#);
@@ -1085,4 +1086,53 @@ fn comment_dwim_ignores_inactive_mark() {
         *ed.buffer().text(),
         Doc::from_bytes(b"let x = 1;\n// let y = 2;")
     );
+}
+
+#[test]
+fn lua_view_mode_recenter_and_window_commands_work() {
+    let (lua, ed) = bootstrapped();
+    let lines: String = (0..30).map(|i| format!("l{i}\n")).collect();
+    let ed = ed
+        .with_current_buffer(|b| b.with_text(Doc::from_bytes(lines.as_bytes())))
+        .with_window(|w| Window {
+            height: 10,
+            point: 0,
+            top: 0,
+            ..w
+        });
+
+    // view-mode toggles read-only and sets message
+    let ed = perform_event(ed, Some(&lua), Event::Run("view-mode".to_owned()));
+    assert!(ed.buffer().view_only());
+    assert_eq!(ed.message(), "View mode on");
+    let ed = perform_event(ed, Some(&lua), Event::Run("view-mode".to_owned()));
+    assert!(!ed.buffer().view_only());
+    assert_eq!(ed.message(), "View mode off");
+
+    // recenter puts point line on middle row and clamps to start
+    let line20 = ed.buffer().text().line_to_offset(20).unwrap();
+    let ed = ed.with_window(|w| Window {
+        point: line20,
+        top: 0,
+        ..w
+    });
+    let ed = perform_event(ed, Some(&lua), Event::Run("recenter".to_owned()));
+    assert_eq!(
+        ed.window().top,
+        ed.buffer().text().line_to_offset(15).unwrap()
+    );
+    assert_eq!(ed.window().point, line20);
+
+    // split-window-below, split-window-right, other-window, delete-other-windows
+    let ed = perform_event(ed, Some(&lua), Event::Run("split-window-below".to_owned()));
+    assert_eq!(ed.windows().leaf_count(), 2);
+    let ed = perform_event(ed, Some(&lua), Event::Run("split-window-right".to_owned()));
+    assert_eq!(ed.windows().leaf_count(), 3);
+    let ed = perform_event(ed, Some(&lua), Event::Run("other-window".to_owned()));
+    let ed = perform_event(
+        ed,
+        Some(&lua),
+        Event::Run("delete-other-windows".to_owned()),
+    );
+    assert_eq!(ed.windows().leaf_count(), 1);
 }

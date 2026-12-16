@@ -41,7 +41,7 @@ pub use persistence::request_open;
 pub use undo::Edit;
 pub(crate) use weave_tree::CHUNK_CAP;
 pub use weave_tree::{DocError, MAX_SLICE_BYTES, Unit};
-pub use window::Window;
+pub use window::{Dir, Window};
 
 pub type Doc = weave_tree::WeaveTree;
 pub type DocBuilder = weave_tree::WeaveTreeBuilder;

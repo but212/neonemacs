@@ -1,7 +1,7 @@
 //! Minibuffer prompt key handling, M-x completions, and command submission (§4, §12).
 
 use super::{command, run_named_effect};
-use crate::buffer::{Buffer, SCRATCH_NAME};
+use crate::buffer::Buffer;
 use crate::commands::BUILTINS;
 use crate::commands::basic::kill_buffer;
 use crate::commands::file::{find_file, write_file};
@@ -9,9 +9,8 @@ use crate::commands::search::start_query_replace;
 use crate::commands::shell_output::run_shell;
 use crate::editor::{CANCEL_MESSAGE, Editor, Mode, Prompt, Purpose};
 use crate::effect::Effect;
-use crate::file::Backing;
+use crate::goto_line_offset;
 use crate::keymap::{Code, Key};
-use crate::{Doc, goto_line_offset};
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
@@ -144,7 +143,7 @@ fn submit(ed: Editor, p: Prompt) -> (Editor, Option<Effect>) {
         Purpose::ExecuteCommand => run_named_effect(ed, &input),
         Purpose::FindFile => find_file(ed, &input),
         Purpose::WriteFile => write_file(ed, &input),
-        Purpose::SwitchBuffer => (switch_to_named(ed, &input), None),
+        Purpose::SwitchBuffer => (ed.switch_to_named(&input), None),
         Purpose::KillBuffer => (kill_named(ed, &input), None),
         Purpose::GotoLine => (goto_line(ed, &input), None),
         Purpose::ShellCommand => {
@@ -166,23 +165,6 @@ fn submit(ed: Editor, p: Prompt) -> (Editor, Option<Effect>) {
             let (ed, ()) = command(ed, |ed| (start_query_replace(ed, &from, &input, kind), ()));
             (ed, None)
         }
-    }
-}
-
-fn switch_to_named(ed: Editor, name: &str) -> Editor {
-    if name.is_empty() {
-        return ed;
-    }
-    let found = ed.buffers().find_named(name).map(Buffer::id);
-    if let Some(id) = found {
-        ed.switch_to(id)
-    } else {
-        let (ed, id) = if name == SCRATCH_NAME {
-            ed.add_scratch()
-        } else {
-            ed.add_buffer(name, Doc::default(), Backing::None)
-        };
-        ed.switch_to(id)
     }
 }
 
@@ -211,6 +193,7 @@ mod tests {
     use super::*;
     use crate::test_support::{keys, typ};
     use crate::width::Metrics;
+    use crate::{Backing, Doc};
 
     #[test]
     fn mx_completes_and_cancels_on_ctrl_g_and_esc() {
@@ -348,9 +331,9 @@ mod tests {
     #[test]
     fn switching_to_a_missing_scratch_makes_the_protected_one() {
         let (ed, id) = Editor::default().add_buffer("other", Doc::default(), Backing::None);
-        let ed = switch_to_named(ed, "other");
+        let ed = ed.switch_to_named("other");
         let ed = kill_named(ed, "*scratch*");
-        let ed = switch_to_named(ed, "*scratch*");
+        let ed = ed.switch_to_named("*scratch*");
         let found = ed.buffers().find_by_name("*scratch*").unwrap();
         assert!(found.backing().is_scratch());
         assert_ne!(found.id(), id);
@@ -368,7 +351,7 @@ mod tests {
                 disk: DiskState::Unknown,
             },
         );
-        let ed = switch_to_named(ed, "*init-log*");
+        let ed = ed.switch_to_named("*init-log*");
         assert_eq!(ed.window().buffer, file);
 
         let (ed, log) = ed.add_buffer("*init-log*", Doc::default(), Backing::None);
@@ -382,7 +365,7 @@ mod tests {
         assert_eq!((p.before.as_str(), p.after.as_str()), ("*init", "-log*"));
         assert_eq!(note.as_deref(), Some("*init-log*  *init-log*"));
 
-        let ed = switch_to_named(ed, "*init-log*");
+        let ed = ed.switch_to_named("*init-log*");
         assert_eq!(ed.window().buffer, log);
 
         let ed = kill_named(ed, "*init-log*");

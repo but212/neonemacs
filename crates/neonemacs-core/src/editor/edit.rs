@@ -107,6 +107,22 @@ impl Editor {
         ed.set_last(LastCommand::Kill)
     }
 
+    /// Copies `start..end` to the kill ring without deleting text (I-18).
+    #[must_use]
+    pub fn copy_range(self, start: usize, end: usize) -> Self {
+        let text = self.buffer().text();
+        let start = text.floor_boundary(start);
+        let end = text.ceil_boundary(end);
+        if start >= end {
+            return self;
+        }
+        let Ok(copied) = text.slice(start..end) else {
+            return self;
+        };
+        let max = self.config().kill_ring_max();
+        self.with_kill_ring(|kr| kr.push(copied, max))
+    }
+
     /// Inserts `bytes` at `pos` and moves point after them.
     #[must_use]
     pub fn insert_at(self, pos: usize, bytes: &[u8]) -> Self {

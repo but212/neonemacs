@@ -248,25 +248,21 @@ fn massive_kill_pop_and_undo_reversibility() {
 
 #[test]
 fn view_mode_toggle_and_protection() {
-    let view_mode = find("view-mode").unwrap();
-
-    let ed = typ(Editor::default(), "immutable text");
+    let mut ed = typ(Editor::default(), "immutable text");
     assert!(!ed.buffer().view_only());
 
-    // Toggle view-mode ON
-    let (mut ed, _) = view_mode(ed);
+    // Toggle view-only ON
+    ed = ed.set_view_only(true);
     assert!(ed.buffer().view_only());
-    assert_eq!(ed.message(), "View mode on");
 
-    // Attempting edits while view-mode is on must be blocked
+    // Attempting edits while view-only is on must be blocked
     ed = typ(ed, "a");
     assert_eq!(text(&ed), "immutable text");
     assert_eq!(ed.message(), "Buffer is read-only");
 
-    // Toggle view-mode OFF
-    let (mut ed, _) = view_mode(ed);
+    // Toggle view-only OFF
+    ed = ed.set_view_only(false);
     assert!(!ed.buffer().view_only());
-    assert_eq!(ed.message(), "View mode off");
 
     // Now edits should succeed
     ed = typ(ed, "!");
@@ -307,12 +303,10 @@ fn buffer_prompt_hostile_names_and_lifecycle() {
 
 #[test]
 fn split_window_right_and_motion_boundaries() {
-    let split_window_right = find("split-window-right").unwrap();
-
     let mut ed = typ(Editor::default(), "single line");
 
-    // split_window_right
-    let (ed_split, _) = split_window_right(ed);
+    // split_window(Dir::Right)
+    let ed_split = ed.split_window(crate::Dir::Right);
     assert_eq!(ed_split.windows().leaf_count(), 2);
 
     // motion boundary messages
@@ -365,14 +359,7 @@ fn hostile_fuzz_sequence_no_panic() {
         Step::Keys("C-x C-s"),
         Step::MxCancel("switch-to-buffer"),
         Step::MxCancel("kill-buffer"),
-        Step::Mx("split-window-below"),
-        Step::Mx("split-window-right"),
-        Step::Mx("other-window"),
-        Step::Mx("delete-other-windows"),
-        Step::Mx("recenter"),
         Step::Mx("toggle-eol"),
-        Step::Mx("view-mode"),
-        Step::Mx("view-mode"),
     ];
 
     // Execute arbitrary hostile interleavings

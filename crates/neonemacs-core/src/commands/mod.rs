@@ -12,11 +12,10 @@ pub use text::word_range;
 
 use crate::editor::{Direction, Editor, MatchKind, Purpose};
 use crate::effect::Effect;
-use crate::window::{Dir, WindowManager};
 use basic::{
     backward_char, delete_backward_char, delete_char, forward_char, kill_region, kill_ring_save,
-    move_beginning_of_line, move_end_of_line, next_line, previous_line, recenter, set_mark_command,
-    split, view_mode, yank, yank_pop,
+    move_beginning_of_line, move_end_of_line, next_line, previous_line, set_mark_command, yank,
+    yank_pop,
 };
 use file::{revert_buffer, save_buffer, save_buffers_kill_emacs, toggle_eol};
 use search::start_isearch;
@@ -42,10 +41,6 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("comment-dwim", state_only!(comment_dwim_cmd)),
     ("delete-backward-char", state_only!(delete_backward_char)),
     ("delete-char", state_only!(delete_char)),
-    (
-        "delete-other-windows",
-        state_only!(|ed| ed.with_windows(WindowManager::delete_other_windows)),
-    ),
     ("downcase-word", state_only!(downcase_word)),
     (
         "execute-extended-command",
@@ -89,10 +84,6 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
     ),
     ("move-end-of-line", state_only!(move_end_of_line)),
     ("next-line", state_only!(next_line)),
-    (
-        "other-window",
-        state_only!(|ed| ed.with_windows(WindowManager::next_window)),
-    ),
     ("previous-line", state_only!(previous_line)),
     (
         "query-replace",
@@ -112,7 +103,6 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
             },
         )),
     ),
-    ("recenter", state_only!(recenter)),
     ("redo", state_only!(Editor::redo_command)),
     ("reload-init", |ed| (ed, Some(Effect::ReloadInit))),
     ("revert-buffer", revert_buffer),
@@ -127,21 +117,12 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
         state_only!(|ed| ed.open_prompt("Shell command: ", Purpose::ShellCommand)),
     ),
     (
-        "split-window-below",
-        state_only!(|ed| split(ed, Dir::Below)),
-    ),
-    (
-        "split-window-right",
-        state_only!(|ed| split(ed, Dir::Right)),
-    ),
-    (
         "switch-to-buffer",
         state_only!(|ed| ed.open_prompt("Switch to buffer: ", Purpose::SwitchBuffer)),
     ),
     ("toggle-eol", state_only!(toggle_eol)),
     ("undo", state_only!(Editor::undo_command)),
     ("upcase-word", state_only!(upcase_word)),
-    ("view-mode", state_only!(view_mode)),
     (
         "write-file",
         state_only!(|ed| ed.open_prompt("Write file: ", Purpose::WriteFile)),

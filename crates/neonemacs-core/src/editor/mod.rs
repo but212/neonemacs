@@ -322,6 +322,31 @@ impl Editor {
         self
     }
 
+    /// Splits the selected window along `dir`, keeping both panes on the same buffer (I-13).
+    #[must_use]
+    pub fn split_window(self, dir: crate::window::Dir) -> Self {
+        self.with_windows(|wm| wm.split(dir))
+    }
+
+    /// Moves focus to the next window in layout order (I-13).
+    #[must_use]
+    pub fn other_window(self) -> Self {
+        self.with_windows(WindowManager::next_window)
+    }
+
+    /// Collapses the layout to a single leaf showing the selected window (I-13).
+    #[must_use]
+    pub fn delete_other_windows(self) -> Self {
+        self.with_windows(WindowManager::delete_other_windows)
+    }
+
+    /// Sets the selected window's scroll top, snapped to the start of the line holding `pos` (I-01).
+    #[must_use]
+    pub fn set_window_top(self, pos: usize) -> Self {
+        let top = crate::line_start(self.buffer().text(), pos);
+        self.with_window(|w| Window { top, ..w })
+    }
+
     #[must_use]
     pub const fn config(&self) -> &Config {
         &self.settings.config
@@ -494,6 +519,25 @@ impl Editor {
     pub fn switch_to(self, id: BufferId) -> Self {
         let index = self.windows().selected();
         self.show_buffer_in_window(index, id)
+    }
+
+    /// Switches to the buffer named `name`, creating an unbacked buffer (or `*scratch*`) if absent (I-06, I-26).
+    #[must_use]
+    pub fn switch_to_named(self, name: &str) -> Self {
+        if name.is_empty() {
+            return self;
+        }
+        let found = self.buffers().find_named(name).map(Buffer::id);
+        if let Some(id) = found {
+            self.switch_to(id)
+        } else {
+            let (ed, id) = if name == crate::buffer::SCRATCH_NAME {
+                self.add_scratch()
+            } else {
+                self.add_buffer(name, Doc::default(), Backing::None)
+            };
+            ed.switch_to(id)
+        }
     }
 
     /// Replaces the selected window with `f` applied to it (I-13).
@@ -758,7 +802,8 @@ impl Editor {
         self
     }
 
-    pub(crate) fn set_view_only(mut self, view_only: bool) -> Self {
+    #[must_use]
+    pub fn set_view_only(mut self, view_only: bool) -> Self {
         let id = self.window().buffer;
         self.buffers = self
             .buffers
