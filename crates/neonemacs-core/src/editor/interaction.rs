@@ -1,5 +1,5 @@
 //! Interaction group: what the user is doing now. The mode, the last two command kinds,
-//! the echo-area message, and the quit flag. Fields are visible only to `editor` (I-32).
+//! the echo-area message, and the quit flag. Fields are visible only to `editor` (I-21).
 //! `mode` may hold a `BufferId` as a value, but this group never dereferences it.
 
 use crate::buffer::BufferId;
@@ -12,20 +12,12 @@ use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
 
-/// Kind of a command, for commands that chain (§6, §7, I-09).
+/// Kind of a command, for commands that chain (§6, §7, I-07).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastCommand {
     Other,
     Insert {
         count: usize,
-    },
-    Undo {
-        next: usize,
-        redo_count: usize,
-    },
-    Redo {
-        next: usize,
-        remaining: usize,
     },
     Kill,
     /// Goal display column for consecutive next-line and previous-line.
@@ -126,15 +118,15 @@ pub enum MatchKind {
     Regex,
 }
 
-/// A yes-or-no question that must be answered before the command continues (I-04).
+/// A yes-or-no question that must be answered before the command continues (I-03).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirm {
-    /// Overwrite an external change to this buffer's checked file (I-04).
+    /// Overwrite an external change to this buffer's checked file (I-03).
     SaveExternal {
         id: BufferId,
         path: FilePath,
     },
-    /// `write-file` to `path`, where a file already exists (I-04).
+    /// `write-file` to `path`, where a file already exists (I-03).
     OverwriteFile {
         id: BufferId,
         path: FilePath,
@@ -227,7 +219,7 @@ impl Mode {
     #[must_use]
     pub const fn normal() -> Self {
         Self::Normal {
-            prefix: Prefix::None,
+            prefix: Prefix::none(),
         }
     }
 }

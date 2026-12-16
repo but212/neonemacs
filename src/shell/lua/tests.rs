@@ -1,5 +1,5 @@
 pub(super) fn script(lua: &mlua::Lua, ed: Editor, src: &str) -> (Editor, mlua::Result<()>) {
-    run_source(ed, lua, "=test", src)
+    shell_run_source(ed, lua, "=test", src, &RecoveryPolicy::Disabled)
 }
 
 pub(crate) fn bootstrapped() -> (mlua::Lua, Editor) {
@@ -17,15 +17,10 @@ use mlua::Table;
 use crate::core::effect::Event;
 use crate::core::{
     Backing, Buffer, Config, Doc, DocBuilder, Setting, Value, Window, doc_range_bytes, step,
-    switch_to,
 };
 use crate::shell::{perform_all, run_source as shell_run_source};
 
 use super::*;
-
-fn run_source(ed: Editor, lua: &mlua::Lua, name: &str, src: &str) -> (Editor, mlua::Result<()>) {
-    shell_run_source(ed, lua, name, src, &RecoveryPolicy::Disabled)
-}
 
 #[test]
 fn mutate_editor_preserves_cell_on_error() {
@@ -114,7 +109,7 @@ fn config_path_follows_xdg_then_home() {
 
 #[test]
 fn only_the_allowed_libraries_are_reachable() {
-    // I-57
+    // I-36
     let lua = new_state().unwrap();
     let g = lua.globals();
     for name in [
@@ -138,7 +133,7 @@ fn only_the_allowed_libraries_are_reachable() {
     for name in ["string", "table", "math", "utf8"] {
         assert!(g.get::<Table>(name).is_ok(), "{name} must be available");
     }
-    let (_, res) = run_source(
+    let (_, res) = shell_run_source(
         Editor::new(Config::default()),
         &lua,
         "=t",
@@ -146,19 +141,32 @@ fn only_the_allowed_libraries_are_reachable() {
         assert(("x"):upper() == "X")
         assert(load == nil and print == nil and warn == nil)
         "#,
+        &RecoveryPolicy::Disabled,
     );
     assert!(res.is_ok());
 }
 
 #[test]
 fn an_error_names_its_chunk_and_line() {
-    // I-55
+    // I-35
     let lua = new_state().unwrap();
     let ed = Editor::new(Config::default());
-    let (_, res) = run_source(ed, &lua, "=init.lua", "local x = 1\nerror('boom')");
+    let (_, res) = shell_run_source(
+        ed,
+        &lua,
+        "=init.lua",
+        "local x = 1\nerror('boom')",
+        &RecoveryPolicy::Disabled,
+    );
     let text = res.unwrap_err().to_string();
     assert!(text.contains("init.lua:2:"), "{text}");
-    let (_, res) = run_source(Editor::new(Config::default()), &lua, "=init.lua", "x = = 1");
+    let (_, res) = shell_run_source(
+        Editor::new(Config::default()),
+        &lua,
+        "=init.lua",
+        "x = = 1",
+        &RecoveryPolicy::Disabled,
+    );
     let text = res.unwrap_err().to_string();
     assert!(text.contains("init.lua:1:"), "{text}");
 }
@@ -538,7 +546,7 @@ fn comment_dwim_preserves_remapped_mark_across_lines() {
         Doc::from_bytes(b"aaa\nbbb\nccc\n"),
         Backing::None,
     );
-    let ed = switch_to(ed, id);
+    let ed = ed.switch_to(id);
     // Point at 0, mark at 8 (start of "ccc\n")
     let ed = ed
         .move_point(0)
@@ -604,7 +612,7 @@ fn edit_after_yank_invalidates_yank_pop() {
     let (ed, fx) = step(ed, Event::Run("yank".to_owned()));
     let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
 
-    // An edit after the yank means the yank is no longer the last command (I-38).
+    // An edit after the yank means the yank is no longer the last command (I-24).
     let (ed, result) = script(&lua, ed, r#"buffer.insert(0, "  ")"#);
     result.unwrap();
     let before = ed.buffer().text().clone();
@@ -624,7 +632,7 @@ fn test_kill_line_lua_command() {
         &RecoveryPolicy::Disabled,
     );
 
-    // 1. Mid-line kill and consecutive kills merge (I-09)
+    // 1. Mid-line kill and consecutive kills merge (I-07)
     let (ed, id) = ed.add_buffer("test.txt", Doc::from_bytes(b"one\ntwo"), Backing::None);
     let ed = ed.with_window(|w| Window {
         buffer: id,
@@ -644,10 +652,10 @@ fn test_kill_line_lua_command() {
     assert_eq!(*ed.buffer().text(), Doc::from_bytes(b"two"));
     assert_eq!(ed.window().point, 0);
 
-    // Consecutive kills must append into a single kill ring entry (I-09)
+    // Consecutive kills must append into a single kill ring entry (I-07)
     assert_eq!(ed.kill_ring().entries(), &[Doc::from_bytes(b"one\n")]);
 
-    // 2. View-only protection (I-06)
+    // 2. View-only protection (I-05)
     let ed = ed.with_current_buffer(|b| b.set_view_only(true));
     let (ed, res) = script(&lua, ed, r#"run("kill-line")"#);
     res.unwrap();
@@ -693,7 +701,7 @@ fn test_exchange_point_and_mark_lua_command() {
     assert_eq!(ed.buffer().mark(), Some(0));
     assert!(ed.buffer().mark_active());
 
-    // 3. Inactive mark retention and reactivation (I-47)
+    // 3. Inactive mark retention and reactivation (I-28)
     let ed = ed.with_current_buffer(Buffer::deactivate_mark);
     assert!(!ed.buffer().mark_active());
     assert_eq!(ed.buffer().mark(), Some(0));
@@ -713,7 +721,13 @@ fn infinite_loop_errors_cleanly_and_leaves_lua_usable() {
         &RecoveryPolicy::Disabled,
     );
 
-    let (ed, res) = run_source(ed, &lua, "=init.lua", "while true do end");
+    let (ed, res) = shell_run_source(
+        ed,
+        &lua,
+        "=init.lua",
+        "while true do end",
+        &RecoveryPolicy::Disabled,
+    );
     let err = res.expect_err("infinite loop must hit instruction limit");
     assert!(
         err.to_string().contains("instruction limit"),
@@ -811,11 +825,12 @@ fn memory_bomb_hits_memory_limit_cleanly() {
     let lua = new_state().unwrap();
     let ed = Editor::new(Config::default());
 
-    let (ed, res) = run_source(
+    let (ed, res) = shell_run_source(
         ed,
         &lua,
         "=init.lua",
         r#"local t = {}; while true do t[#t + 1] = string.rep("x", 65536) end"#,
+        &RecoveryPolicy::Disabled,
     );
     assert!(res.is_err(), "memory bomb must hit memory limit");
 
@@ -833,7 +848,7 @@ fn overwriting_neonemacs_commands_global_does_not_break_dispatch() {
         &RecoveryPolicy::Disabled,
     );
 
-    let (ed, res) = run_source(
+    let (ed, res) = shell_run_source(
         ed,
         &lua,
         "=init.lua",
@@ -841,6 +856,7 @@ fn overwriting_neonemacs_commands_global_does_not_break_dispatch() {
         neonemacs_commands = nil
         command("greet", function() message("hi from registry") end)
         "#,
+        &RecoveryPolicy::Disabled,
     );
     res.unwrap();
     assert!(lua.globals().get::<mlua::Value>(COMMANDS).unwrap().is_nil());
@@ -859,7 +875,7 @@ fn cached_api_functions_survive_across_init_and_command_dispatch() {
         &RecoveryPolicy::Disabled,
     );
 
-    let (ed, res) = run_source(
+    let (ed, res) = shell_run_source(
         ed,
         &lua,
         "=init.lua",
@@ -868,6 +884,7 @@ fn cached_api_functions_survive_across_init_and_command_dispatch() {
         local msg = message
         command("len", function() msg(tostring(buf.len())) end)
         "#,
+        &RecoveryPolicy::Disabled,
     );
     res.unwrap();
 
@@ -886,7 +903,13 @@ fn bundled_commands_recover_from_shadowed_api_globals() {
         &RecoveryPolicy::Disabled,
     )
     .with_current_buffer(|b| b.with_text(Doc::from_bytes(b"hello")));
-    let (ed, res) = run_source(ed, &lua, "=init.lua", "buffer.point = nil; buffer = nil");
+    let (ed, res) = shell_run_source(
+        ed,
+        &lua,
+        "=init.lua",
+        "buffer.point = nil; buffer = nil",
+        &RecoveryPolicy::Disabled,
+    );
     res.unwrap();
 
     let (ed, fx) = step(ed, Event::Run("forward-word".to_owned()));
@@ -920,7 +943,9 @@ fn comment_dwim_handles_a_region_larger_than_the_lua_instruction_budget() {
     let blank_lines = "\n".repeat(150_000);
     let original = Doc::from_bytes(format!("first{blank_lines}last\n").as_bytes());
     let (ed, id) = ed.add_buffer("large.rs", original.clone(), Backing::None);
-    let ed = switch_to(ed, id).with_current_buffer(|b| b.set_mark(Some(original.total_bytes())));
+    let ed = ed
+        .switch_to(id)
+        .with_current_buffer(|b| b.set_mark(Some(original.total_bytes())));
     let (ed, fx) = step(ed, Event::Run("comment-dwim".to_owned()));
     let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
     assert_eq!(ed.message(), "");

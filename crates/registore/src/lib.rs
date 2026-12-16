@@ -1,10 +1,12 @@
-//! Single-pass, buffered file persistence with atomic replacement.
+//! Single-pass, buffered file persistence with atomic replacement and bounded chunked reads.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod destination;
+mod read;
 mod stage;
 
 pub use destination::{DestinationMatch, DestinationUncertainty, SaveDestination, persist_checked};
+pub use read::read_chunks;
 pub use stage::persist;
 
 use cap_fs_ext::MetadataExt;

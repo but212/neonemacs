@@ -1,4 +1,4 @@
-//! Keys, their normalization from the terminal (I-12), the key-string parser,
+//! Keys, their normalization from the terminal (I-09), the key-string parser,
 //! and the survival-set bindings (§3).
 
 use alloc::borrow::ToOwned;
@@ -122,101 +122,119 @@ pub fn parse_single_char(s: &str) -> Option<char> {
     }
 }
 
-/// A single key or a key following `C-x`, not necessarily bindable (I-12).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum KeySeq {
-    Single(Key),
-    CtlX(Key),
-}
+/// A non-empty sequence of keys (free semigroup/monoid element over `Key`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeySeq(Vec<Key>);
 
 impl KeySeq {
     #[must_use]
-    pub fn describe(self) -> String {
-        match self {
-            Self::Single(key) => key.describe(),
-            Self::CtlX(key) => format!("C-x {}", key.describe()),
+    pub fn single(key: Key) -> Self {
+        Self(alloc::vec![key])
+    }
+
+    #[must_use]
+    pub fn from_keys(keys: Vec<Key>) -> Option<Self> {
+        if keys.is_empty() {
+            None
+        } else {
+            Some(Self(keys))
         }
+    }
+
+    #[must_use]
+    pub fn keys(&self) -> &[Key] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut out = String::new();
+        for (i, key) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str(&key.describe());
+        }
+        out
     }
 }
 
-/// Key prefix waiting for its second key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Prefix {
-    None,
-    CtlX,
-    Meta,
-}
+/// Key prefix waiting for its next key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Prefix(PrefixRepr);
 
-pub(crate) enum ReservedKey {
-    Cancel,
-    Prefix(Prefix),
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum PrefixRepr {
+    #[default]
+    None,
+    Meta,
+    Keys(KeySeq),
 }
 
 impl Prefix {
-    pub(crate) fn lookup_key(self, key: Key) -> Result<KeySeq, ReservedKey> {
-        if key == Key::ctrl('g') {
-            return Err(ReservedKey::Cancel);
-        }
-        match self {
-            Self::None if key == Key::ctrl('x') => Err(ReservedKey::Prefix(Self::CtlX)),
-            Self::None if key == Key::plain(Code::Esc) => Err(ReservedKey::Prefix(Self::Meta)),
-            _ => Ok(self.sequence(key)),
+    #[must_use]
+    pub const fn none() -> Self {
+        Self(PrefixRepr::None)
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        matches!(self.0, PrefixRepr::None)
+    }
+
+    #[must_use]
+    pub const fn from_seq(keys: KeySeq) -> Self {
+        Self(PrefixRepr::Keys(keys))
+    }
+
+    #[must_use]
+    pub fn with_keys(keys: Vec<Key>) -> Self {
+        KeySeq::from_keys(keys).map_or(Self(PrefixRepr::None), Self::from_seq)
+    }
+
+    #[must_use]
+    pub const fn with_meta() -> Self {
+        Self(PrefixRepr::Meta)
+    }
+
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match &self.0 {
+            PrefixRepr::None => String::new(),
+            PrefixRepr::Meta => "ESC-".to_owned(),
+            PrefixRepr::Keys(keys) => {
+                let mut out = keys.describe();
+                out.push('-');
+                out
+            }
         }
     }
 
     /// Forms a lookup key without interpreting a rewritten alias as a fresh key event.
-    pub(crate) const fn sequence(self, key: Key) -> KeySeq {
-        match self {
-            Self::None => KeySeq::Single(key),
-            Self::CtlX => KeySeq::CtlX(key),
-            Self::Meta => KeySeq::Single(key.with_meta()),
+    pub(crate) fn sequence(&self, key: Key) -> KeySeq {
+        match &self.0 {
+            PrefixRepr::None => KeySeq::single(key),
+            PrefixRepr::Meta => KeySeq::single(key.with_meta()),
+            PrefixRepr::Keys(keys) => {
+                let mut next = Vec::with_capacity(keys.keys().len() + 1);
+                next.extend_from_slice(keys.keys());
+                next.push(key);
+                KeySeq(next)
+            }
         }
     }
 }
 
-/// A key sequence that normal-mode dispatch does not reserve for cancellation or a prefix (I-12).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BindableKeySeq(KeySeq);
-
-impl TryFrom<KeySeq> for BindableKeySeq {
-    type Error = String;
-
-    fn try_from(seq: KeySeq) -> Result<Self, Self::Error> {
-        let (prefix, key) = match seq {
-            KeySeq::Single(key) => (Prefix::None, key),
-            KeySeq::CtlX(key) => (Prefix::CtlX, key),
-        };
-        prefix
-            .lookup_key(key)
-            .map(Self)
-            .map_err(|_| format!("reserved key sequence: '{}'", seq.describe()))
-    }
-}
-
-/// Parses a single key or C-x two-key sequence (I-12), including reserved sequences.
+/// Parses any non-empty whitespace-separated key sequence.
 ///
 /// # Errors
-/// Returns an error message if `s` is empty, contains unrecognized keys, or is an unsupported sequence.
+/// Returns an error message if `s` is empty or contains unrecognized keys.
 pub fn parse_key_seq(s: &str) -> Result<KeySeq, String> {
-    let mut keys = s.split_whitespace().map(parse_key);
-    let Some(first) = keys.next().transpose()? else {
-        return Err("empty key sequence".to_owned());
-    };
-    let Some(second) = keys.next().transpose()? else {
-        return Ok(KeySeq::Single(first));
-    };
-    let extra = keys.next().transpose()?.is_some();
-    // Preserve token errors even in a sequence that has too many keys.
-    for key in keys {
-        key?;
+    let mut out = Vec::new();
+    for tok in s.split_whitespace() {
+        out.push(parse_key(tok)?);
     }
-    if first == Key::ctrl('x') && !extra {
-        Ok(KeySeq::CtlX(second))
-    } else {
-        Err(format!(
-            "unsupported key binding: '{s}' (only single keys or C-x prefix supported)"
-        ))
-    }
+    KeySeq::from_keys(out).ok_or_else(|| "empty key sequence".to_owned())
 }
 
 /// Parses a single key token such as `"C-x"`, `"M-x"`, `"C-SPC"`, or `"left"`.
@@ -275,7 +293,7 @@ const fn make_key(c: char, ctrl: bool, meta: bool) -> Key {
     if meta { base.with_meta() } else { base }
 }
 
-/// One ASCII graphic character (`!`..=`~`): what a key alias stands for (I-48).
+/// One ASCII graphic character (`!`..=`~`): what a key alias stands for (I-29).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AliasTarget(char);
 
@@ -299,7 +317,7 @@ impl AliasTarget {
     }
 }
 
-/// Characters typed in another layout that stand for an ASCII key. Empty by default (I-48).
+/// Characters typed in another layout that stand for an ASCII key. Empty by default (I-29).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct KeyAliases(BTreeMap<char, AliasTarget>);
 
@@ -344,17 +362,17 @@ pub struct Keymap {
 
 impl Keymap {
     #[must_use]
-    pub fn bind(mut self, keys: BindableKeySeq, name: &str) -> Self {
-        self.bindings.insert(keys.0, name.to_owned());
+    pub fn bind(mut self, keys: KeySeq, name: &str) -> Self {
+        self.bindings.insert(keys, name.to_owned());
         self
     }
 
     /// Binds `keys` parsed from string notation to command `name`.
     ///
     /// # Errors
-    /// Returns an error message if the notation cannot be parsed or the sequence is reserved.
+    /// Returns an error message if the notation cannot be parsed.
     pub fn bind_str(self, keys: &str, name: &str) -> Result<Self, String> {
-        Ok(self.bind(parse_key_seq(keys)?.try_into()?, name))
+        Ok(self.bind(parse_key_seq(keys)?, name))
     }
 
     #[must_use]
@@ -378,6 +396,15 @@ impl Keymap {
 
     pub fn lookup(&self, keys: &KeySeq) -> Option<&str> {
         self.bindings.get(keys).map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn has_prefix(&self, prefix: &[Key]) -> bool {
+        !prefix.is_empty()
+            && self
+                .bindings
+                .keys()
+                .any(|seq| seq.keys().len() > prefix.len() && seq.keys().starts_with(prefix))
     }
 
     /// The survival set (§3), plus `M-x` (§4).
@@ -449,18 +476,32 @@ mod tests {
         assert!(parse_key("C-left").is_err());
         assert!(parse_key("nope").is_err());
         assert!(parse_key_seq("").is_err());
-        assert!(parse_key_seq("a b").is_err());
-        assert!(parse_key_seq("C-x C-f C-s").is_err());
+        assert_eq!(
+            parse_key_seq("a b").unwrap(),
+            KeySeq::from_keys(alloc::vec![
+                Key::plain(Code::Char('a')),
+                Key::plain(Code::Char('b'))
+            ])
+            .unwrap()
+        );
+        assert_eq!(
+            parse_key_seq("C-c a b").unwrap(),
+            KeySeq::from_keys(alloc::vec![
+                Key::ctrl('c'),
+                Key::plain(Code::Char('a')),
+                Key::plain(Code::Char('b'))
+            ])
+            .unwrap()
+        );
+        assert!(parse_key_seq("C-x C-f C-s").is_ok());
     }
 
     #[test]
-    fn reserved_keys_parse_but_cannot_be_bound() {
-        for notation in ["C-g", "ESC", "C-x", "C-x C-g"] {
-            assert!(parse_key_seq(notation).is_ok());
-            assert!(
-                Keymap::default().bind_str(notation, "undo").is_err(),
-                "{notation}"
-            );
+    fn previously_reserved_keys_can_be_bound() {
+        for notation in ["C-g", "ESC", "C-x", "C-x C-g", "C-c a b"] {
+            let seq = parse_key_seq(notation).unwrap();
+            let map = Keymap::default().bind_str(notation, "undo").unwrap();
+            assert_eq!(map.lookup(&seq), Some("undo"), "{notation}");
         }
         for notation in ["C-x ESC", "C-x C-x", "C-M-g", "M-ESC"] {
             let seq = parse_key_seq(notation).unwrap();

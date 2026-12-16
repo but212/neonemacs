@@ -1,7 +1,7 @@
 //! Editor state.
 //!
 //! `apply` is the single edit point: it enforces the read-only
-//! flag (I-06), records undo (§7), and moves every anchor to a boundary (I-01).
+//! flag (I-05), records undo (§7), and moves every anchor to a boundary (I-01).
 //! Every transition takes the editor by value and returns the new one.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -16,17 +16,17 @@ mod kill_ring;
 use crate::Doc;
 use crate::buffer::{Buffer, BufferId, BufferPool, BufferRevision};
 use crate::config::Config;
-use crate::effect::{Effect, Effects, RecoveredFile, WriteRequest};
+use crate::effect::{Effect, RecoveredFile, WriteRequest};
 use crate::eol::Eol;
 use crate::file::{Backing, DiskCheckpoint, DiskState, FilePath};
 use crate::keymap::{KeyAliases, Keymap};
-use crate::syntax::{SyntaxDef, SyntaxRegistry};
 use crate::window::{Window, WindowManager};
 pub use interaction::{
     Confirm, Direction, Isearch, LastCommand, MatchKind, Mode, Prompt, Purpose, QueryReplace,
     SearchProgress,
 };
 pub use kill_ring::KillRing;
+use neonemacs_syntax::{SyntaxDef, SyntaxRegistry};
 
 #[derive(Debug, Clone)]
 enum Echo {
@@ -57,7 +57,7 @@ struct Settings {
     key_aliases: KeyAliases,
     syntax_registry: SyntaxRegistry,
     commands: BTreeSet<String>,
-    /// Directory that relative file paths resolve against (I-37). Empty until the shell sets it.
+    /// Directory that relative file paths resolve against (I-23). Empty until the shell sets it.
     cwd: String,
 }
 
@@ -165,7 +165,7 @@ impl Editor {
             b.backing().is_scratch() && !b.modified()
                 // EOL inverses describe the previous encoding; do not change their baseline.
                 && !b.undo().groups().iter().flat_map(crate::undo::Group::edits)
-                    .any(|entry| matches!(entry.edit, crate::undo::Edit::SetEol { .. }))
+                    .any(crate::undo::UndoEntry::is_set_eol)
         });
         if let Some(id) = scratch.map(Buffer::id) {
             let eol = ed.config().default_eol();
@@ -186,7 +186,7 @@ impl Editor {
     }
 
     /// Adds `note` after the message already shown, joined by `; `. The only place that joins
-    /// notices, so none replaces an earlier one (I-56).
+    /// notices, so none replaces an earlier one (I-35).
     #[must_use]
     pub fn append_message(mut self, note: impl Into<String>) -> Self {
         let note = note.into();
@@ -230,7 +230,7 @@ impl Editor {
         self
     }
 
-    /// The active prompt, only while its input is shown in the echo area (I-47).
+    /// The active prompt, only while its input is shown in the echo area (I-28).
     #[must_use]
     pub const fn echoed_prompt(&self) -> Option<&Prompt> {
         match (&self.mode, &self.echo) {
@@ -249,6 +249,10 @@ impl Editor {
         };
         self.mode = Mode::Prompt(prompt);
         self
+    }
+
+    pub(crate) fn open_prompt(self, label: &str, purpose: Purpose) -> Self {
+        self.with_prompt(Prompt::new(label, purpose), None)
     }
 
     #[must_use]
@@ -329,7 +333,7 @@ impl Editor {
         self
     }
 
-    /// Sets the directory that relative file paths resolve against (I-37).
+    /// Sets the directory that relative file paths resolve against (I-23).
     #[must_use]
     pub fn with_cwd(mut self, cwd: String) -> Self {
         self.settings.cwd = cwd;
@@ -342,7 +346,7 @@ impl Editor {
     }
 
     /// Takes the settings of `from` and keeps everything else: buffers, windows, kill ring, and
-    /// the interaction state (I-58).
+    /// the interaction state (I-34).
     #[must_use]
     pub fn adopt_settings(mut self, from: Self) -> Self {
         self.settings = from.settings;
@@ -350,7 +354,7 @@ impl Editor {
         self
     }
 
-    /// The absolute path that `input` names, resolved against the working directory (I-37).
+    /// The absolute path that `input` names, resolved against the working directory (I-23).
     #[must_use]
     pub fn resolve_path(&self, input: &str) -> FilePath {
         FilePath::resolve(&self.settings.cwd, input)
@@ -447,7 +451,7 @@ impl Editor {
         self.windows.current()
     }
 
-    /// Removes buffer `id`. Windows that showed it move to another buffer (I-08).
+    /// Removes buffer `id`. Windows that showed it move to another buffer (I-06).
     /// Killing the last buffer leaves an empty `*scratch*` (A4).
     #[must_use]
     pub fn kill_buffer_id(mut self, id: BufferId) -> Self {
@@ -485,7 +489,14 @@ impl Editor {
         )
     }
 
-    /// Replaces the selected window with `f` applied to it (I-19).
+    /// Shows buffer `id` in the selected window. The old buffer keeps its point.
+    #[must_use]
+    pub fn switch_to(self, id: BufferId) -> Self {
+        let index = self.windows().selected();
+        self.show_buffer_in_window(index, id)
+    }
+
+    /// Replaces the selected window with `f` applied to it (I-13).
     #[must_use]
     pub fn with_window(self, f: impl FnOnce(Window) -> Window) -> Self {
         let w = f(*self.window());
@@ -510,7 +521,7 @@ impl Editor {
     }
 
     /// Updates buffer `id`, snapping visiting windows' anchors if the document root changes (I-01).
-    /// Changing the selected document's revision clears its command chain even on root reuse (I-38).
+    /// Changing the selected document's revision clears its command chain even on root reuse (I-24).
     /// Rejects file path conflicts and any EOL change, leaving the buffer unchanged, even if `f`
     /// produces a whole-document replacement with [`Buffer::replace_from_disk`]. Use [`Self::apply`]
     /// for undoable EOL edits or [`Self::replace_buffer_snapshot`] for host-supplied text and EOL.
@@ -528,35 +539,25 @@ impl Editor {
             );
         }
         let root_changed = !old.text().has_same_root(next.text());
-        let revision_changed = !Arc::ptr_eq(old.revision(), next.revision());
+        let revision_changed = old.revision() != next.revision();
         let old_groups = old.undo().groups().len();
+        let enforce_undo_limit = next.undo().groups().len() > old_groups && !next.undo().is_open();
         let installed;
         (self.buffers, installed) = self.buffers.try_replace(id, next);
         if !installed {
             return self.set_message("Another buffer is visiting that file");
         }
+        if enforce_undo_limit {
+            let limit = self.settings.config.undo_limit();
+            self.buffers = self.buffers.update_trusted(id, |b| b.close_undo(limit));
+        }
         if self.window().buffer == id && revision_changed {
             self.selected_document_replaced();
-        } else {
-            self.reconcile_undo_groups(id, old_groups);
         }
         if root_changed {
             self.snap_window_anchors(id, false)
         } else {
             self
-        }
-    }
-
-    fn reconcile_undo_groups(&mut self, id: BufferId, old_groups: usize) {
-        if self.window().buffer != id {
-            return;
-        }
-        let groups = self.buffer().undo().groups().len();
-        if groups < old_groups {
-            self.rebase_undo_chain(old_groups - groups, groups);
-        } else if groups > old_groups {
-            // Installing an untrimmed snapshot must not resurrect an older chain.
-            self.clear_undo_chain();
         }
     }
 
@@ -566,8 +567,8 @@ impl Editor {
         self.pending_writes.contains(request)
     }
 
-    /// Reserves a destination until the host reports success or failure (I-05).
-    pub(crate) fn begin_write(mut self, request: WriteRequest, mut fx: Effects) -> (Self, Effects) {
+    /// Reserves a destination until the host reports success or failure (I-04).
+    pub(crate) fn begin_write(mut self, request: WriteRequest) -> (Self, Option<Effect>) {
         if self
             .pending_writes
             .iter()
@@ -578,12 +579,11 @@ impl Editor {
                     "Save already in progress for {}",
                     request.path().as_str()
                 )),
-                fx,
+                None,
             );
         }
         self.pending_writes.push(request.clone());
-        fx.push(Effect::WriteFile(request));
-        (self, fx)
+        (self, Some(Effect::WriteFile(request)))
     }
 
     /// Releases the destination even if the source was closed or the write failed.
@@ -610,7 +610,7 @@ impl Editor {
     }
 
     /// Records a successful write only while the source binding still matches the request.
-    /// Another buffer owning the destination also prevents reconciliation (I-36, I-37).
+    /// Another buffer owning the destination also prevents reconciliation (I-04, I-23).
     fn record_written(
         mut self,
         request: WriteRequest,
@@ -644,7 +644,6 @@ impl Editor {
         } else {
             format!("Wrote {}; current revision not saved", path.as_str())
         };
-        let old_groups = buffer.undo().groups().len();
         let undo_limit = self.config().undo_limit();
         self.buffers = self.buffers.update_trusted(id, |b| {
             let b = if b.backing().resolved_path() == Some(path) {
@@ -658,7 +657,6 @@ impl Editor {
             let b = b.record_saved(checkpoint, undo_limit);
             if current { b } else { b.mark_modified() }
         });
-        self.reconcile_undo_groups(id, old_groups);
         self.set_message(message)
     }
 
@@ -687,7 +685,8 @@ impl Editor {
         id: BufferId,
         f: impl FnOnce(Buffer) -> Buffer,
     ) -> Self {
-        self.buffers = self.buffers.update_trusted(id, f);
+        let limit = self.settings.config.undo_limit();
+        self.buffers = self.buffers.update_trusted(id, |b| f(b).close_undo(limit));
         if self.window().buffer == id {
             self.selected_document_replaced();
         }
@@ -773,15 +772,6 @@ impl Editor {
         self
     }
 
-    /// Snaps `point` and resets `top` for every window displaying buffer `id` (I-01).
-    #[must_use]
-    pub fn snap_windows_for_buffer(mut self, id: BufferId) -> Self {
-        if self.window().buffer == id {
-            self.clear_command_chain();
-        }
-        self.snap_window_anchors(id, true)
-    }
-
     fn selected_document_replaced(&mut self) {
         self.clear_command_chain();
         let notice = match self.mode {
@@ -818,7 +808,7 @@ impl Editor {
         self
     }
 
-    /// Adds a buffer or returns the id of the buffer already visiting its path (I-37).
+    /// Adds a buffer or returns the id of the buffer already visiting its path (I-23).
     #[must_use]
     pub fn add_buffer(self, name: &str, text: Doc, backing: Backing) -> (Self, BufferId) {
         let eol = self.config().default_eol();
@@ -870,14 +860,14 @@ mod tests {
         assert_eq!(
             ed.mode,
             Mode::Normal {
-                prefix: Prefix::CtlX
+                prefix: Prefix::with_keys(alloc::vec![Key::ctrl('x')])
             }
         );
         let ed = press(ed, Key::ctrl('g'));
         assert_eq!(
             ed.mode,
             Mode::Normal {
-                prefix: Prefix::None
+                prefix: Prefix::none()
             }
         );
         assert_eq!(ed.message(), "Quit");
@@ -1024,7 +1014,7 @@ mod tests {
 
     #[test]
     fn append_message_joins_notices_in_order() {
-        // I-56
+        // I-35
         let ed = Editor::new(Config::default()).append_message("first");
         assert_eq!(ed.message(), "first");
         let ed = ed.append_message("second").append_message("third");
@@ -1033,7 +1023,7 @@ mod tests {
 
     #[test]
     fn adopt_settings_moves_settings_and_keeps_documents() {
-        // I-58
+        // I-34
         let ed = editor_with("kept").set_message("kept message");
         let from = Editor::new(
             Config::default()
@@ -1077,30 +1067,11 @@ mod tests {
     }
 
     #[test]
-    fn with_windows_and_snap_windows_for_buffer() {
-        let ed = Editor::new(Config::default())
-            .with_current_buffer(|b| b.with_text(Doc::from_bytes("가나다라".as_bytes())))
-            .with_window(|w| Window {
-                point: 9,
-                top: 6,
-                ..w
-            })
-            .with_windows(|wm| wm.split(Dir::Below));
-        let id = ed.window().buffer;
-        let ed = ed
-            .with_buffer(id, |b| b.with_text(Doc::from_bytes("가".as_bytes())))
-            .snap_windows_for_buffer(id);
-        assert_eq!(ed.window().point, 3);
-        assert_eq!(ed.window().top, 0);
-    }
-
-    #[test]
     fn syntax_registry_update_and_adopt_settings_invalidate_buffer_syntax_cache() {
         use crate::render;
-        use crate::syntax::{LexState, SyntaxDef};
         use alloc::vec;
         use alloc::vec::Vec;
-        use core::num::NonZeroUsize;
+        use neonemacs_syntax::{LexState, SyntaxDef};
 
         let c_style = SyntaxDef::new(
             "demo",
@@ -1133,7 +1104,8 @@ mod tests {
             });
         let ed = render::scroll_with_areas(ed, 20, 6).0;
         let block = LexState::BlockComment {
-            depth: NonZeroUsize::MIN,
+            rule: 0,
+            depth: core::num::NonZeroU32::MIN,
         };
         assert_eq!(ed.buffer().syntax_start_state(&c_style, 1), Some(block));
 

@@ -1,20 +1,23 @@
-//! C-07, C-08, I-22: Syntax highlighting and styled render without character width or cursor distortion.
+//! C-07, C-08, I-16: Syntax highlighting and styled render without character width or cursor distortion.
 
 use crossterm::queue;
 use crossterm::style::{Color, Print, SetForegroundColor};
 use neonemacs::core::render;
-use neonemacs::core::{Backing, Config, Doc, Editor, SyntaxDef, TokenKind, Window, highlight_line};
-use neonemacs::shell::SessionConfig;
+use neonemacs::core::{Backing, Config, Doc, Editor, Window};
 use neonemacs::shell::lua;
 use neonemacs::shell::render::render_windows_into;
 use neonemacs::shell::session::ShellSession;
-
-use crate::common::bootstrap;
+use neonemacs::shell::{RecoveryPolicy, SessionConfig};
+use neonemacs_syntax::{SyntaxDef, TokenKind, highlight_line, token_at};
 
 #[test]
 fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
     let lua = lua::new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua);
+    let ed = lua::bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    );
     let reg = ed.syntax_registry();
 
     // Rust
@@ -28,9 +31,9 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
         &Doc::from_bytes(rust_line.as_bytes()),
         0..rust_line.len(),
     );
-    assert_eq!(rust_tokens[0], TokenKind::Keyword); // "let"
-    assert_eq!(rust_tokens[8], TokenKind::Number); // "10"
-    assert_eq!(rust_tokens[13], TokenKind::Comment); // "// assign"
+    assert_eq!(token_at(&rust_tokens, 0), Some(TokenKind::Keyword)); // "let"
+    assert_eq!(token_at(&rust_tokens, 8), Some(TokenKind::Number)); // "10"
+    assert_eq!(token_at(&rust_tokens, 13), Some(TokenKind::Comment)); // "// assign"
 
     // Python
     assert_eq!(
@@ -43,8 +46,8 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
         &Doc::from_bytes(py_line.as_bytes()),
         0..py_line.len(),
     );
-    assert_eq!(py_tokens[0], TokenKind::Keyword); // "def"
-    assert_eq!(py_tokens[11], TokenKind::Comment); // "# comment"
+    assert_eq!(token_at(&py_tokens, 0), Some(TokenKind::Keyword)); // "def"
+    assert_eq!(token_at(&py_tokens, 11), Some(TokenKind::Comment)); // "# comment"
 
     // C
     assert_eq!(
@@ -57,10 +60,10 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
         &Doc::from_bytes(c_line.as_bytes()),
         0..c_line.len(),
     );
-    assert_eq!(c_tokens[0], TokenKind::Type); // "int"
-    assert_eq!(c_tokens[8], TokenKind::Number); // "0"
+    assert_eq!(token_at(&c_tokens, 0), Some(TokenKind::Type)); // "int"
+    assert_eq!(token_at(&c_tokens, 8), Some(TokenKind::Number)); // "0"
     let ret_idx = c_line.find("return").unwrap();
-    assert_eq!(c_tokens[ret_idx], TokenKind::Keyword); // "return"
+    assert_eq!(token_at(&c_tokens, ret_idx), Some(TokenKind::Keyword)); // "return"
 
     // Lua
     assert_eq!(
@@ -73,15 +76,20 @@ fn syntax_lexer_detects_and_tokenizes_multiple_languages() {
         &Doc::from_bytes(lua_line.as_bytes()),
         0..lua_line.len(),
     );
-    assert_eq!(lua_tokens[0], TokenKind::Keyword); // "local"
-    assert_eq!(lua_tokens[10], TokenKind::String); // 'str'
-    assert_eq!(lua_tokens[16], TokenKind::Comment); // -- comment
+    assert_eq!(token_at(&lua_tokens, 0), Some(TokenKind::Keyword)); // "local"
+    assert_eq!(token_at(&lua_tokens, 10), Some(TokenKind::String)); // 'str'
+    assert_eq!(token_at(&lua_tokens, 16), Some(TokenKind::Comment)); // -- comment
 }
 
 #[test]
 fn styled_render_preserves_column_and_cursor_positions() {
     let lua = lua::new_state().unwrap();
-    let ed = bootstrap(Editor::new(Config::default()), &lua).with_current_buffer(|b| {
+    let ed = lua::bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    )
+    .with_current_buffer(|b| {
         b.set_name("test.rs")
             .with_text(Doc::from_bytes(b"fn main() {\n    let x = 42;\n}\n"))
             .set_backing(Backing::None)
@@ -116,7 +124,7 @@ fn styled_render_preserves_column_and_cursor_positions() {
     assert_eq!(second[pos_42].style, TokenKind::Number);
     assert_eq!(second[pos_42 + 1].style, TokenKind::Number);
 
-    // Cursor position remains unaffected (I-22)
+    // Cursor position remains unaffected (I-16)
     assert_eq!(cursor, (0, 0));
 }
 
@@ -136,7 +144,11 @@ fn shell_session_render_sized_wide_hangul_and_scroll_writeback() {
         });
 
     let lua = lua::new_state().unwrap();
-    let mut session = ShellSession::start(bootstrap(ed, &lua), lua, SessionConfig::default());
+    let mut session = ShellSession::start(
+        lua::bootstrap(ed, &lua, &RecoveryPolicy::Disabled),
+        lua,
+        SessionConfig::default(),
+    );
     let mut out = Vec::new();
 
     // Height 3 (1 body row + 1 status row + 1 echo row): forces vertical scroll to line 4
@@ -182,7 +194,12 @@ fn raw_non_utf8_bytes_do_not_shift_syntax_highlighting() {
     let lua = lua::new_state().unwrap();
     // Raw invalid UTF-8 bytes: \xe4\xb8 inside string literal on the same line
     let src = b"let a = \"\xe4\xb8\"; let x = 7;\n";
-    let ed = bootstrap(Editor::new(Config::default()), &lua).with_current_buffer(|b| {
+    let ed = lua::bootstrap(
+        Editor::new(Config::default()),
+        &lua,
+        &RecoveryPolicy::Disabled,
+    )
+    .with_current_buffer(|b| {
         b.set_name("test.rs")
             .with_text(Doc::from_bytes(src))
             .set_backing(Backing::None)

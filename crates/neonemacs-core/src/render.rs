@@ -151,8 +151,8 @@ fn scroll_window(text: &Doc, mut w: Window, area: Rect, m: Metrics) -> Window {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::syntax::{LexState, SyntaxDef};
     use alloc::vec;
+    use neonemacs_syntax::{LexState, SyntaxDef, TokenSpans};
 
     fn multiline_editor(doc: Doc) -> (Editor, SyntaxDef) {
         let def = SyntaxDef::new(
@@ -259,7 +259,8 @@ mod tests {
             });
         let ed = (0..7).fold(ed, |ed, _| scroll_with_areas(ed, 40, 3).0);
         let block = Some(LexState::BlockComment {
-            depth: core::num::NonZeroUsize::MIN,
+            rule: 0,
+            depth: core::num::NonZeroU32::MIN,
         });
         assert_eq!(ed.buffer().syntax_start_state(&def, near), block);
         assert_eq!(ed.buffer().syntax_start_state(&def, far), block);
@@ -347,11 +348,12 @@ mod tests {
             true,
         )
         .with_raw_strings(true);
-        let preview = def.highlight_line_within_budget(
+        let (preview, _) = def.highlight_line_with_scratch(
             &doc,
             0..line.len(),
             LexState::Normal,
             SYNTAX_CACHE_BUDGET,
+            TokenSpans::new(),
         );
         let (ed, _) = multiline_editor(doc);
         let ed = ed
@@ -359,7 +361,10 @@ mod tests {
             .move_point(line.len() + 1);
         let (ed, _) = scroll_with_areas(ed, 20, 3);
         assert_eq!(
-            (preview.is_empty(), ed.buffer().syntax_start_state(&def, 1)),
+            (
+                preview.total_len() < line.len(),
+                ed.buffer().syntax_start_state(&def, 1)
+            ),
             (true, None)
         );
         let (ed, _) = scroll_with_areas(ed, 20, 3);
@@ -382,7 +387,8 @@ mod tests {
         assert_eq!(
             ed.buffer().syntax_start_state(&def, 1),
             Some(LexState::BlockComment {
-                depth: core::num::NonZeroUsize::MIN
+                rule: 0,
+                depth: core::num::NonZeroU32::MIN,
             })
         );
     }

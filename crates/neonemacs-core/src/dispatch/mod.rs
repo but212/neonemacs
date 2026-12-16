@@ -1,34 +1,30 @@
 //! Key interpretation and command dispatching (§3, §4).
-//! Decouples routing and command execution lifecycle from Editor state management.
+//! Decouples routing, modal key handling, and command execution lifecycle from Editor state management.
+
+mod prompt;
+mod search;
 
 use crate::editor::{CANCEL_MESSAGE, Confirm, Editor, Mode};
 use crate::effect::{Effect, Effects};
-use crate::keymap::{Key, KeyAliases, Prefix, ReservedKey};
-use crate::{LastCommand, commands};
+use crate::keymap::{Code, Key, KeyAliases, Prefix};
+use crate::{LastCommand, commands, persistence};
 use alloc::borrow::ToOwned;
 use alloc::format;
 
 /// Handles one key press: resolves prefixes, then runs a bound command or inserts text.
 #[must_use]
-pub fn handle_key(ed: Editor, key: Key, fx: Effects) -> (Editor, Effects) {
-    match ed.mode() {
-        Mode::Normal { prefix } => {
-            let prefix = *prefix;
-            handle_normal_key(ed, prefix, key, fx)
-        }
-        Mode::Confirm { kind, text } => {
-            let kind = kind.clone();
-            let text = text.clone();
-            answer(ed, kind, &text, key, fx)
-        }
-        Mode::Isearch(_) => commands::isearch_key(ed, key, fx),
-        Mode::QueryReplace(_) => (commands::query_key(ed, key), fx),
-        Mode::Prompt(_) => commands::prompt_key(ed, key, fx),
+pub fn handle_key(ed: Editor, key: Key) -> (Editor, Option<Effect>) {
+    match ed.mode().clone() {
+        Mode::Normal { prefix } => handle_normal_key(ed, prefix, key),
+        Mode::Confirm { kind, text } => answer(ed, kind, &text, key),
+        Mode::Isearch(s) => search::isearch_key(ed, s, key),
+        Mode::QueryReplace(q) => (search::query_key(ed, q, key), None),
+        Mode::Prompt(p) => prompt::prompt_key(ed, p, key),
     }
 }
 
 /// The answer character a key means: an alias wins, else the character itself, then ASCII case
-/// folds. Used only where a modal question is answered, never for self-insert (I-46, I-48).
+/// folds. Used only where a modal question is answered, never for self-insert (I-27, I-29).
 #[must_use]
 pub fn answer_char(aliases: &KeyAliases, key: Key) -> Option<char> {
     let c = key.text()?;
@@ -46,25 +42,19 @@ pub fn answer_char(aliases: &KeyAliases, key: Key) -> Option<char> {
 }
 
 /// Answers a yes-or-no question. `y` confirms; `n`, `C-g`, and `Esc` cancel. Any other key
-/// leaves the question open and repeats it (I-46).
+/// leaves the question open and repeats it (I-27).
 #[must_use]
-pub fn answer(
-    mut ed: Editor,
-    kind: Confirm,
-    text: &str,
-    key: Key,
-    fx: Effects,
-) -> (Editor, Effects) {
+pub fn answer(mut ed: Editor, kind: Confirm, text: &str, key: Key) -> (Editor, Option<Effect>) {
     let choice = answer_char(ed.key_aliases(), key);
     if choice == Some('y') {
         ed = ed.set_mode(Mode::normal());
-        let (ed, fx) = commands::confirmed(ed, kind, fx);
-        return (ed.next_pending_recovery(), fx);
+        let (ed, effect) = persistence::confirmed(ed, kind);
+        return (ed.next_pending_recovery(), effect);
     }
     if choice == Some('n') {
         ed = ed.set_mode(Mode::normal()).set_message(CANCEL_MESSAGE);
-        let (ed, fx) = commands::declined(ed, kind, fx);
-        return (ed.next_pending_recovery(), fx);
+        let (ed, effect) = persistence::declined(ed, kind);
+        return (ed.next_pending_recovery(), effect);
     }
     ed = if key.is_cancel() {
         ed.set_mode(Mode::normal())
@@ -73,40 +63,70 @@ pub fn answer(
     } else {
         ed.set_message(format!("Please answer y or n. {text}"))
     };
-    (ed, fx)
+    (ed, None)
 }
 
 /// Resolves prefix keys, looks up bindings, and either dispatches a command or self-inserts.
-pub fn handle_normal_key(
-    mut ed: Editor,
-    prefix: Prefix,
-    key: Key,
-    fx: Effects,
-) -> (Editor, Effects) {
+pub fn handle_normal_key(mut ed: Editor, prefix: Prefix, key: Key) -> (Editor, Option<Effect>) {
     ed = ed.set_mode(Mode::normal());
-    let keys = match prefix.lookup_key(key) {
-        Ok(keys) => keys,
-        Err(ReservedKey::Cancel) => {
-            return (ed.deactivate_mark().set_message(CANCEL_MESSAGE), fx);
-        }
-        Err(ReservedKey::Prefix(prefix)) => return (ed.set_mode(Mode::Normal { prefix }), fx),
-    };
-    // An explicit binding wins; plain text never falls back through an alias (I-48).
+    if key == Key::ctrl('g') {
+        return (ed.deactivate_mark().set_message(CANCEL_MESSAGE), None);
+    }
+    let keys = prefix.sequence(key);
+    // An explicit binding wins; plain text never falls back through an alias (I-29).
     let binding = ed.keymap().lookup(&keys).or_else(|| {
-        if prefix == Prefix::None && key.text().is_some() {
+        if prefix.is_empty() && key.text().is_some() {
             return None;
         }
         ed.keymap()
             .lookup(&prefix.sequence(ed.key_aliases().rewrite(key)?))
     });
     if let Some(name) = binding.map(str::to_owned) {
-        run_named(ed, &name, fx)
-    } else if let (Prefix::None, Some(c)) = (prefix, key.text()) {
+        return run_named_effect(ed, &name);
+    }
+    if prefix.is_empty() && key == Key::plain(Code::Esc) {
+        return (
+            ed.set_mode(Mode::Normal {
+                prefix: Prefix::with_meta(),
+            }),
+            None,
+        );
+    }
+    if ed.keymap().has_prefix(keys.keys()) {
+        return (
+            ed.set_mode(Mode::Normal {
+                prefix: Prefix::from_seq(keys),
+            }),
+            None,
+        );
+    }
+    if prefix.is_empty()
+        && let Some(c) = key.text()
+    {
         let (ed, ()) = command(ed, |ed| (ed.self_insert(c), ()));
-        (ed, fx)
+        (ed, None)
     } else {
         ed = ed.set_message(format!("{} is undefined", keys.describe()));
-        (ed, fx)
+        (ed, None)
+    }
+}
+
+pub(super) fn run_named_effect(ed: Editor, name: &str) -> (Editor, Option<Effect>) {
+    let ed = if matches!(ed.last(), LastCommand::Insert { .. }) {
+        ed.boundary()
+    } else {
+        ed
+    };
+    if let Some(run) = commands::find(name) {
+        command(ed, run)
+    } else {
+        let ed = ed.begin_command();
+        (
+            ed,
+            Some(Effect::RunLua {
+                name: name.to_owned(),
+            }),
+        )
     }
 }
 
@@ -114,22 +134,9 @@ pub fn handle_normal_key(
 /// its result comes back as `LuaDone`.
 #[must_use]
 pub fn run_named(ed: Editor, name: &str, mut fx: Effects) -> (Editor, Effects) {
-    let ed = if matches!(ed.last(), LastCommand::Insert { .. }) {
-        ed.boundary()
-    } else {
-        ed
-    };
-    if let Some(run) = commands::find(name) {
-        let (ed, effect) = command(ed, run);
-        fx.extend(effect);
-        (ed, fx)
-    } else {
-        let ed = ed.begin_command();
-        fx.push(Effect::RunLua {
-            name: name.to_owned(),
-        });
-        (ed, fx)
-    }
+    let (ed, effect) = run_named_effect(ed, name);
+    fx.extend(effect);
+    (ed, fx)
 }
 
 /// Runs a synchronous command without passing pending effects to it.
@@ -152,18 +159,13 @@ mod tests {
         ed.confirm(Confirm::KillModified(id), "Kill? (y or n)")
     }
 
-    fn to(s: &str) -> AliasTarget {
-        AliasTarget::parse(s).unwrap()
-    }
-
-    fn jamo() -> Editor {
-        asking().with_key_aliases(|a| a.alias('ㅛ', to("y")).alias('ㅜ', to("n")))
-    }
-
     fn hangul() -> Editor {
         Editor::default()
             .with_keymap(|k| k.bind_str("C-x b", "switch-to-buffer").unwrap())
-            .with_key_aliases(|a| a.alias('ㅠ', to("b")).alias('ㅌ', to("x")))
+            .with_key_aliases(|a| {
+                a.alias('ㅠ', AliasTarget::parse("b").unwrap())
+                    .alias('ㅌ', AliasTarget::parse("x").unwrap())
+            })
     }
 
     #[test]
@@ -193,9 +195,13 @@ mod tests {
 
     #[test]
     fn answer_uses_aliases_and_core_has_none_by_default() {
-        let ed = press(jamo(), Key::plain(Code::Char('ㅛ')));
+        let jamo = asking().with_key_aliases(|a| {
+            a.alias('ㅛ', AliasTarget::parse("y").unwrap())
+                .alias('ㅜ', AliasTarget::parse("n").unwrap())
+        });
+        let ed = press(jamo.clone(), Key::plain(Code::Char('ㅛ')));
         assert_eq!(text(&ed), "", "aliased ㅛ confirms");
-        let ed = press(jamo(), Key::plain(Code::Char('ㅜ')));
+        let ed = press(jamo, Key::plain(Code::Char('ㅜ')));
         assert_eq!(text(&ed), "x", "aliased ㅜ cancels");
         assert_eq!(ed.message(), "Quit");
         let ed = press(asking(), Key::plain(Code::Char('ㅛ')));
@@ -207,18 +213,18 @@ mod tests {
 
     #[test]
     fn alias_matches_the_uppercase_form() {
-        let ed = asking().with_key_aliases(|a| a.alias('н', to("y")));
+        let ed = asking().with_key_aliases(|a| a.alias('н', AliasTarget::parse("y").unwrap()));
         let ed = press(ed, Key::plain(Code::Char('Н')));
         assert_eq!(text(&ed), "", "Н confirms through the н alias");
     }
 
     #[test]
     fn alias_to_an_uppercase_target_still_answers() {
-        let ed = asking().with_key_aliases(|a| a.alias('ㅛ', to("Y")));
+        let ed = asking().with_key_aliases(|a| a.alias('ㅛ', AliasTarget::parse("Y").unwrap()));
         let ed = press(ed, Key::plain(Code::Char('ㅛ')));
         assert_eq!(text(&ed), "", "the answer folds to y");
 
-        let ed = asking().with_key_aliases(|a| a.alias('ㅃ', to("Q")));
+        let ed = asking().with_key_aliases(|a| a.alias('ㅃ', AliasTarget::parse("Q").unwrap()));
         let ed = press(ed, Key::plain(Code::Char('ㅃ')));
         assert_eq!(
             ed.message(),
@@ -229,8 +235,9 @@ mod tests {
 
     #[test]
     fn alias_does_not_change_self_insert() {
-        let ed = Editor::default().with_key_aliases(|a| a.alias('ㅛ', to("y")));
-        assert_eq!(text(&typ(ed, "ㅛ")), "ㅛ", "I-48");
+        let ed =
+            Editor::default().with_key_aliases(|a| a.alias('ㅛ', AliasTarget::parse("y").unwrap()));
+        assert_eq!(text(&typ(ed, "ㅛ")), "ㅛ", "I-29");
     }
 
     #[test]
@@ -257,7 +264,7 @@ mod tests {
 
         let ed = hangul()
             .with_keymap(|km| km.bind_str("C-M-g", "execute-extended-command").unwrap())
-            .with_key_aliases(|a| a.alias('ㅎ', to("g")));
+            .with_key_aliases(|a| a.alias('ㅎ', AliasTarget::parse("g").unwrap()));
         let ed = press(press(ed, Key::plain(Code::Esc)), Key::ctrl('ㅎ'));
         assert!(matches!(ed.mode(), Mode::Prompt(_)), "Esc C-ㅎ ran C-M-g");
     }
@@ -292,7 +299,7 @@ mod tests {
             Key::plain(Code::Char('ㅊ')),
         );
         assert_eq!(ed.message(), "C-x ㅊ is undefined");
-        let ed = hangul().with_key_aliases(|a| a.alias('ㅊ', to("c")));
+        let ed = hangul().with_key_aliases(|a| a.alias('ㅊ', AliasTarget::parse("c").unwrap()));
         let ed = press(press(ed, Key::ctrl('x')), Key::plain(Code::Char('ㅊ')));
         assert_eq!(ed.message(), "C-x ㅊ is undefined", "target unbound too");
     }
@@ -300,7 +307,7 @@ mod tests {
     #[test]
     fn alias_is_ignored_for_plain_text_after_a_failed_lookup() {
         let ed = hangul().with_keymap(|k| k.bind_str("b", "undo").unwrap());
-        assert_eq!(text(&typ(ed, "ㅠ")), "ㅠ", "I-48: no lookup for plain text");
+        assert_eq!(text(&typ(ed, "ㅠ")), "ㅠ", "I-29: no lookup for plain text");
     }
 
     #[test]
@@ -323,5 +330,33 @@ mod tests {
             let ed = press(ed, Key::plain(Code::Char('z')));
             assert_eq!(ed.message(), "Please answer y or n. Kill? (y or n)");
         }
+    }
+
+    #[test]
+    fn ctrl_g_retains_cancel_priority_over_bindings() {
+        let ed = typ(Editor::default(), "ab").with_keymap(|k| {
+            k.bind_str("C-g", "backward-char")
+                .unwrap()
+                .bind_str("C-x C-g", "backward-char")
+                .unwrap()
+        });
+        let ed = press(ed, Key::ctrl('g'));
+        assert_eq!(ed.message(), CANCEL_MESSAGE);
+        assert_eq!(ed.window().point, 2);
+
+        let ed = press(press(ed, Key::ctrl('x')), Key::ctrl('g'));
+        assert_eq!(ed.mode(), &Mode::normal());
+        assert_eq!(ed.message(), CANCEL_MESSAGE);
+        assert_eq!(ed.window().point, 2);
+    }
+
+    #[test]
+    fn unbound_esc_enters_meta_prefix_even_with_esc_sequence_bound() {
+        let ed = Editor::default().with_keymap(|k| k.bind_str("ESC a", "undo").unwrap());
+        let ed = press(
+            press(ed, Key::plain(Code::Esc)),
+            Key::plain(Code::Char('x')),
+        );
+        assert!(matches!(ed.mode(), Mode::Prompt(_)), "ESC x should run M-x");
     }
 }

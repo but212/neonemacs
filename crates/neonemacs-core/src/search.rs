@@ -7,25 +7,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
-use weave_tree::DocError;
 
 // Edited documents can have slices as small as a byte. Bound the overlap copied at
 // each seam by the edit chunk size, not by the maximum size of a loaded slice.
 const MAX_LITERAL_OVERLAP_NEEDLE: usize = CHUNK_CAP;
-
-fn scan_doc<T>(
-    text: &Doc,
-    range: Range<usize>,
-    reverse: bool,
-    scan: impl FnMut(&[u8]) -> ControlFlow<T>,
-) -> Result<Option<T>, DocError> {
-    let flow = if reverse {
-        text.try_for_each_slice_rev(range, scan)
-    } else {
-        text.try_for_each_slice(range, scan)
-    }?;
-    Ok(flow.break_value())
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Class {
@@ -481,7 +466,13 @@ fn find_long_literal(
         }
         ControlFlow::Continue(())
     };
-    scan_doc(text, range, reverse, scan).ok().flatten()
+    let flow = if reverse {
+        text.try_for_each_slice_rev(range, scan)
+    } else {
+        text.try_for_each_slice(range, scan)
+    }
+    .ok()?;
+    flow.break_value()
 }
 
 fn find_literal_forward(text: &Doc, needle: &[u8], from: usize) -> Option<(usize, usize)> {
@@ -776,10 +767,6 @@ mod tests {
         pub(super) static CLASS_CHECKS: Cell<usize> = const { Cell::new(0) };
     }
 
-    fn text(s: &str) -> Doc {
-        Doc::from_bytes(s.as_bytes())
-    }
-
     fn slice_lengths(doc: &Doc, range: Range<usize>) -> Vec<usize> {
         let mut lengths = Vec::new();
         let _ = doc
@@ -808,7 +795,7 @@ mod tests {
 
     #[test]
     fn literal_fold() {
-        let t = text("Hello hello");
+        let t = Doc::from_bytes(b"Hello hello");
         let pat = Pattern::literal("hello");
         assert_eq!(find_forward(&t, &pat, 0, true), Some((0, 5)));
         assert_eq!(find_forward(&t, &pat, 1, true), Some((6, 11)));
@@ -890,7 +877,7 @@ mod tests {
 
     #[test]
     fn regex_dot_class_star_anchors() {
-        let t = text("abc\nxyz");
+        let t = Doc::from_bytes(b"abc\nxyz");
         let m = |re: &str| {
             let pat = Pattern::regex(re).unwrap();
             find_forward(&t, &pat, 0, false)
@@ -909,7 +896,7 @@ mod tests {
     fn regex_star_backtracks_greedily_across_slices_on_unit_boundaries() {
         let prefix = "a".repeat(MAX_SLICE_BYTES - 2);
         let line = format!("{prefix}éXéXéé\nX");
-        let doc = text(&line);
+        let doc = Doc::from_bytes(line.as_bytes());
         let pat = Pattern::regex("^.*X").unwrap();
         assert_eq!(pat.match_at(&doc, 0, false), Some(prefix.len() + 6));
         let pat = Pattern::regex("^.*aé").unwrap();
@@ -921,7 +908,7 @@ mod tests {
     #[test]
     fn backward_bol_search_across_dense_newlines() {
         let padding = "\n".repeat(2 * MAX_SLICE_BYTES);
-        let doc = text(&format!("é{padding}é{padding}"));
+        let doc = Doc::from_bytes(format!("é{padding}é{padding}").as_bytes());
         let second = 2 + padding.len();
         let pat = Pattern::regex("^é").unwrap();
         assert_eq!(
@@ -940,7 +927,7 @@ mod tests {
 
     #[test]
     fn empty_matches_require_a_unit_boundary() {
-        let doc = text("é");
+        let doc = Doc::from_bytes("é".as_bytes());
         let pat = Pattern::regex("x*").unwrap();
         assert_eq!(pat.match_at(&doc, 1, false), None);
         assert_eq!(find_forward(&doc, &pat, 1, false), Some((2, 2)));
@@ -948,7 +935,7 @@ mod tests {
 
     #[test]
     fn regex_fold_applies_to_classes() {
-        let t = text("ABC");
+        let t = Doc::from_bytes(b"ABC");
         let pat = Pattern::regex("[a-b]*").unwrap();
         assert_eq!(find_forward(&t, &pat, 0, true), Some((0, 2)));
         assert_eq!(find_forward(&t, &pat, 0, false), Some((0, 0)));
@@ -1114,7 +1101,7 @@ mod tests {
     fn long_literal_crosses_slices_in_both_directions() {
         let run = "a".repeat(2 * MAX_SLICE_BYTES);
         let needle = format!("b{run}b");
-        let doc = text(&format!("aa{needle}{run}b"));
+        let doc = Doc::from_bytes(format!("aa{needle}{run}b").as_bytes());
         let first = 2;
         let second = first + needle.len() - 1;
         let pat = Pattern::literal(&needle);
@@ -1281,7 +1268,7 @@ mod tests {
         assert!(match_cannot_extend(&pat.nodes, &doc, end, false));
         assert_eq!(find_forward(&doc, &pat, 0, false), Some((0, end)));
 
-        let doc = text("aB");
+        let doc = Doc::from_bytes(b"aB");
         let pat = Pattern::regex("^a*b*").unwrap();
         assert!(match_cannot_extend(&pat.nodes, &doc, 1, false));
         assert!(!match_cannot_extend(&pat.nodes, &doc, 1, true));
@@ -1290,7 +1277,7 @@ mod tests {
     #[test]
     fn multiple_stars_fall_back_when_greedy_consumption_cannot_match() {
         let pat = Pattern::regex("^a*a[ab]*b$").unwrap();
-        let doc = text("aaab");
+        let doc = Doc::from_bytes(b"aaab");
         assert_eq!(run_greedy(&pat.nodes, &doc, 0, false), None);
         assert_eq!(find_forward(&doc, &pat, 0, false), Some((0, 4)));
     }
@@ -1306,7 +1293,7 @@ mod tests {
     fn repeating_regex_search_reuses_sparse_frontier_across_mismatches() {
         let suffix = "x".repeat(4096);
         let prefix = "bbb\n".repeat(1 << 15);
-        let doc = text(&format!("{prefix}a{suffix}\n{prefix}"));
+        let doc = Doc::from_bytes(format!("{prefix}a{suffix}\n{prefix}").as_bytes());
         let expected = Some((prefix.len(), prefix.len() + 1 + suffix.len()));
         for anchor in ["", "^"] {
             let pat = Pattern::regex(&format!("{anchor}a*b*a{suffix}")).unwrap();
@@ -1339,12 +1326,12 @@ mod tests {
         assert_eq!(
             Pattern::regex("^[a]$")
                 .unwrap()
-                .match_at(&text("A"), 0, true),
+                .match_at(&Doc::from_bytes(b"A"), 0, true),
             Some(1)
         );
         // A singleton uppercase set can match via a Unicode uppercase mapping
         // when the corresponding literal cannot match via lowercase.
-        let dotless_i = text("ı");
+        let dotless_i = Doc::from_bytes("ı".as_bytes());
         assert_eq!(
             Pattern::regex("[I]").unwrap().match_at(&dotless_i, 0, true),
             Some(2)
@@ -1365,8 +1352,8 @@ mod tests {
 
         let pat = Pattern::regex(".*a*b*x$").unwrap();
         assert_eq!(pat.nodes, Pattern::regex(".*x$").unwrap().nodes);
-        assert_eq!(pat.match_at(&text("abx\na"), 0, false), Some(3));
-        assert_eq!(pat.match_at(&text("abxxa\nx"), 0, false), None);
+        assert_eq!(pat.match_at(&Doc::from_bytes(b"abx\na"), 0, false), Some(3));
+        assert_eq!(pat.match_at(&Doc::from_bytes(b"abxxa\nx"), 0, false), None);
     }
 
     #[test]

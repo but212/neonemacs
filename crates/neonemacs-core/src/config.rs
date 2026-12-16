@@ -1,11 +1,12 @@
 //! Typed editor settings (docs/context.md §2.6, §4.4). Lua reads and writes them by name through
-//! `get` and `set`, and every value is checked on the way in (I-11).
+//! `get` and `set`, and every value is checked on the way in (I-08).
 
 use crate::Eol;
 use crate::width::Metrics;
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use core::num::NonZeroU8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,8 +29,10 @@ pub struct Config {
     /// Line ending of a new buffer, a missing file, and a file without any line break.
     default_eol: Eol,
     /// Program that runs `shell-command`, called as `program switch command`.
-    shell: ShellSpec,
+    shell: Arc<ShellSpec>,
 }
+
+const _: () = assert!(core::mem::size_of::<Config>() < 64);
 
 /// The shell that runs a `shell-command`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +98,7 @@ impl Config {
             kill_ring_max: 120,
             amalgamating_undo_limit: 20,
             default_eol: Eol::Lf,
-            shell: ShellSpec::default(),
+            shell: Arc::new(ShellSpec::default()),
         }
     }
 }
@@ -116,7 +119,7 @@ pub enum Value {
 
 macro_rules! define_settings {
     ($($variant:ident => $name:literal),+ $(,)?) => {
-        /// One configurable setting. Every name Lua can pass to `get` and `set` is a variant (I-52).
+        /// One configurable setting. Every name Lua can pass to `get` and `set` is a variant (I-32).
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum Setting {
             $($variant),+
@@ -224,8 +227,13 @@ impl Config {
     }
 
     #[must_use]
-    pub const fn shell_spec(&self) -> &ShellSpec {
+    pub fn shell_spec(&self) -> &ShellSpec {
         &self.shell
+    }
+
+    #[must_use]
+    pub(crate) fn shell_arc(&self) -> Arc<ShellSpec> {
+        Arc::clone(&self.shell)
     }
 
     /// Tab stops and character widths for laying out text.
@@ -255,13 +263,7 @@ impl Config {
             Setting::AmalgamatingUndoLimit => {
                 Value::Int(i64::try_from(self.amalgamating_undo_limit).unwrap_or(i64::MAX))
             }
-            Setting::DefaultEol => Value::Str(
-                match self.default_eol {
-                    Eol::Lf => "lf",
-                    Eol::Crlf => "crlf",
-                }
-                .to_owned(),
-            ),
+            Setting::DefaultEol => Value::Str(self.default_eol.as_str().to_owned()),
             Setting::ShellFileName => Value::Str(self.shell.program.clone()),
             Setting::ShellCommandSwitch => Value::Str(self.shell.switch.clone()),
             Setting::AmbiguousWidth => Value::Int(if self.metrics.cjk { 2 } else { 1 }),
@@ -289,39 +291,34 @@ impl Config {
                 next.fill_column = bounded_int(name, value, 1, i64::from(u16::MAX))?;
             }
             Setting::TabWidth => {
-                // Keep the historical cap where wider tabs can overflow usize display columns.
-                let max = if usize::BITS >= 64 { u8::MAX } else { 16 };
-                let width: u8 = bounded_int(name, value, 1, i64::from(max))?;
+                let width: u8 = bounded_int(name, value, 1, i64::from(u8::MAX))?;
                 next.metrics.tab = NonZeroU8::new(width).expect("validated tab width is non-zero");
             }
             Setting::MaxFileSize => {
-                next.max_file_size = bounded_int(name, value, 1, i64::MAX)?;
+                next.max_file_size = bounded_int(name, value, 0, i64::MAX)?;
             }
             Setting::UndoLimit => {
                 next.undo_limit = bounded_int(name, value, 0, i64::MAX)?;
             }
             Setting::KillRingMax => {
-                next.kill_ring_max = bounded_int(name, value, 1, i64::MAX)?;
+                next.kill_ring_max = bounded_int(name, value, 0, i64::MAX)?;
             }
             Setting::AmalgamatingUndoLimit => {
-                next.amalgamating_undo_limit = bounded_int(name, value, 1, i64::MAX)?;
+                next.amalgamating_undo_limit = bounded_int(name, value, 0, i64::MAX)?;
             }
             Setting::AmbiguousWidth => {
                 next.metrics.cjk = bounded_int::<u8>(name, value, 1, 2)? == 2;
             }
             Setting::ShellFileName => {
-                next.shell.program = non_empty(name, expect_str(name, value)?)?;
+                Arc::make_mut(&mut next.shell).program = non_empty(name, expect_str(name, value)?)?;
             }
             Setting::ShellCommandSwitch => {
-                next.shell.switch = non_empty(name, expect_str(name, value)?)?;
+                Arc::make_mut(&mut next.shell).switch = non_empty(name, expect_str(name, value)?)?;
             }
             Setting::DefaultEol => {
                 let s = expect_str(name, value)?;
-                next.default_eol = match s.as_str() {
-                    "lf" => Eol::Lf,
-                    "crlf" => Eol::Crlf,
-                    _ => return Err(format!("{name} must be \"lf\" or \"crlf\"")),
-                };
+                next.default_eol =
+                    Eol::parse(&s).ok_or_else(|| format!("{name} must be \"lf\" or \"crlf\""))?;
             }
         }
         Ok(next)
@@ -430,20 +427,21 @@ mod tests {
             c.set(Setting::ExpandTabs, Value::Int(1)),
             Err("expand-tabs takes a boolean".to_owned())
         );
+        assert!(c.set(Setting::FillColumn, Value::Int(0)).is_err());
         for (setting, n) in [
-            (Setting::FillColumn, 0),
             (Setting::MaxFileSize, 0),
             (Setting::KillRingMax, 0),
             (Setting::AmalgamatingUndoLimit, 0),
         ] {
-            assert!(c.set(setting, Value::Int(n)).is_err());
+            assert!(c.set(setting, Value::Int(n)).is_ok());
+            assert!(c.set(setting, Value::Int(-1)).is_err());
         }
     }
 
     #[test]
     fn tab_width_respects_the_target_column_range() {
         let c = Config::default();
-        let max = if usize::BITS >= 64 { 255 } else { 16 };
+        let max = 255;
         let wide = c.set(Setting::TabWidth, Value::Int(max)).unwrap();
         assert_eq!(wide.get(Setting::TabWidth), Value::Int(max));
         assert!(c.set(Setting::TabWidth, Value::Int(max + 1)).is_err());

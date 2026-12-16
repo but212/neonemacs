@@ -42,12 +42,12 @@ const MAX_HOOK_TICKS: usize = 500;
 pub(super) struct LuaContext {
     pub(super) cell: Rc<RefCell<Option<Editor>>>,
     pub(super) depth: Cell<usize>,
-    pub(super) probe: Rc<RecoveryPolicy>,
+    pub(super) probe: RecoveryPolicy,
     hook_ticks: Cell<usize>,
 }
 
 /// The default extended keymap bundled into the binary (§3, §12).
-pub const BUNDLED_KEYMAP: &str = include_str!("keymap.lua");
+const BUNDLED_KEYMAP: &str = include_str!("keymap.lua");
 
 /// All bundled scripts loaded during bootstrap, in evaluation order.
 pub const BUNDLED_SCRIPTS: &[(&str, &str)] = &[
@@ -77,7 +77,7 @@ pub fn bootstrap(mut ed: Editor, lua: &Lua, probe: &RecoveryPolicy) -> Editor {
 ///
 /// Only `string`, `table`, `math`, and `utf8` are loaded next to the base functions; unsafe base
 /// globals (`dofile`, `loadfile`, `load`, `print`, `warn`) are removed and a memory limit is set
-/// so Lua code reaches the file system and processes only through the editor API (I-57).
+/// so Lua code reaches the file system and processes only through the editor API (I-36).
 ///
 /// # Errors
 /// Returns `mlua::Error` if creating the state, setting its memory limit, or installing APIs fails.
@@ -179,10 +179,10 @@ pub(super) fn active_context(lua: &Lua) -> mlua::Result<AppDataRef<'_, LuaContex
         .ok_or_else(|| mlua::Error::RuntimeError("editor API is not active".to_owned()))
 }
 
-/// The editor in `cell`. The cell is full whenever Lua runs (I-21).
+/// The editor in `cell`. The cell is full whenever Lua runs (I-15).
 fn editor_ref(cell: &RefCell<Option<Editor>>) -> Ref<'_, Editor> {
     Ref::map(cell.borrow(), |opt| {
-        opt.as_ref().expect("editor is not in the cell (I-21)")
+        opt.as_ref().expect("editor is not in the cell (I-15)")
     })
 }
 
@@ -198,7 +198,7 @@ fn mutate_editor(cell: &RefCell<Option<Editor>>, f: impl FnOnce(Editor) -> Edito
 pub(super) fn with_api<R>(
     lua: &Lua,
     cell: Rc<RefCell<Option<Editor>>>,
-    probe: Rc<RecoveryPolicy>,
+    probe: RecoveryPolicy,
     body: impl FnOnce(&Lua) -> mlua::Result<R>,
 ) -> mlua::Result<R> {
     struct ApiGuard<'a>(&'a Lua);

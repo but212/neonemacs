@@ -81,7 +81,7 @@ fn prompt_hostile_backspaces_and_cancellation() {
     assert_eq!(
         ed.mode(),
         &Mode::Normal {
-            prefix: Prefix::None
+            prefix: Prefix::none()
         }
     );
     assert_eq!(ed.message(), "Quit");
@@ -111,7 +111,7 @@ fn prompt_hostile_backspaces_and_cancellation() {
     assert_eq!(
         ed.mode(),
         &Mode::Normal {
-            prefix: Prefix::None
+            prefix: Prefix::none()
         }
     );
 }
@@ -149,7 +149,7 @@ fn isearch_invalid_regex_and_rapid_reversals() {
     assert_eq!(
         ed.mode(),
         &Mode::Normal {
-            prefix: Prefix::None
+            prefix: Prefix::none()
         }
     );
 }
@@ -456,7 +456,7 @@ fn prompt_hostile_tab_completion_and_common_prefix() {
     assert_eq!(
         ed.mode(),
         &Mode::Normal {
-            prefix: Prefix::None
+            prefix: Prefix::none()
         }
     );
     assert_eq!(ed.message(), "Quit");
@@ -552,7 +552,7 @@ fn prompt_query_replace_chained_adversarial() {
     assert_eq!(
         ed0.mode(),
         &Mode::Normal {
-            prefix: Prefix::None
+            prefix: Prefix::none()
         }
     );
 
@@ -570,7 +570,7 @@ fn prompt_query_replace_chained_adversarial() {
     assert_eq!(
         ed.mode(),
         &Mode::Normal {
-            prefix: Prefix::None
+            prefix: Prefix::none()
         }
     );
 
@@ -597,7 +597,7 @@ fn prompt_query_replace_chained_adversarial() {
     assert_eq!(
         ed.mode(),
         &Mode::Normal {
-            prefix: Prefix::None
+            prefix: Prefix::none()
         }
     );
 
@@ -614,7 +614,7 @@ fn prompt_query_replace_chained_adversarial() {
     assert_eq!(
         ed.mode(),
         &Mode::Normal {
-            prefix: Prefix::None
+            prefix: Prefix::none()
         }
     );
 }

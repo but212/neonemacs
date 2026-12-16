@@ -1,16 +1,16 @@
 //! Characterization of `Editor` state through public accessors (plan editor-state-boundary, C-01..C-07).
 //! The assertions read only the facade, so they keep holding while the fields are regrouped.
 
-use crate::common::{bootstrap, handle, keys, press, text, typ};
+use crate::common::{handle, keys, text, typ};
 use neonemacs::core::Backing;
 use neonemacs::core::BufferId;
 use neonemacs::core::Config;
 use neonemacs::core::Doc;
 use neonemacs::core::effect::Event;
 use neonemacs::core::parse_key;
-use neonemacs::core::{Code, Key};
-use neonemacs::core::{Confirm, Editor, LastCommand, Mode, Prefix, Setting, Value, Window};
-use neonemacs::shell::lua::new_state;
+use neonemacs::core::{Confirm, Editor, LastCommand, Mode, Setting, Value, Window};
+use neonemacs::shell::RecoveryPolicy;
+use neonemacs::shell::lua::{self, new_state};
 
 #[derive(Debug, PartialEq)]
 struct Snapshot {
@@ -45,54 +45,45 @@ fn snapshot(ed: &Editor) -> Snapshot {
     }
 }
 
-const fn normal() -> Mode {
-    Mode::Normal {
-        prefix: Prefix::None,
-    }
-}
-
 #[test]
 fn mixed_session_snapshot() {
     // C-01: typing, a prefix that quits, undo, and typing again.
     let ed = typ(Editor::default(), "hello world");
-    let s = snapshot(&ed);
     assert_eq!(text(&ed), "hello world");
-    assert_eq!(s.current.point, 11);
-    assert_eq!(s.mode, normal());
+    assert_eq!(ed.window().point, 11);
+    assert_eq!(ed.mode(), &Mode::normal());
 
     let ed = keys(ed, "C-x C-g");
-    let s = snapshot(&ed);
-    assert_eq!(s.mode, normal());
-    assert_eq!(s.message, "Quit");
+    assert_eq!(ed.mode(), &Mode::normal());
+    assert_eq!(ed.message(), "Quit");
 
     let ed = keys(ed, "C-/");
     assert_eq!(text(&ed), "");
 
     let ed = typ(ed, "ab");
-    let s = snapshot(&ed);
     assert_eq!(text(&ed), "ab");
-    assert_eq!(s.current.point, 2);
-    assert!(!s.quit);
+    assert_eq!(ed.window().point, 2);
+    assert!(!ed.quit());
 }
 
 #[test]
 fn kill_chain_across_commands() {
     // C-02: consecutive kills share one entry; a command between them starts a new one.
     let lua = new_state().unwrap();
-    let ed = bootstrap(Editor::default(), &lua);
+    let ed = lua::bootstrap(Editor::default(), &lua, &RecoveryPolicy::Disabled);
     let ed = typ(ed, "aaa\nbbb\nccc").move_point(0);
     let c_k = parse_key("C-k").unwrap();
 
     let ed = handle(ed, Some(&lua), Event::Key(c_k));
     let ed = handle(ed, Some(&lua), Event::Key(c_k));
-    assert_eq!(snapshot(&ed).kill_ring, vec![Doc::from_bytes(b"aaa\n")]);
+    assert_eq!(ed.kill_ring().entries(), &[Doc::from_bytes(b"aaa\n")]);
     assert_eq!(text(&ed), "bbb\nccc");
 
     let ed = typ(ed, "x");
     assert_eq!(text(&ed), "xbbb\nccc");
 
     let ed = handle(ed, Some(&lua), Event::Key(c_k));
-    let kill_ring = snapshot(&ed).kill_ring;
+    let kill_ring = ed.kill_ring().entries();
     assert_eq!(kill_ring.len(), 2);
     assert_eq!(kill_ring.last(), Some(&Doc::from_bytes(b"bbb")));
     assert_eq!(text(&ed), "x\nccc");
@@ -131,23 +122,21 @@ fn settings_round_trip() {
 #[test]
 fn confirm_round_trip() {
     // C-07: `n` and C-g cancel and keep the buffer; `y` confirms.
-    let ed = typ(Editor::default(), "x");
+    let mut ed = typ(Editor::default(), "x");
     let id = ed.window().buffer;
 
-    let ed = ed.confirm(Confirm::KillModified(id), "Kill modified buffer? (y or n)");
-    assert!(matches!(snapshot(&ed).mode, Mode::Confirm { .. }));
-    let ed = press(ed, Key::plain(Code::Char('n')));
-    assert_eq!(snapshot(&ed).mode, normal());
-    assert_eq!(snapshot(&ed).message, "Quit");
-    assert_eq!(text(&ed), "x");
-
-    let ed = ed.confirm(Confirm::KillModified(id), "Kill modified buffer? (y or n)");
-    let ed = press(ed, Key::ctrl('g'));
-    assert_eq!(snapshot(&ed).mode, normal());
-    assert_eq!(text(&ed), "x");
-
-    let ed = ed.confirm(Confirm::KillModified(id), "Kill modified buffer? (y or n)");
-    let ed = press(ed, Key::plain(Code::Char('y')));
-    assert_eq!(snapshot(&ed).mode, normal());
-    assert_eq!(text(&ed), "", "`y` kills the buffer, leaving *scratch*");
+    for (key, expected_msg, expected_text) in [
+        ("n", Some("Quit"), "x"),
+        ("C-g", None, "x"),
+        ("y", None, ""),
+    ] {
+        ed = ed.confirm(Confirm::KillModified(id), "Kill modified buffer? (y or n)");
+        assert!(matches!(ed.mode(), Mode::Confirm { .. }));
+        ed = keys(ed, key);
+        assert_eq!(ed.mode(), &Mode::normal());
+        if let Some(msg) = expected_msg {
+            assert_eq!(ed.message(), msg);
+        }
+        assert_eq!(text(&ed), expected_text);
+    }
 }

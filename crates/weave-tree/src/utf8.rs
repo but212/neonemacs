@@ -97,86 +97,12 @@ impl Edge3 {
     }
 }
 
-/// A scalar crossing one seam. `outside` counts bytes from the original text.
-struct EdgeScalar {
-    ch: char,
-    outside: u8,
-}
-
-impl EdgeScalar {
-    fn outside(&self) -> usize {
-        usize::from(self.outside)
-    }
-
-    fn inside(&self) -> usize {
-        self.ch.len_utf8() - self.outside()
-    }
-}
-
 /// Result of pre-mutation UTF-8 seam analysis around an edit site (D-01).
-pub(crate) struct SeamMerge(SeamKind);
-
-enum SeamKind {
-    Separate {
-        left: Option<EdgeScalar>,
-        right: Option<EdgeScalar>,
-    },
-    Across {
-        ch: char,
-        left: u8,
-        right: u8,
-    },
-}
-
-pub(crate) struct SeamParts {
-    pub(crate) original_trim: (usize, usize),
-    pub(crate) insert_trim: (usize, usize),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SeamMerge {
+    pub(crate) original_trim: (u8, u8),
+    pub(crate) insert_trim: (u8, u8),
     pub(crate) chars: (Option<char>, Option<char>),
-}
-
-impl SeamMerge {
-    const NONE: Self = Self(SeamKind::Separate {
-        left: None,
-        right: None,
-    });
-
-    pub(crate) fn is_empty(&self) -> bool {
-        matches!(
-            self.0,
-            SeamKind::Separate {
-                left: None,
-                right: None
-            }
-        )
-    }
-
-    pub(crate) fn parts(&self) -> SeamParts {
-        match &self.0 {
-            SeamKind::Separate { left, right } => {
-                let (left, right) = (left.as_ref(), right.as_ref());
-                SeamParts {
-                    original_trim: (
-                        left.map_or(0, EdgeScalar::outside),
-                        right.map_or(0, EdgeScalar::outside),
-                    ),
-                    insert_trim: (
-                        left.map_or(0, EdgeScalar::inside),
-                        right.map_or(0, EdgeScalar::inside),
-                    ),
-                    chars: (left.map(|s| s.ch), right.map(|s| s.ch)),
-                }
-            }
-            SeamKind::Across { ch, left, right } => {
-                let (left, right) = (usize::from(*left), usize::from(*right));
-                // One scalar consumes the entire insert and is emitted only once.
-                SeamParts {
-                    original_trim: (left, right),
-                    insert_trim: (ch.len_utf8() - left - right, 0),
-                    chars: (Some(*ch), None),
-                }
-            }
-        }
-    }
 }
 
 /// Finds the scalars crossing the edit boundaries from the last/first three
@@ -191,7 +117,7 @@ pub(crate) fn compute_seam_merge(
     insert_head: &Edge3,
     insert_tail: impl FnOnce() -> Edge3,
     right_head: &Edge3,
-) -> SeamMerge {
+) -> Option<SeamMerge> {
     let insert_head = insert_head.as_slice();
     let right_head = right_head.as_slice();
     // With no insert, there is only one seam: left tail against right head.
@@ -200,7 +126,7 @@ pub(crate) fn compute_seam_merge(
         .first()
         .map_or(right_can_merge, |&b| is_utf8_cont(b));
     if !left_can_merge && !right_can_merge {
-        return SeamMerge::NONE;
+        return None;
     }
 
     let mut window = [0u8; 8];
@@ -226,13 +152,15 @@ pub(crate) fn compute_seam_merge(
     let left = if let Some((r, ch)) = crossing_scalar(&window[..end], left_boundary) {
         let outside = (left_boundary - r.start) as u8;
         if r.end > right_boundary {
-            return SeamMerge(SeamKind::Across {
-                ch,
-                left: outside,
-                right: (r.end - right_boundary) as u8,
+            let right = (r.end - right_boundary) as u8;
+            // One scalar consumes the entire insert and is emitted only once.
+            return Some(SeamMerge {
+                original_trim: (outside, right),
+                insert_trim: (ch.len_utf8() as u8 - outside - right, 0),
+                chars: (Some(ch), None),
             });
         }
-        Some(EdgeScalar { ch, outside })
+        Some((ch, outside))
     } else {
         None
     };
@@ -246,14 +174,25 @@ pub(crate) fn compute_seam_merge(
             end = right_boundary + right_head.len();
             window[right_boundary..end].copy_from_slice(right_head);
         }
-        crossing_scalar(&window[..end], right_boundary).map(|(r, ch)| EdgeScalar {
-            ch,
-            outside: (r.end - right_boundary) as u8,
-        })
+        crossing_scalar(&window[..end], right_boundary)
+            .map(|(r, ch)| (ch, (r.end - right_boundary) as u8))
     } else {
         None
     };
-    SeamMerge(SeamKind::Separate { left, right })
+    if left.is_none() && right.is_none() {
+        return None;
+    }
+    Some(SeamMerge {
+        original_trim: (
+            left.map_or(0, |(_, outside)| outside),
+            right.map_or(0, |(_, outside)| outside),
+        ),
+        insert_trim: (
+            left.map_or(0, |(ch, outside)| ch.len_utf8() as u8 - outside),
+            right.map_or(0, |(ch, outside)| ch.len_utf8() as u8 - outside),
+        ),
+        chars: (left.map(|(ch, _)| ch), right.map(|(ch, _)| ch)),
+    })
 }
 
 #[cfg(test)]
@@ -274,45 +213,45 @@ mod tests {
 
     #[test]
     fn short_insert_does_not_read_its_tail() {
-        let parts = compute_seam_merge(
+        let seam = compute_seam_merge(
             edge3(b"\xF0"),
             &Edge3::from_slice(b"\x9F\x98"),
             || panic!("head is the entire insert"),
             &Edge3::from_slice(b"\x80"),
         )
-        .parts();
-        assert_eq!(parts.original_trim, (1, 1));
-        assert_eq!(parts.insert_trim, (2, 0));
-        assert_eq!(parts.chars, (Some('😀'), None));
+        .unwrap();
+        assert_eq!(seam.original_trim, (1, 1));
+        assert_eq!(seam.insert_trim, (2, 0));
+        assert_eq!(seam.chars, (Some('😀'), None));
     }
 
     #[test]
     fn left_only_merge_does_not_read_a_long_insert_tail() {
-        let parts = compute_seam_merge(
+        let seam = compute_seam_merge(
             edge3(b"\xC3"),
             &Edge3::from_slice(b"\xA9ab"),
             || panic!("right seam cannot merge"),
             &Edge3::from_slice(b"x"),
         )
-        .parts();
-        assert_eq!(parts.original_trim, (1, 0));
-        assert_eq!(parts.insert_trim, (1, 0));
-        assert_eq!(parts.chars, (Some('é'), None));
+        .unwrap();
+        assert_eq!(seam.original_trim, (1, 0));
+        assert_eq!(seam.insert_trim, (1, 0));
+        assert_eq!(seam.chars, (Some('é'), None));
     }
 
     #[test]
     fn three_byte_insert_merges_both_seams_independently() {
         let insert = b"\xA9!\xC3";
-        let parts = compute_seam_merge(
+        let seam = compute_seam_merge(
             edge3(b"ab\xC3"),
             &Edge3::from_slice(insert),
             edge3(insert),
             &Edge3::from_slice(b"\xA9cd"),
         )
-        .parts();
-        assert_eq!(parts.original_trim, (1, 1));
-        assert_eq!(parts.insert_trim, (1, 1));
-        assert_eq!(parts.chars, (Some('é'), Some('é')));
+        .unwrap();
+        assert_eq!(seam.original_trim, (1, 1));
+        assert_eq!(seam.insert_trim, (1, 1));
+        assert_eq!(seam.chars, (Some('é'), Some('é')));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use cap_std::{ambient_authority, fs::Dir};
-use registore::{persist, persist_checked};
+use registore::{persist, persist_checked, read_chunks};
 use std::ffi::OsStr;
 use std::fs::{self, DirEntry};
 use std::io;
@@ -106,14 +106,6 @@ fn visited_save_works_with_write_and_search_but_no_directory_read() {
 }
 
 #[test]
-fn missing_parent_directory_returns_not_found() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("no_such_dir").join("file.txt");
-    let err = persist_checked(&path, |_| Ok(()), |w| w.write_all(b"abc")).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::NotFound);
-}
-
-#[test]
 fn failed_rename_preserves_target_and_cleans_tmp() {
     let dir = tempfile::tempdir().unwrap();
     let target_dir = dir.path().join("is_a_dir");
@@ -174,4 +166,112 @@ fn persist_preserves_write_order() {
         fs::read(dir.path().join(name)).unwrap(),
         b"HDR\x01line1\r\nline2"
     );
+}
+
+#[test]
+fn create_and_rollback_removes_only_newly_created_directories_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    let sentinel = existing.join("keep.txt");
+    fs::write(&sentinel, b"keep").unwrap();
+
+    let target = existing.join("a/b/new.txt");
+    let err = persist_checked(
+        &target,
+        |_| Err(io::Error::other("injected validation failure")),
+        |w| w.write_all(b"data"),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+
+    assert!(!existing.join("a").exists());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+}
+
+#[test]
+fn create_and_rollback_preserves_committed_file_on_post_rename_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("a/b/new.txt");
+    let calls = std::cell::Cell::new(0);
+
+    let err = persist_checked(
+        &target,
+        |_| {
+            let n = calls.replace(calls.get() + 1);
+            if n == 2 {
+                Err(io::Error::other("post-rename validation failure"))
+            } else {
+                Ok(())
+            }
+        },
+        |w| w.write_all(b"data"),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+    assert_eq!(fs::read(&target).unwrap(), b"data");
+}
+
+#[test]
+fn create_and_rollback_preserves_non_empty_created_parent_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("a/b/new.txt");
+    let concurrent = dir.path().join("a/other.txt");
+
+    let err = persist_checked(
+        &target,
+        |_| {
+            fs::write(&concurrent, b"keep").unwrap();
+            Err(io::Error::other("injected validation failure"))
+        },
+        |w| w.write_all(b"data"),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+
+    assert!(!dir.path().join("a/b").exists());
+    assert_eq!(fs::read(&concurrent).unwrap(), b"keep");
+}
+
+#[test]
+fn create_and_rollback_cleans_created_directories_across_cur_dir_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+
+    let target = existing.join("a").join(".").join("b").join("new.txt");
+    let err = persist_checked(
+        &target,
+        |_| Err(io::Error::other("injected validation failure")),
+        |w| w.write_all(b"data"),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+
+    assert!(!existing.join("a").exists());
+}
+
+#[test]
+fn read_chunks_streams_file_and_propagates_step_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chunks.txt");
+    let payload = b"0123456789".repeat(8192);
+    fs::write(&path, &payload).unwrap();
+
+    let loaded = read_chunks(
+        fs::File::open(&path).unwrap(),
+        Vec::new(),
+        |mut acc, chunk| {
+            acc.extend_from_slice(chunk);
+            Ok(acc)
+        },
+    )
+    .unwrap();
+    assert_eq!(loaded, payload);
+
+    let err = read_chunks(fs::File::open(&path).unwrap(), (), |(), _| {
+        Err(io::Error::from(io::ErrorKind::OutOfMemory))
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
 }

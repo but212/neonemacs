@@ -1,6 +1,6 @@
 //! Shared cell representation and glyph encoding for document and interface rows.
 
-use crate::core::TokenKind;
+use neonemacs_syntax::TokenKind;
 
 /// Inline-first UTF-8 cell glyph storage (avoids heap allocation for ASCII/single chars,
 /// falling back to `String` only when combining marks exceed 4 UTF-8 bytes).
@@ -131,12 +131,12 @@ impl PartialEq<String> for CellGlyph {
     }
 }
 
-/// A single terminal cell containing display glyph and syntax style (I-22).
+/// A single terminal cell containing display glyph and syntax style (I-16).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
     pub glyph: CellGlyph,
     pub style: TokenKind,
-    /// Drawn in reverse video: the active region or the current search match (I-47).
+    /// Drawn in reverse video: the active region or the current search match (I-28).
     pub reverse: bool,
 }
 

@@ -1,6 +1,7 @@
 //! Command-line parsing (§12). Pure: no I/O, so every rule is tested here.
 
 use std::ffi::OsStr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 pub const USAGE: &str = "\
@@ -16,7 +17,7 @@ Usage: neonemacs [OPTION] [+LINE] [FILE]...
 #[derive(Debug, PartialEq, Eq)]
 pub struct FileArg {
     pub path: PathBuf,
-    pub line: Option<usize>,
+    pub line: Option<NonZeroUsize>,
 }
 
 /// What the command line asks for (§12). `Version` and `Help` never start the editor.
@@ -41,10 +42,8 @@ pub fn parse_args(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<I
         if let Some(s) = arg.to_str() {
             if let Some(n) = s.strip_prefix('+') {
                 let n = n
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&n| n >= 1)
-                    .ok_or_else(|| format!("invalid line number: {s}"))?;
+                    .parse::<NonZeroUsize>()
+                    .map_err(|_| format!("invalid line number: {s}"))?;
                 line = Some(n);
                 continue;
             } else if options_open && s == "--" {
@@ -84,7 +83,7 @@ mod tests {
                 },
                 FileArg {
                     path: PathBuf::from("b.txt"),
-                    line: Some(3)
+                    line: NonZeroUsize::new(3)
                 },
                 FileArg {
                     path: PathBuf::from("c.txt"),
@@ -101,7 +100,7 @@ mod tests {
             parse_args(["+1", "file.txt"]),
             Ok(Invocation::Run(vec![FileArg {
                 path: PathBuf::from("file.txt"),
-                line: Some(1)
+                line: NonZeroUsize::new(1)
             }]))
         );
         // Rejections:
@@ -180,14 +179,14 @@ mod tests {
             parse_args(["+3", "--", "-x"]),
             Ok(Invocation::Run(vec![FileArg {
                 path: PathBuf::from("-x"),
-                line: Some(3)
+                line: NonZeroUsize::new(3)
             }]))
         );
         assert_eq!(
             parse_args(["--", "+3", "f"]),
             Ok(Invocation::Run(vec![FileArg {
                 path: PathBuf::from("f"),
-                line: Some(3)
+                line: NonZeroUsize::new(3)
             }]))
         );
         // `--` does not hide the `+n` rules.
@@ -219,7 +218,7 @@ mod tests {
             parse_args(files),
             Ok(Invocation::Run(vec![FileArg {
                 path: PathBuf::from("main.rs"),
-                line: Some(4),
+                line: NonZeroUsize::new(4),
             }]))
         );
     }

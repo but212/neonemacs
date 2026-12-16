@@ -1,17 +1,18 @@
 //! Helpers for unit tests inside the core. They drive `step` and never perform an effect: a
 //! transition that asks the shell for anything panics, so such a test belongs in `tests/`,
-//! where the shell performs the effects (I-14, I-15).
+//! where the shell performs the effects (I-10, I-11).
 
 use crate::config::Config;
 use crate::effect::{Effects, Event};
 use crate::eol::Eol;
-use crate::file::{Backing, DiskState, FilePath};
+use crate::file::{Backing, DiskCheckpoint, DiskState, FilePath};
 use crate::keymap::{Code, Key, parse_key};
-use crate::{BufferId, Doc, Editor, SyntaxDef, dispatch, doc_range_bytes, encode_doc_eol, step};
+use crate::{BufferId, Doc, Editor, dispatch, doc_range_bytes, encode_doc_eol, step};
 use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use neonemacs_syntax::SyntaxDef;
 
 fn no_effects(ed: Editor, fx: &Effects) -> Editor {
     assert!(fx.is_empty(), "effect needs shell: {fx:?}");
@@ -135,4 +136,13 @@ pub fn dummy_syntax(name: &str, ext: &str) -> SyntaxDef {
         Vec::new(),
         false,
     )
+}
+
+/// Builds a [`DiskCheckpoint`] with zero mtime and `size` bytes.
+#[must_use]
+pub fn checkpoint(size: u64) -> DiskCheckpoint {
+    DiskCheckpoint {
+        mtime: core::time::Duration::ZERO,
+        size,
+    }
 }

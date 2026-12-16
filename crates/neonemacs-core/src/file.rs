@@ -14,7 +14,7 @@ pub enum DiskState {
     Unknown,
 }
 
-/// File metadata shared by reads, inspections, and successful write replies (I-05).
+/// File metadata shared by reads, inspections, and successful write replies (I-04).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskCheckpoint {
     pub mtime: Duration,
@@ -27,7 +27,7 @@ impl From<DiskCheckpoint> for DiskState {
     }
 }
 
-/// A lexically resolved path key for a file-backed buffer (I-37).
+/// A lexically resolved path key for a file-backed buffer (I-23).
 /// `resolve` is its only constructor. The key can be relative and does not identify filesystem aliases.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilePath(String);
@@ -67,7 +67,7 @@ fn split_prefix(path: &str) -> (&str, bool, &str) {
 impl FilePath {
     /// Joins `input` onto `cwd` and folds the result lexically: `.` is dropped and `..` removes the
     /// component before it. A relative path keeps the `..` it cannot fold. No link is followed, so
-    /// the function is pure (I-14).
+    /// the function is pure (I-10).
     #[must_use]
     pub fn resolve(cwd: &str, input: &str) -> Self {
         let (cwd_prefix, cwd_root, cwd_rest) = split_prefix(cwd);
@@ -146,7 +146,7 @@ pub enum ReadOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backing {
     None,
-    /// The `*scratch*` buffer (I-42). Only the core can construct this variant directly.
+    /// The `*scratch*` buffer (I-26). Only the core can construct this variant directly.
     #[non_exhaustive]
     Scratch {},
     File {

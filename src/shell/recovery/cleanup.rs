@@ -1,4 +1,4 @@
-//! Opaque cleanup-token codec (`I-61`) and staged snapshot deletion (`I-66`).
+//! Opaque cleanup-token codec (`I-39`) and staged snapshot deletion (`I-42`).
 
 use super::dir::{RecoveryDir, reopen_same_directory, verify_snapshot_id};
 use super::format::is_recovery_file_name;
@@ -21,7 +21,7 @@ pub(super) struct RecoverySnapshotRef {
 }
 
 impl CleanupPlan {
-    /// Encodes the probed directory and matching snapshot identities into an opaque `I-61` token.
+    /// Encodes the probed directory and matching snapshot identities into an opaque `I-39` token.
     pub(super) fn build_token(
         dir: &RecoveryDir,
         snapshots: &[RecoverySnapshotRef],

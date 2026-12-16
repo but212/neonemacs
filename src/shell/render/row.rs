@@ -3,7 +3,8 @@
 use super::LINE_SCAN_BYTES;
 use super::cell::{Cell, CellGlyph, append_combining_mark, glyph};
 use crate::core::width::{Metrics, pos_and_column, unit_width};
-use crate::core::{Doc, HighlightScratch, LexState, SyntaxDef, TokenKind, Unit, unit_char};
+use crate::core::{Doc, Unit, unit_char};
+use neonemacs_syntax::{LexState, SyntaxDef, TokenKind, TokenSpan, TokenSpans};
 
 pub(super) const SYNTAX_PREFIX_BUDGET: usize = 4096;
 const LINE_HIGHLIGHT_WORK_BUDGET: usize = 256 * 1024;
@@ -19,7 +20,7 @@ pub(super) fn line_cells_with_scratch(
     left: usize,
     metrics: Metrics,
     marks: &[Option<(usize, usize)>],
-    highlight: &mut HighlightScratch,
+    highlight: &mut TokenSpans,
 ) {
     let (start, end) = (line.start, line.end);
     let width = cells.len();
@@ -32,14 +33,17 @@ pub(super) fn line_cells_with_scratch(
     };
 
     let mut heading_style = None;
-    // Scratch may still contain the previous row's tokens.
-    let mut token_kinds: &[TokenKind] = &[];
+    // Scratch may still contain the previous row's spans.
+    let mut token_spans: &[TokenSpan] = &[];
     if let Some((def, start_state)) = syntax {
-        heading_style =
-            def.heading_style_within_budget(text, start..end, LINE_HIGHLIGHT_WORK_BUDGET);
+        heading_style = def.heading_style_within_budget(
+            text,
+            start..end,
+            start_state,
+            LINE_HIGHLIGHT_WORK_BUDGET,
+        );
         if heading_style.is_none() {
-            let mut preview_end = Some(end);
-            if long_line {
+            let preview_end = if long_line {
                 let limit = text.floor_boundary(start.saturating_add(LINE_SCAN_BYTES).min(end));
                 let (mut scan_pos, mut scan_col) = (pos, col);
                 while scan_pos < limit && scan_col < right {
@@ -49,23 +53,25 @@ pub(super) fn line_cells_with_scratch(
                     scan_col += unit_width(unit, scan_col, metrics);
                     scan_pos += len;
                 }
-                preview_end = def.highlight_preview_end(text, scan_pos, limit, end);
-            }
-            if let Some(preview_end) = preview_end {
-                *highlight = def.highlight_line_with_scratch(
-                    text,
-                    start..preview_end,
-                    start_state,
-                    LINE_HIGHLIGHT_WORK_BUDGET,
-                    std::mem::take(highlight),
-                );
-                token_kinds = highlight.tokens();
-            }
+                def.highlight_preview_end(text, scan_pos, limit, end)
+            } else {
+                end
+            };
+            (*highlight, _) = def.highlight_line_with_scratch(
+                text,
+                start..preview_end,
+                start_state,
+                LINE_HIGHLIGHT_WORK_BUDGET,
+                std::mem::take(highlight),
+            );
+            token_spans = highlight.as_slice();
         }
     }
 
     let draw_end = text.floor_boundary(pos.saturating_add(LINE_SCAN_BYTES).min(end));
     let mut base_visible = false;
+    let mut span_idx = 0usize;
+    let mut span_end = 0usize;
     while pos < draw_end {
         let Some((unit, len)) = text.decode_at(pos) else {
             break;
@@ -91,10 +97,19 @@ pub(super) fn line_cells_with_scratch(
         let style = if let Some(style) = heading_style {
             style
         } else {
-            token_kinds
-                .get(pos - start)
-                .copied()
-                .unwrap_or(TokenKind::Normal)
+            let rel = pos - start;
+            while span_idx < token_spans.len() {
+                let next_end = span_end + token_spans[span_idx].len().get();
+                if next_end <= rel {
+                    span_end = next_end;
+                    span_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            token_spans
+                .get(span_idx)
+                .map_or(TokenKind::Normal, |span| span.kind())
         };
         let reverse = marks
             .iter()
@@ -155,8 +170,9 @@ mod tests {
     use super::super::cell::CELL_GLYPH_BYTES;
     use super::super::test_support::{OLD_SYNTAX_THRESHOLD, huge_doc_with_prefix};
     use super::*;
+    use crate::core::Replace;
     use crate::core::width::bytes_width;
-    use crate::core::{Replace, highlight_line};
+    use neonemacs_syntax::{highlight_line, token_at};
     use std::num::NonZeroU8;
 
     const M8: Metrics = Metrics::new(NonZeroU8::new(8).unwrap(), false);
@@ -170,7 +186,7 @@ mod tests {
         metrics: Metrics,
         marks: &[Option<(usize, usize)>],
     ) {
-        let mut scratch = HighlightScratch::new();
+        let mut scratch = TokenSpans::new();
         line_cells_with_scratch(
             cells,
             syntax,
@@ -216,7 +232,7 @@ mod tests {
     #[test]
     fn an_unhighlighted_line_does_not_reuse_styles_from_the_previous_line() {
         let def = test_syntax(None, &["let"]);
-        let mut highlight = HighlightScratch::new();
+        let mut highlight = TokenSpans::new();
         let mut cells = [Cell::space(), Cell::space(), Cell::space()];
         let text = Doc::from_bytes(b"let\nabc");
         line_cells_with_scratch(
@@ -261,8 +277,11 @@ mod tests {
             );
             assert_eq!(cells[0].glyph, format!("a{}", "\u{0301}".repeat(3000)));
             assert_eq!(
-                highlight_line(Some(&def), &text, 0..input.len())[input.len() - 3],
-                TokenKind::Keyword
+                token_at(
+                    &highlight_line(Some(&def), &text, 0..input.len()),
+                    input.len() - 3
+                ),
+                Some(TokenKind::Keyword)
             );
             assert!(
                 cells[2..5].iter().all(|c| c.style == TokenKind::Keyword),
@@ -300,7 +319,7 @@ mod tests {
         );
         assert!(cells[0].glyph.starts_with("a\u{0301}"));
         assert!(cells[0].glyph.len() <= CELL_GLYPH_BYTES);
-        assert_eq!(cells[0].style, TokenKind::Normal);
+        assert_eq!(cells[0].style, TokenKind::Keyword);
         assert_eq!(cells[19].glyph, "$");
     }
 
@@ -338,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn long_line_highlighting_preserves_raw_string_openers_crossing_right_edge() {
+    fn long_line_highlighting_does_not_special_case_raw_string_openers_crossing_right_edge() {
         let def = test_syntax(None, &[]).with_raw_strings(true);
         for count in [1, usize::from(u8::MAX)] {
             let hashes = "#".repeat(count);
@@ -348,7 +367,7 @@ mod tests {
                 "x".repeat(5000)
             );
             let text = Doc::from_bytes(input.as_bytes());
-            for width in [20, 300] {
+            for (width, expected) in [(20, TokenKind::Normal), (300, TokenKind::String)] {
                 let mut cells = vec![Cell::space(); width];
                 line_cells_into(
                     &mut cells,
@@ -359,11 +378,7 @@ mod tests {
                     M8,
                     &[],
                 );
-                assert_eq!(
-                    cells[18].style,
-                    TokenKind::String,
-                    "hashes={count}, width={width}"
-                );
+                assert_eq!(cells[18].style, expected, "hashes={count}, width={width}");
             }
         }
     }
@@ -372,7 +387,9 @@ mod tests {
     fn long_line_highlighting_checks_full_heading_prefix_beyond_right_edge() {
         let m = M8;
         let prefix = format!("{}###", " ".repeat(18));
-        let def = test_syntax(None, &[]).with_heading_prefix(Some(prefix));
+        let def = test_syntax(None, &[])
+            .try_with_heading_prefix(Some(prefix))
+            .unwrap();
         for (ending, expected) in [("###", TokenKind::Keyword), ("##!", TokenKind::Normal)] {
             let input = format!("{}{ending}{}", " ".repeat(18), "x".repeat(5000));
             let text = Doc::from_bytes(input.as_bytes());
@@ -387,8 +404,8 @@ mod tests {
                 &[],
             );
             assert_eq!(
-                highlight_line(Some(&def), &text, 0..input.len())[18],
-                expected
+                token_at(&highlight_line(Some(&def), &text, 0..input.len()), 18),
+                Some(expected)
             );
             assert!(cells[..19].iter().all(|c| c.style == expected));
         }
@@ -402,7 +419,9 @@ mod tests {
         ] {
             let prefix = "#".repeat(len);
             let doc = Doc::from_bytes(prefix.as_bytes());
-            let def = test_syntax(None, &[]).with_heading_prefix(Some(prefix));
+            let def = test_syntax(None, &[])
+                .try_with_heading_prefix(Some(prefix))
+                .unwrap();
             let mut cells = vec![Cell::space(); 4];
             line_cells_into(
                 &mut cells,
@@ -456,7 +475,8 @@ mod tests {
             vec![],
             false,
         )
-        .with_heading_prefix(Some("#".to_owned()));
+        .try_with_heading_prefix(Some("#".to_owned()))
+        .unwrap();
         let heading = Doc::from_bytes(format!("# {}", "a".repeat(5000)).as_bytes());
         let mut cells = vec![Cell::space(); 10];
         line_cells_into(
@@ -556,7 +576,8 @@ mod tests {
             vec![],
             false,
         )
-        .with_heading_prefix(Some("#".to_owned()));
+        .try_with_heading_prefix(Some("#".to_owned()))
+        .unwrap();
 
         let non_heading_line = b"abc#def\n";
         let non_heading = huge_doc_with_prefix(non_heading_line);
@@ -723,5 +744,25 @@ mod tests {
             ["\u{1112}\u{1161}\u{11AB}", "", " "]
         );
         assert_eq!(cells_of("\u{1112}\u{1161}\u{11AB}x", 1, 3), [" ", "x", " "]);
+    }
+
+    #[test]
+    fn heading_prefix_still_highlights_non_heading_lines() {
+        let def = test_syntax(None, &["let"])
+            .try_with_heading_prefix(Some("#".to_owned()))
+            .unwrap();
+        let text = Doc::from_bytes(b"let x = 1");
+        let mut cells = vec![Cell::space(); 10];
+        line_cells_into(
+            &mut cells,
+            Some((&def, LexState::Normal)),
+            &text,
+            0..text.total_bytes(),
+            0,
+            M8,
+            &[],
+        );
+        assert!(cells[..3].iter().all(|c| c.style == TokenKind::Keyword));
+        assert_eq!(cells[8].style, TokenKind::Number);
     }
 }

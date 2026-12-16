@@ -215,10 +215,75 @@ fn distinct_filenames(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
     false
 }
 
-/// Resolves the write target and runs `validate` at preparation and on both sides of
-/// atomic replacement. A post-replacement error does not undo the write. On success,
-/// metadata is sampled from the same open parent; it can be unavailable.
+fn first_missing_dir(dir: &Path) -> Option<PathBuf> {
+    if dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+
+    let mut missing = None;
+    let mut cur = Some(dir);
+    while let Some(p) = cur.filter(|p| !p.as_os_str().is_empty()) {
+        if fs::symlink_metadata(p).is_ok() {
+            break;
+        }
+        missing = Some(p.to_path_buf());
+        cur = p.parent();
+    }
+    missing
+}
+
+fn rollback_dirs(parent: &Path, root: &Path) {
+    let mut cur = Some(parent);
+    while let Some(dir) = cur {
+        match fs::remove_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => break,
+        }
+        if dir == root {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+/// Resolves the write target (creating missing parent directories unless `path` is a symlink and
+/// rolling them back on pre-commit failure) and runs `validate` at preparation and on both sides
+/// of atomic replacement. A post-replacement error does not undo the write. On success, metadata
+/// is sampled from the same open parent; it can be unavailable.
 pub fn persist_checked(
+    path: &Path,
+    validate: impl Fn(SaveDestination<'_>) -> io::Result<()>,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<Option<Metadata>> {
+    let created_root = if !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+        && let Some(parent) = path.parent().filter(|&p| !p.as_os_str().is_empty())
+    {
+        let root = first_missing_dir(parent);
+        if let Err(err) = fs::create_dir_all(parent) {
+            if let Some(root) = root.as_deref() {
+                rollback_dirs(parent, root);
+            }
+            return Err(err);
+        }
+        root.map(|root| (parent, root))
+    } else {
+        None
+    };
+
+    let result = persist_checked_in_existing_parent(path, validate, write);
+    if result.is_err()
+        && let Some((parent, root)) = created_root
+    {
+        rollback_dirs(parent, &root);
+    }
+    result
+}
+
+fn persist_checked_in_existing_parent(
     path: &Path,
     validate: impl Fn(SaveDestination<'_>) -> io::Result<()>,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
@@ -557,6 +622,30 @@ mod tests {
     }
 
     #[test]
+    fn first_missing_dir_ignores_parent_dir_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let unnormalized = dir.path().join("a/../b");
+        assert_eq!(first_missing_dir(&unnormalized), None);
+    }
+
+    #[test]
+    fn rollback_dirs_cleans_partial_prefix_when_leaf_was_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        let sentinel = existing.join("keep.txt");
+        fs::write(&sentinel, b"keep").unwrap();
+
+        let root = existing.join("a");
+        fs::create_dir(&root).unwrap();
+        let parent = root.join("b");
+        rollback_dirs(&parent, &root);
+
+        assert!(!root.exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+    }
+
+    #[test]
     fn missing_vs_existing_possible_alias_is_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let (directory, parent_id) = open_parent(dir.path());
@@ -588,5 +677,14 @@ mod tests {
                 DestinationUncertainty::PossibleAlias
             ))
         ));
+    }
+
+    #[test]
+    fn missing_parent_directory_returns_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no_such_dir").join("file.txt");
+        let err = persist_checked_in_existing_parent(&path, |_| Ok(()), |w| w.write_all(b"abc"))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }

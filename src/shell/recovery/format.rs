@@ -12,11 +12,11 @@ pub const MAX_RECOVERY_HEADER_BYTES: usize = 64 * 1024;
 // Independent of max-file-size: a buffer can grow after opening, and CRLF expands on disk.
 pub const MAX_RECOVERY_BODY_BYTES: u64 = 1 << 30;
 
-/// Snapshot of a single modified buffer sent to the background recovery worker (`I-64`).
+/// Snapshot of a single modified buffer sent to the background recovery worker (`I-40`).
 #[derive(Debug, Clone)]
 pub struct RecoverySnapshot {
     pub buffer_id: BufferId,
-    pub path: Option<String>,
+    pub path: String,
     pub name: String,
     pub doc: Doc,
     pub eol: Eol,
@@ -39,7 +39,7 @@ fn invalid_data(msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io:
 
 /// Computes the per-instance, per-buffer recovery file name (`<pid>-<id>-<hash>.rec`).
 #[must_use]
-pub fn recovery_file_name(pid: u32, buffer_id: BufferId, path: Option<&str>) -> String {
+pub fn recovery_file_name(pid: u32, buffer_id: BufferId, path: &str) -> String {
     format!(
         "{pid}-{}-{:016x}.{REC_EXTENSION}",
         buffer_id.0,
@@ -60,11 +60,8 @@ pub(super) fn is_pid_recovery_file_name(name: &OsStr, pid_prefix: &str) -> bool 
 }
 
 #[must_use]
-pub const fn fnv1a_64(path: Option<&str>) -> u64 {
-    let Some(s) = path else {
-        return 0;
-    };
-    let bytes = s.as_bytes();
+pub const fn fnv1a_64(path: &str) -> u64 {
+    let bytes = path.as_bytes();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut i = 0;
     while i < bytes.len() {
@@ -116,20 +113,13 @@ pub fn encode_header(
     snap: &RecoverySnapshot,
     timestamp_secs: u64,
 ) -> io::Result<Vec<u8>> {
-    let eol = match snap.eol {
-        Eol::Lf => "lf",
-        Eol::Crlf => "crlf",
-    };
-    let mut meta = format!(
-        "pid={pid}\nbuffer_id={}\neol={eol}\ntimestamp={timestamp_secs}\nname={}\n",
+    let eol = snap.eol.as_str();
+    let meta = format!(
+        "pid={pid}\nbuffer_id={}\neol={eol}\ntimestamp={timestamp_secs}\nname={}\npath={}\n",
         snap.buffer_id.0,
-        escape_field(&snap.name)
+        escape_field(&snap.name),
+        escape_field(&snap.path)
     );
-    if let Some(path) = &snap.path {
-        meta.push_str("path=");
-        meta.push_str(&escape_field(path));
-        meta.push('\n');
-    }
 
     let meta_bytes = meta.as_bytes();
     if meta_bytes.len() > MAX_RECOVERY_HEADER_BYTES {
@@ -185,13 +175,7 @@ pub fn parse_recovery_header(header_bytes: &[u8]) -> io::Result<RecoveryMeta> {
         match k {
             "pid" => pid = v.parse::<u32>().ok(),
             "buffer_id" => buffer_id = v.parse::<u32>().ok().map(BufferId),
-            "eol" => {
-                eol = match v {
-                    "lf" => Some(Eol::Lf),
-                    "crlf" => Some(Eol::Crlf),
-                    _ => None,
-                };
-            }
+            "eol" => eol = Eol::parse(v),
             "timestamp" => timestamp_secs = v.parse::<u64>().ok(),
             "name" => name = Some(unescape_field(v)?),
             "path" => path = Some(unescape_field(v)?),
@@ -270,13 +254,12 @@ mod tests {
 
     #[test]
     fn fnv1a_64_and_escape_cr_and_short_header_roundtrip() {
-        assert_eq!(fnv1a_64(None), 0);
-        assert_eq!(fnv1a_64(Some("a")), 0xaf63_dc4c_8601_ec8c);
-        assert_ne!(fnv1a_64(Some("ab")), fnv1a_64(Some("ba")));
+        assert_eq!(fnv1a_64("a"), 0xaf63_dc4c_8601_ec8c);
+        assert_ne!(fnv1a_64("ab"), fnv1a_64("ba"));
 
         let snap = RecoverySnapshot {
             buffer_id: BufferId(9),
-            path: Some("dir\rname\\file\n.txt".to_owned()),
+            path: "dir\rname\\file\n.txt".to_owned(),
             name: "my\rname".to_owned(),
             doc: Doc::from_bytes(b"body"),
             eol: Eol::Lf,
@@ -311,7 +294,7 @@ mod tests {
 
         let snap = RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: None,
+            path: "note.txt".to_owned(),
             name: "a".repeat(MAX_RECOVERY_HEADER_BYTES),
             doc: Doc::default(),
             eol: Eol::Lf,
@@ -325,7 +308,7 @@ mod tests {
     fn encoded_body_len_accounts_for_crlf_and_check_body_size_enforces_limit() {
         let snap = RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: Some("note.txt".to_owned()),
+            path: "note.txt".to_owned(),
             name: "note.txt".to_owned(),
             doc: Doc::from_bytes(b"edited\n"),
             eol: Eol::Crlf,

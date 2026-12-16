@@ -1,4 +1,4 @@
-//! Validated recovery directory and snapshot file-handle boundary (`I-62`, `I-66`).
+//! Validated recovery directory and snapshot file-handle boundary (`I-42`).
 
 use crate::shell::xdg_env_path;
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
@@ -13,7 +13,7 @@ pub fn recovery_dir() -> Option<PathBuf> {
     xdg_env_path("XDG_STATE_HOME", &[".local", "state"], "recovery")
 }
 
-/// Validated recovery directory handle paired with its configured path and file identity (`I-66`).
+/// Validated recovery directory handle paired with its configured path and file identity (`I-42`).
 pub(super) struct RecoveryDir {
     path: PathBuf,
     dir: Dir,
@@ -65,11 +65,6 @@ impl RecoveryDir {
     /// Re-opens `self.path` and verifies it still refers to the same directory identity.
     pub(super) fn reopen_verified(&self) -> io::Result<Dir> {
         reopen_same_directory(&self.path, self.id)
-    }
-
-    /// Opens a snapshot file inside this directory without following symlinks.
-    pub(super) fn open_snapshot(&self, name: &Path) -> io::Result<File> {
-        open_snapshot_in(&self.dir, name)
     }
 }
 

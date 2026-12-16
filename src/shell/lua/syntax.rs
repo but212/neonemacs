@@ -1,8 +1,8 @@
 //! Lua `syntax.register`: declares syntax definitions from Lua.
 
 use super::{active_context, mutate_editor};
-use crate::core::SyntaxDef;
 use mlua::{Lua, Table};
+use neonemacs_syntax::{SyntaxDef, SyntaxDefError};
 
 pub(super) fn install_syntax_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
     let syntax_table = lua.create_table()?;
@@ -90,20 +90,8 @@ fn parse_block_comment(spec: &Table) -> mlua::Result<Option<(String, String)>> {
 }
 
 fn parse_syntax_def(name: String, spec: &Table) -> mlua::Result<SyntaxDef> {
-    if name.trim().is_empty() {
-        return Err(mlua::Error::RuntimeError(
-            "syntax name must not be empty".to_string(),
-        ));
-    }
-
     let extensions = parse_string_list(spec, "extensions")?;
     let filenames = parse_string_list(spec, "filenames")?;
-    if extensions.is_empty() && filenames.is_empty() {
-        return Err(mlua::Error::RuntimeError(
-            "syntax spec must have at least one extension or filename".to_string(),
-        ));
-    }
-
     let line_comment = parse_optional_string(spec, "line_comment")?;
     let block_comment = parse_block_comment(spec)?;
     let nested_block_comments = parse_optional_bool(spec, "nested_block_comments")?;
@@ -113,13 +101,8 @@ fn parse_syntax_def(name: String, spec: &Table) -> mlua::Result<SyntaxDef> {
     let single_quote_char_only = parse_optional_bool(spec, "single_quote_char_only")?;
     let raw_strings = parse_optional_bool(spec, "raw_strings")?;
     let heading_prefix = parse_optional_string(spec, "heading")?;
-    if heading_prefix.as_deref() == Some("") {
-        return Err(mlua::Error::RuntimeError(
-            "heading must not be empty".to_string(),
-        ));
-    }
 
-    let def = SyntaxDef::new(
+    let def = SyntaxDef::try_new(
         name,
         extensions,
         filenames,
@@ -128,13 +111,14 @@ fn parse_syntax_def(name: String, spec: &Table) -> mlua::Result<SyntaxDef> {
         types,
         case_insensitive,
     )
-    .with_heading_prefix(heading_prefix)
+    .and_then(|def| def.try_with_heading_prefix(heading_prefix))
+    .map_err(|err: SyntaxDefError| mlua::Error::RuntimeError(err.message().to_owned()))?
     .with_single_quote_char_only(single_quote_char_only)
     .with_raw_strings(raw_strings);
     match (block_comment, nested_block_comments) {
         (Some((open, close)), nested) => def
             .with_block_comment(open, close, nested)
-            .map_err(mlua::Error::RuntimeError),
+            .map_err(|err| mlua::Error::RuntimeError(err.message().to_owned())),
         (None, true) => Err(mlua::Error::RuntimeError(
             "nested_block_comments requires block_comment delimiters".to_owned(),
         )),
@@ -144,16 +128,22 @@ fn parse_syntax_def(name: String, spec: &Table) -> mlua::Result<SyntaxDef> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-
     use crate::core::render::scroll_with_areas;
-    use crate::core::{
-        Backing, Config, Doc, Editor, LexState, SyntaxDef, SyntaxRegistry, TokenKind,
-        highlight_line_with_state, switch_to,
-    };
+    use crate::core::{Backing, Config, Doc, Editor};
     use crate::shell::lua::new_state;
     use crate::shell::lua::tests::{bootstrapped, script};
     use crate::shell::render::render_windows_into;
+    use neonemacs_syntax::{
+        LexState, SyntaxDef, SyntaxRegistry, TokenKind, TokenSpan, highlight_line_with_state,
+    };
+
+    fn expand(spans: &[TokenSpan]) -> Vec<TokenKind> {
+        let mut out = Vec::new();
+        for &span in spans {
+            out.resize(out.len() + span.len().get(), span.kind());
+        }
+        out
+    }
 
     fn lang_of<'a>(reg: &'a SyntaxRegistry, file: &str) -> Option<&'a str> {
         reg.find_by_filename(file).map(SyntaxDef::name)
@@ -301,22 +291,23 @@ mod tests {
         assert_eq!(
             s1,
             LexState::BlockComment {
-                depth: NonZeroUsize::MIN
+                rule: 0,
+                depth: core::num::NonZeroU32::MIN
             }
         );
-        assert!(t1.iter().all(|&t| t == TokenKind::Comment));
+        assert!(expand(&t1).iter().all(|&t| t == TokenKind::Comment));
 
         let (t2, s2) = highlight_line_with_state(Some(def), &doc, 9..19, s1);
         assert_eq!(s2, LexState::Normal);
-        assert!(t2[..6].iter().all(|&t| t == TokenKind::Comment));
+        assert!(expand(&t2)[..6].iter().all(|&t| t == TokenKind::Comment));
 
         let (t3, s3) = highlight_line_with_state(Some(def), &doc, 20..24, s2);
         assert_eq!(s3, LexState::RawString { hashes: 1 });
-        assert!(t3.iter().all(|&t| t == TokenKind::String));
+        assert!(expand(&t3).iter().all(|&t| t == TokenKind::String));
 
         let (t4, s4) = highlight_line_with_state(Some(def), &doc, 25..28, s3);
         assert_eq!(s4, LexState::Normal);
-        assert!(t4.iter().all(|&t| t == TokenKind::String));
+        assert!(expand(&t4).iter().all(|&t| t == TokenKind::String));
     }
 
     #[test]
@@ -336,11 +327,16 @@ mod tests {
         for (line, depth) in [("/* outer /* inner", 2), ("*/ fn still_commented() {}", 1)] {
             let doc = Doc::from_bytes(line.as_bytes());
             let (tokens, next) = highlight_line_with_state(Some(rust), &doc, 0..line.len(), state);
-            assert!(tokens.iter().all(|&token| token == TokenKind::Comment));
+            assert!(
+                expand(&tokens)
+                    .iter()
+                    .all(|&token| token == TokenKind::Comment)
+            );
             assert_eq!(
                 next,
                 LexState::BlockComment {
-                    depth: NonZeroUsize::new(depth).unwrap()
+                    rule: 0,
+                    depth: core::num::NonZeroU32::new(depth).unwrap()
                 }
             );
             state = next;
@@ -348,7 +344,7 @@ mod tests {
         let doc = Doc::from_bytes(b"*/ fn real() {}");
         let (tokens, next) =
             highlight_line_with_state(Some(rust), &doc, 0..doc.total_bytes(), state);
-        assert_eq!(tokens[3], TokenKind::Keyword);
+        assert_eq!(expand(&tokens)[3], TokenKind::Keyword);
         assert_eq!(next, LexState::Normal);
     }
 
@@ -369,7 +365,7 @@ mod tests {
             let doc = Doc::from_bytes(code.as_bytes());
             let (tokens, next) =
                 highlight_line_with_state(Some(syntax), &doc, 0..code.len(), state);
-            assert_eq!(tokens[0], TokenKind::Keyword, "{file}");
+            assert_eq!(expand(&tokens)[0], TokenKind::Keyword, "{file}");
             assert_eq!(next, LexState::Normal, "{file}");
         }
     }
@@ -382,7 +378,7 @@ mod tests {
             Doc::from_bytes(b"/* r#\" */\nfn main() {}"),
             Backing::None,
         );
-        let (ed, windows) = scroll_with_areas(switch_to(ed, id), 80, 5);
+        let (ed, windows) = scroll_with_areas(ed.switch_to(id), 80, 5);
         let mut grid = Vec::new();
         render_windows_into(&ed, 80, 5, windows, &mut grid);
         assert_eq!(grid[80].style, TokenKind::Keyword);
@@ -404,7 +400,7 @@ mod tests {
             first.len() + 1..doc.total_bytes(),
             state,
         );
-        assert_eq!(tokens[0], TokenKind::Keyword);
+        assert_eq!(expand(&tokens)[0], TokenKind::Keyword);
     }
 
     #[test]
@@ -419,7 +415,7 @@ mod tests {
         let line = b"var x = 1";
         let doc = Doc::from_bytes(line);
         let (tokens, state) = highlight_line_with_state(syntax, &doc, 0..line.len(), state);
-        assert_eq!(tokens[0], TokenKind::Keyword);
+        assert_eq!(expand(&tokens)[0], TokenKind::Keyword);
         assert_eq!(state, LexState::Normal);
     }
 

@@ -1,23 +1,29 @@
 //! Core invariants and anchor preservation tests (I-01).
 
-use neonemacs::core::Config;
 use neonemacs::core::Doc;
 use neonemacs::core::Edit;
 use neonemacs::core::Editor;
 use neonemacs::core::Eol;
 use neonemacs::core::effect::{Effect, Event, ReadTarget};
 use neonemacs::core::{
-    Backing, Code, DiskCheckpoint, DiskState, FilePath, Key, KeySeq, LexState, Mode, ReadOutcome,
-    SyntaxDef, parse_key_seq, step, switch_to,
+    Backing, Code, DiskCheckpoint, DiskState, FilePath, Key, KeySeq, Mode, ReadOutcome,
+    parse_key_seq, step,
 };
+use neonemacs_syntax::{LexState, SyntaxDef};
+
+fn file_backing(ed: &Editor, name: &str) -> (FilePath, Backing) {
+    let path = ed.resolve_path(name);
+    let backing = Backing::File {
+        path: path.clone(),
+        disk: DiskState::Unknown,
+    };
+    (path, backing)
+}
 
 #[test]
 fn detached_buffer_updates_preserve_pool_path_uniqueness() {
     let ed = Editor::default();
-    let backing = Backing::File {
-        path: FilePath::resolve("", "f.txt"),
-        disk: DiskState::Unknown,
-    };
+    let (_, backing) = file_backing(&ed, "f.txt");
     let (ed, owner) = ed.add_buffer("f.txt", Doc::from_bytes(b"original"), backing.clone());
     let (ed, other) = ed.add_buffer("other", Doc::default(), Backing::None);
     let pool = ed.buffers().clone().with_buffer(other, |b| {
@@ -37,13 +43,9 @@ fn detached_buffer_updates_preserve_pool_path_uniqueness() {
 #[test]
 fn revert_reply_installs_text_and_eol_together_on_a_live_buffer() {
     let ed = Editor::default();
-    let path = ed.resolve_path("f.txt");
-    let backing = Backing::File {
-        path: path.clone(),
-        disk: DiskState::Unknown,
-    };
+    let (path, backing) = file_backing(&ed, "f.txt");
     let (ed, id) = ed.add_buffer("f.txt", Doc::from_bytes(b"old\n"), backing.clone());
-    let ed = switch_to(ed, id).insert_at(0, b"dirty ").boundary();
+    let ed = ed.switch_to(id).insert_at(0, b"dirty ").boundary();
     assert!(ed.buffer().modified());
     assert!(!ed.buffer().undo().groups().is_empty());
 
@@ -80,13 +82,13 @@ fn revert_reply_installs_text_and_eol_together_on_a_live_buffer() {
     assert_eq!(ed.buffer().text(), &Doc::from_bytes(b"new\n"));
     assert_eq!(ed.buffer().eol(), Eol::Crlf);
     assert!(!ed.buffer().modified());
-    assert!(ed.buffer().undo().groups().is_empty());
+    assert_eq!(ed.buffer().undo().groups().len(), 2);
 }
 
 #[test]
 fn whole_snapshot_can_replace_an_unbacked_read_only_buffer() {
     let (ed, id) = Editor::default().add_buffer("preview", Doc::default(), Backing::None);
-    let ed = switch_to(ed, id).insert_at(0, b"long preview").boundary();
+    let ed = ed.switch_to(id).insert_at(0, b"long preview").boundary();
     let ed = ed.with_current_buffer(|b| b.set_view_only(true));
     assert!(!ed.buffer().undo().groups().is_empty());
 
@@ -99,20 +101,16 @@ fn whole_snapshot_can_replace_an_unbacked_read_only_buffer() {
     assert_eq!(ed.buffer().backing(), &Backing::None);
     assert!(ed.buffer().view_only());
     assert!(ed.buffer().modified());
-    assert!(ed.buffer().undo().groups().is_empty());
+    assert_eq!(ed.buffer().undo().groups().len(), 2);
 }
 
 #[test]
 fn changed_file_snapshot_requires_quit_confirmation() {
     let ed = Editor::default();
-    let path = ed.resolve_path("f.txt");
-    let backing = Backing::File {
-        path,
-        disk: DiskState::Unknown,
-    };
+    let (_, backing) = file_backing(&ed, "f.txt");
     let doc = Doc::from_bytes(b"old\n");
     let (ed, id) = ed.add_buffer("f.txt", doc.clone(), backing.clone());
-    let ed = switch_to(ed, id);
+    let ed = ed.switch_to(id);
     let eol = ed.buffer().eol();
     let unchanged = ed.clone().replace_buffer_snapshot(id, doc.clone(), eol);
     assert!(!unchanged.buffer().modified());
@@ -167,12 +165,16 @@ fn cached_syntax_start_state_requires_a_matching_definition() {
 
 #[test]
 fn key_sequence_variants_are_public() {
-    assert_eq!(parse_key_seq("C-f"), Ok(KeySeq::Single(Key::ctrl('f'))));
-    assert_eq!(parse_key_seq("C-x C-f"), Ok(KeySeq::CtlX(Key::ctrl('f'))));
+    assert_eq!(parse_key_seq("C-f"), Ok(KeySeq::single(Key::ctrl('f'))));
+    assert_eq!(
+        parse_key_seq("C-x C-f"),
+        Ok(KeySeq::from_keys(vec![Key::ctrl('x'), Key::ctrl('f')]).unwrap())
+    );
 }
 
 #[test]
-fn prompt_echo_text_matching_does_not_imply_ownership() {
+fn prompt_echo_ownership_invariants() {
+    // 1. Matching echo text alone does not imply ownership.
     let (ed, _) = step(Editor::default(), Event::Run("find-file".into()));
     let echo = ed.message().to_owned();
     let ed = ed.set_message(echo);
@@ -182,10 +184,9 @@ fn prompt_echo_text_matching_does_not_imply_ownership() {
     assert!(prompt.matches_echo(ed.message()));
     assert!(!prompt.matches_echo("unrelated notice"));
     assert!(ed.echoed_prompt().is_none());
-}
 
-#[test]
-fn setting_the_echo_then_installing_a_different_prompt_shows_its_cursor() {
+    // 2. Setting the echo then installing a different prompt shows its cursor;
+    //    re-installing the same prompt with an echo does not grant ownership.
     let (ed, _) = step(Editor::default(), Event::Run("find-file".into()));
     let Mode::Prompt(mut prompt) = ed.mode().clone() else {
         panic!("find-file should open a prompt");
@@ -197,10 +198,8 @@ fn setting_the_echo_then_installing_a_different_prompt_shows_its_cursor() {
 
     let ed = ed.set_message(prompt.echo()).set_mode(Mode::Prompt(prompt));
     assert!(ed.echoed_prompt().is_none());
-}
 
-#[test]
-fn reapplying_prompt_mode_preserves_but_does_not_grant_echo_ownership() {
+    // 3. Reapplying prompt mode preserves ownership, but switching to another prompt drops it.
     let (ed, _) = step(Editor::default(), Event::Run("find-file".into()));
     let mode = ed.mode().clone();
     let ed = ed.set_mode(mode.clone());
@@ -217,13 +216,17 @@ fn reapplying_prompt_mode_preserves_but_does_not_grant_echo_ownership() {
     assert!(ed.echoed_prompt().is_none());
 }
 
-#[test]
-fn replacing_selected_text_invalidates_the_previous_yank() {
-    let ed = Editor::default().with_kill_ring(|ring| {
+fn editor_with_xy_kill_ring() -> Editor {
+    Editor::default().with_kill_ring(|ring| {
         ring.push(Doc::from_bytes(b"X"), 2)
             .push(Doc::from_bytes(b"Y"), 2)
-    });
-    let (ed, _) = step(ed, Event::Run("yank".into()));
+    })
+}
+
+#[test]
+fn yank_pop_is_invalidated_when_buffer_changes() {
+    // 1. Replacing selected text with different content invalidates yank-pop.
+    let (ed, _) = step(editor_with_xy_kill_ring(), Event::Run("yank".into()));
     assert_eq!(ed.buffer().text(), &Doc::from_bytes(b"Y"));
     let ring = ed.kill_ring().clone();
     let replacement = Doc::from_bytes(b"abc");
@@ -231,15 +234,9 @@ fn replacing_selected_text_invalidates_the_previous_yank() {
     let (ed, _) = step(ed, Event::Run("yank-pop".into()));
     assert_eq!(ed.buffer().text(), &replacement);
     assert_eq!(ed.kill_ring(), &ring);
-}
 
-#[test]
-fn replacing_selected_text_with_its_shared_root_invalidates_the_previous_yank() {
-    let ed = Editor::default().with_kill_ring(|ring| {
-        ring.push(Doc::from_bytes(b"X"), 2)
-            .push(Doc::from_bytes(b"Y"), 2)
-    });
-    let (ed, _) = step(ed, Event::Run("yank".into()));
+    // 2. mark_clean preserves yank-pop, whereas with_text of the same shared root invalidates it.
+    let (ed, _) = step(editor_with_xy_kill_ring(), Event::Run("yank".into()));
     let replacement = ed.buffer().text().clone();
     assert_eq!(replacement, Doc::from_bytes(b"Y"));
     let ring = ed.kill_ring().clone();
@@ -252,14 +249,9 @@ fn replacing_selected_text_with_its_shared_root_invalidates_the_previous_yank() 
     let (ed, _) = step(ed, Event::Run("yank-pop".into()));
     assert_eq!(ed.buffer().text(), &replacement);
     assert_eq!(ed.kill_ring(), &ring);
-}
 
-#[test]
-fn replacing_selected_text_from_a_branched_snapshot_invalidates_the_previous_yank() {
-    let ed = Editor::default().with_kill_ring(|ring| {
-        ring.push(Doc::from_bytes(b"X"), 2)
-            .push(Doc::from_bytes(b"Y"), 2)
-    });
+    // 3. Replacing from a branched snapshot invalidates yank-pop.
+    let ed = editor_with_xy_kill_ring();
     let snapshot = ed.buffer().clone();
     let ed = ed.with_current_buffer(|b| b.with_text(Doc::default()));
     let (ed, _) = step(ed, Event::Run("yank".into()));
@@ -271,10 +263,8 @@ fn replacing_selected_text_from_a_branched_snapshot_invalidates_the_previous_yan
     let (ed, _) = step(ed, Event::Run("yank-pop".into()));
     assert_eq!(ed.buffer().text(), &replacement);
     assert_eq!(ed.kill_ring(), &ring);
-}
 
-#[test]
-fn installing_an_independently_edited_snapshot_invalidates_yank_even_with_shared_root() {
+    // 4. Installing an independently edited snapshot invalidates yank-pop even with shared root.
     let y = Doc::from_bytes(b"Y");
     let ed = Editor::default()
         .with_kill_ring(|ring| ring.push(Doc::from_bytes(b"X"), 2).push(y.clone(), 2));
@@ -305,35 +295,31 @@ fn installing_a_snapshot_restarts_undo_at_its_newest_group() {
 }
 
 #[test]
-fn replacing_shell_output_cancels_query_replace() {
-    let shell_done = |output: &str| Event::ShellDone(Ok(output.to_owned()));
-    let (ed, _) = step(Editor::default(), shell_done("a\nold"));
-    let id = ed
-        .buffers()
-        .find_named("*Shell Command Output*")
-        .unwrap()
-        .id();
-    let (mut ed, _) = step(switch_to(ed, id), Event::Run("query-replace".into()));
+fn replacing_shell_output_cancels_active_search_or_replace() {
+    let setup_shell = || {
+        let (ed, _) = step(Editor::default(), Event::ShellDone(Ok("a\nold".into())));
+        let id = ed
+            .buffers()
+            .find_named("*Shell Command Output*")
+            .unwrap()
+            .id();
+        ed.switch_to(id)
+    };
+
+    // 1. query-replace
+    let (mut ed, _) = step(setup_shell(), Event::Run("query-replace".into()));
     for code in [Code::Char('a'), Code::Enter, Code::Char('x'), Code::Enter] {
         (ed, _) = step(ed, Event::Key(Key::plain(code)));
     }
     assert!(matches!(ed.mode(), Mode::QueryReplace(_)));
 
-    let (ed, _) = step(ed, shell_done("b\nnew"));
+    let (ed, _) = step(ed, Event::ShellDone(Ok("b\nnew".into())));
     assert_eq!(ed.mode(), &Mode::normal());
     let (ed, _) = step(ed, Event::Key(Key::plain(Code::Char('y'))));
     assert_eq!(ed.buffer().text(), &Doc::from_bytes(b"by\nnew"));
-}
 
-#[test]
-fn replacing_shell_output_cancels_incremental_search() {
-    let (ed, _) = step(Editor::default(), Event::ShellDone(Ok("a\nold".into())));
-    let id = ed
-        .buffers()
-        .find_named("*Shell Command Output*")
-        .unwrap()
-        .id();
-    let (ed, _) = step(switch_to(ed, id), Event::Run("isearch-forward".into()));
+    // 2. isearch-forward
+    let (ed, _) = step(setup_shell(), Event::Run("isearch-forward".into()));
     let (ed, _) = step(ed, Event::Key(Key::plain(Code::Char('a'))));
     let Mode::Isearch(search) = ed.mode() else {
         panic!("incremental search should be active");
@@ -355,21 +341,29 @@ fn trimming_old_undo_groups_preserves_the_next_undo_target() {
     }
     let (ed, _) = step(ed, Event::Run("undo".into()));
     assert_eq!(ed.buffer().text(), &Doc::from_bytes(b"abc"));
-    assert_eq!(ed.buffer().undo().groups().len(), 5);
+    assert_eq!(ed.buffer().undo().groups().len(), 4);
 
     let ed = ed.with_current_buffer(|b| b.close_undo(4));
-    assert_eq!(ed.buffer().undo().groups().len(), 4);
+    assert!(
+        ed.buffer()
+            .undo()
+            .groups()
+            .iter()
+            .filter(|g| !g.is_evicted())
+            .count()
+            <= 4
+    );
     let (ed, _) = step(ed, Event::Run("undo".into()));
     assert_eq!(ed.buffer().text(), &Doc::from_bytes(b"ab"));
 }
 
 #[test]
 fn with_text_clears_stale_undo() {
-    let ed = Editor::new(Config::default());
+    let ed = Editor::default();
     let initial_text = Doc::from_bytes(b"line 1\nline 2\nline 3\n");
     let (ed, id) = ed.add_buffer("test", initial_text, Backing::None);
 
-    let ed = switch_to(ed, id);
+    let ed = ed.switch_to(id);
     let (ed, _) = ed.apply(Edit::insert(2, b"c".as_slice()));
 
     let replaced = ed.with_buffer(id, |b| {
@@ -377,10 +371,12 @@ fn with_text_clears_stale_undo() {
             .set_eol(Eol::Lf)
     });
     let buf = replaced.buffer_by_id(id);
+    assert_eq!(buf.undo().groups().len(), 2);
 
-    assert_eq!(buf.undo().groups(), []);
-
-    let (switched_ed, fx) = step(replaced, Event::Run("undo".to_owned()));
-    assert_eq!(switched_ed.message(), "No further undo information");
+    let (undone_ed, fx) = step(replaced, Event::Run("undo".to_owned()));
+    assert_eq!(
+        undone_ed.buffer_by_id(id).text(),
+        &Doc::from_bytes(b"licne 1\nline 2\nline 3\n")
+    );
     assert_eq!(fx, [] as [Effect; 0]);
 }

@@ -300,7 +300,7 @@ impl WeaveTree {
         );
 
         let mut tree = self;
-        if seam.is_empty()
+        if seam.is_none()
             && let Some(root) = tree.root.as_mut()
             && let Some(bytes) = insert.as_bytes()
             && let InPlaceEdit::Applied { inverse_root } =
@@ -324,14 +324,18 @@ impl WeaveTree {
         offset: usize,
         delete_len: usize,
         insert: InsertSource<'_>,
-        seam: SeamMerge,
+        seam: Option<SeamMerge>,
     ) -> (Self, Replace) {
         let insert_len = insert.len();
-        let parts = seam.parts();
-        let (k_left, k_right) = parts.original_trim;
+        let (k_left, k_right) = seam.map_or((0, 0), |s| {
+            (
+                usize::from(s.original_trim.0),
+                usize::from(s.original_trim.1),
+            )
+        });
         let start = offset - k_left;
         let (left_root, rest) = split_at(self.root, start);
-        let (inverse_insert, right_root) = if seam.is_empty() {
+        let (inverse_insert, right_root) = if seam.is_none() {
             split_at(rest, delete_len)
         } else {
             // Coalesce small seam fragments before the inverse is charged to undo.
@@ -341,8 +345,10 @@ impl WeaveTree {
             (join(left_seam, join(deleted, right_seam)), right_root)
         };
         let char_root = |ch: char| Self::from_bytes(ch.encode_utf8(&mut [0u8; 4]).as_bytes()).root;
-        let (trim_left, trim_right) = parts.insert_trim;
-        let (left_char, right_char) = parts.chars;
+        let (trim_left, trim_right) = seam.map_or((0, 0), |s| {
+            (usize::from(s.insert_trim.0), usize::from(s.insert_trim.1))
+        });
+        let (left_char, right_char) = seam.map_or((None, None), |s| s.chars);
         let mid_root = join(
             left_char.and_then(char_root),
             join(

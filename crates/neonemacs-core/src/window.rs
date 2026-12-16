@@ -1,5 +1,5 @@
 //! Window layout and `WindowManager` state (§5).
-//! Enforces I-19: selected < `layout.leaf_count()` at all times.
+//! Enforces I-13: selected < `layout.leaf_count()` at all times.
 
 use crate::buffer::BufferId;
 use alloc::boxed::Box;
@@ -59,12 +59,12 @@ impl Layout {
     /// The window at layout index `i`.
     ///
     /// # Panics
-    /// Panics if `i >= self.leaf_count()` (violating I-19).
+    /// Panics if `i >= self.leaf_count()` (violating I-13).
     #[must_use]
     pub fn leaf(&self, i: usize) -> &Window {
         match self {
             Self::Leaf(w) if i == 0 => w,
-            Self::Leaf(_) => panic!("window index out of range (I-19)"),
+            Self::Leaf(_) => panic!("window index out of range (I-13)"),
             Self::Split { first, second, .. } => {
                 let k = first.leaf_count();
                 if i < k {
@@ -79,12 +79,12 @@ impl Layout {
     /// Replaces the window at layout index `i` by the layout `f` builds from it.
     ///
     /// # Panics
-    /// Panics if `i >= self.leaf_count()` (violating I-19).
+    /// Panics if `i >= self.leaf_count()` (violating I-13).
     #[must_use]
     pub fn replace_leaf(self, i: usize, f: impl FnOnce(Window) -> Self) -> Self {
         match self {
             Self::Leaf(w) if i == 0 => f(w),
-            Self::Leaf(_) => panic!("window index out of range (I-19)"),
+            Self::Leaf(_) => panic!("window index out of range (I-13)"),
             Self::Split { dir, first, second } => {
                 let k = first.leaf_count();
                 if i < k {
@@ -102,12 +102,6 @@ impl Layout {
                 }
             }
         }
-    }
-
-    /// Replaces the window at layout index `i`. Panics when `i` is out of range (I-19).
-    #[must_use]
-    pub fn set_leaf(self, i: usize, w: Window) -> Self {
-        self.replace_leaf(i, |_| Self::Leaf(w))
     }
 
     fn replace_windows<I: Iterator<Item = Window>>(self, mut windows: I) -> (Self, I) {
@@ -148,7 +142,7 @@ impl Layout {
     }
 }
 
-/// Encapsulates layout tree and selected focus, maintaining I-19 invariant:
+/// Encapsulates layout tree and selected focus, maintaining I-13 invariant:
 /// `selected < layout.leaf_count()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowManager {
@@ -209,7 +203,7 @@ impl WindowManager {
 
     #[must_use]
     pub fn set_leaf(mut self, i: usize, w: Window) -> Self {
-        self.layout = self.layout.set_leaf(i, w);
+        self.layout = self.layout.replace_leaf(i, |_| Layout::Leaf(w));
         self
     }
 

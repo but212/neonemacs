@@ -3,7 +3,7 @@
 //!
 //! The core returns effects, and this module performs them in order. Each one yields one event,
 //! which goes back to the core. A Lua command runs inside the event that started it: the `run`
-//! function in Lua calls back into the core synchronously, with no `RefCell` borrow held (I-21).
+//! function in Lua calls back into the core synchronously, with no `RefCell` borrow held (I-15).
 
 pub mod file;
 pub mod lua;
@@ -23,6 +23,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 
@@ -76,9 +77,13 @@ pub enum ShellOutcome {
     ReloadInit,
 }
 
-/// Runs `command` in a background thread without blocking the editor UI (I-24).
+/// Runs `command` in a background thread without blocking the editor UI (I-17).
 #[must_use]
-pub fn spawn_shell(command: String, shell: ShellSpec) -> mpsc::Receiver<Result<String, String>> {
+pub fn spawn_shell(
+    command: String,
+    shell: impl Into<Arc<ShellSpec>>,
+) -> mpsc::Receiver<Result<String, String>> {
+    let shell = shell.into();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let res = run_shell_capped(&command, &shell, MAX_SHELL_OUTPUT);
@@ -134,7 +139,7 @@ impl Default for SessionConfig {
 
 /// Applies `event` in an interactive session using `probe` for `Effect::ProbeRecovery`.
 ///
-/// Spawns `RunShell` in the background (I-24) while performing other effects immediately. If
+/// Spawns `RunShell` in the background (I-17) while performing other effects immediately. If
 /// `shell_busy` is true, rejects new shell commands.
 /// `ReloadInit` is handed back to the caller, since the Lua state is borrowed here.
 #[must_use]
@@ -152,7 +157,7 @@ pub fn handle_interactive(
         if matches!(effect, Effect::RunShell { .. } | Effect::ReloadInit) {
             debug_assert!(
                 matches!(outcome, ShellOutcome::None),
-                "one step yields at most one RunShell or ReloadInit (I-15)"
+                "one step yields at most one RunShell or ReloadInit (I-11)"
             );
         }
         match effect {
@@ -196,15 +201,15 @@ fn with_owned_editor<R>(
     let ed = Rc::try_unwrap(cell)
         .unwrap_or_else(|_| panic!("editor cell still borrowed after Lua call"))
         .into_inner()
-        .expect("editor is not in the cell (I-21)");
+        .expect("editor is not in the cell (I-15)");
     (ed, result)
 }
 
 /// Runs `f` against the editor in `cell`, putting the returned editor back. The cell is `None`
-/// only during this call (I-21).
+/// only during this call (I-15).
 ///
 /// # Panics
-/// Panics if `cell` is `None` (violating I-21).
+/// Panics if `cell` is `None` (violating I-15).
 pub(crate) fn with_editor_cell<R>(
     cell: &RefCell<Option<Editor>>,
     f: impl FnOnce(Editor) -> (Editor, R),
@@ -212,14 +217,14 @@ pub(crate) fn with_editor_cell<R>(
     let ed = cell
         .borrow_mut()
         .take()
-        .expect("editor is not in the cell (re-entrant borrow, I-21)");
+        .expect("editor is not in the cell (re-entrant borrow, I-15)");
     let (ed, out) = f(ed);
     *cell.borrow_mut() = Some(ed);
     out
 }
 
 /// Performs `effects` against the editor in `cell`. Each event goes back to the core.
-/// No `RefCell` borrow is held while an effect runs (I-21).
+/// No `RefCell` borrow is held while an effect runs (I-15).
 fn perform_effects(
     cell: &Rc<RefCell<Option<Editor>>>,
     lua: Option<&Lua>,
@@ -235,7 +240,7 @@ fn perform_effects(
 }
 
 /// Runs Lua source with the API bound to `ed`. Commands that `run` performs take effect as they do from a key.
-/// `name` is the chunk name that error messages show: `=init.lua` reads as `init.lua:<line>:` (I-55).
+/// `name` is the chunk name that error messages show: `=init.lua` reads as `init.lua:<line>:` (I-35).
 pub(crate) fn run_source(
     ed: Editor,
     lua: &Lua,
@@ -244,7 +249,7 @@ pub(crate) fn run_source(
     probe: &RecoveryPolicy,
 ) -> (Editor, mlua::Result<()>) {
     with_owned_editor(ed, |cell| {
-        lua::with_api(lua, Rc::clone(cell), Rc::new(probe.clone()), |lua| {
+        lua::with_api(lua, Rc::clone(cell), probe.clone(), |lua| {
             lua.load(source).set_name(name).exec()
         })
     })
@@ -266,7 +271,7 @@ fn perform(
         Effect::WriteFile(request) => {
             let result = {
                 let guard = cell.borrow();
-                let ed = guard.as_ref().expect("editor is not in the cell (I-21)");
+                let ed = guard.as_ref().expect("editor is not in the cell (I-15)");
                 if !ed.is_write_pending(&request) {
                     Err("write is no longer pending".to_owned())
                 } else {
@@ -315,7 +320,7 @@ fn perform(
         Effect::RunLua { name } => Event::LuaDone(lua.map_or_else(
             || Err(format!("No command named {name}")),
             |lua| {
-                lua::with_api(lua, Rc::clone(cell), Rc::new(probe.clone()), |lua| {
+                lua::with_api(lua, Rc::clone(cell), probe.clone(), |lua| {
                     lua::call_lua(lua, &name)
                 })
                 .map_err(|e| e.to_string())
@@ -517,7 +522,7 @@ mod tests {
         ));
         let shell = perform(Effect::RunShell {
             command: "echo hi".to_owned(),
-            shell: ShellSpec::default(),
+            shell: Arc::new(ShellSpec::default()),
         });
         assert!(matches!(shell, Some(Event::ShellDone(Ok(s))) if s.starts_with("hi")));
         let lua_missing = perform(Effect::RunLua {
@@ -611,12 +616,15 @@ mod tests {
             panic!("expected a save-as write");
         };
         let request = request.clone();
+        let StatOutcome::Present(checkpoint) = file::inspect_disk(&destination) else {
+            panic!("expected destination metadata");
+        };
         let (ed, owner) = ed.add_buffer(
             "saved.txt",
             Doc::from_bytes(b"keep"),
             Backing::File {
                 path,
-                disk: file::disk_state(&destination),
+                disk: DiskState::Known(checkpoint),
             },
         );
         let ed = perform_all(ed, None, effects, &RecoveryPolicy::Disabled);

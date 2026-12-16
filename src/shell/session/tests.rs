@@ -2,7 +2,7 @@ use super::screen::print_styled_row;
 use super::*;
 use crate::core::effect::Event;
 use crate::core::{
-    Backing, Buffer, BufferId, Config, DiskState, Doc, Editor, Eol, FilePath, ShellSpec, TokenKind,
+    Backing, Buffer, BufferId, Config, DiskState, Doc, Editor, Eol, FilePath, ShellSpec,
     doc_range_bytes, parse_key_seq,
 };
 use crate::shell::recovery::{parse_recovery_file, recovery_file_name, write_recovery_file};
@@ -15,6 +15,7 @@ use crossterm::event::{
 };
 use crossterm::queue;
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
+use neonemacs_syntax::TokenKind;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
@@ -32,17 +33,13 @@ fn make_session() -> ShellSession {
     )
 }
 
-fn key_event(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> TermEvent {
+fn press(code: KeyCode, modifiers: KeyModifiers) -> TermEvent {
     TermEvent::Key(KeyEvent {
         code,
         modifiers,
-        kind,
+        kind: KeyEventKind::Press,
         state: KeyEventState::NONE,
     })
-}
-
-fn press(code: KeyCode, modifiers: KeyModifiers) -> TermEvent {
-    key_event(code, modifiers, KeyEventKind::Press)
 }
 
 #[test]
@@ -50,12 +47,18 @@ fn hostile_event_filtering_ignores_release_repeat_mouse_resize_and_unmapped_keys
     let mut session = make_session();
 
     let ignored_events = [
-        key_event(
-            KeyCode::Char('a'),
-            KeyModifiers::NONE,
-            KeyEventKind::Release,
-        ),
-        key_event(KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Repeat),
+        TermEvent::Key(KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+        }),
+        TermEvent::Key(KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Repeat,
+            state: KeyEventState::NONE,
+        }),
         press(KeyCode::F(12), KeyModifiers::NONE),
         press(KeyCode::CapsLock, KeyModifiers::NONE),
         TermEvent::Resize(120, 40),
@@ -253,7 +256,7 @@ fn find_file_probes_configured_directory_even_without_a_worker() {
         0,
         &RecoverySnapshot {
             buffer_id: BufferId(1),
-            path: Some(FilePath::resolve("", path).as_str().to_owned()),
+            path: FilePath::resolve("", path).as_str().to_owned(),
             name: "notes.txt".to_owned(),
             doc: Doc::from_bytes(b"unsaved"),
             eol: Eol::Lf,
@@ -584,7 +587,7 @@ fn reload(session: &mut ShellSession, src: &str) {
 
 #[test]
 fn reload_init_replaces_settings_and_keeps_documents() {
-    // I-58
+    // I-34
     let mut session = make_session();
     session.handle_event(&press(KeyCode::Char('a'), KeyModifiers::NONE));
     session.handle_event(&press(KeyCode::Char('b'), KeyModifiers::NONE));
@@ -630,7 +633,7 @@ fn reload_init_replaces_settings_and_keeps_documents() {
 
 #[test]
 fn a_failed_reload_keeps_the_previous_settings_and_commands() {
-    // I-54
+    // I-34
     let mut session = make_session();
     reload(
         &mut session,
@@ -763,12 +766,8 @@ fn idle_backup_reports_both_first_failures_after_a_prompt() {
         },
     );
     for (id, path) in &targets {
-        fs::create_dir(rec_dir.join(recovery_file_name(
-            std::process::id(),
-            *id,
-            Some(path.as_str()),
-        )))
-        .unwrap();
+        fs::create_dir(rec_dir.join(recovery_file_name(std::process::id(), *id, path.as_str())))
+            .unwrap();
     }
     session.ed = step(session.ed, CoreEvent::Run("find-file".to_owned())).0;
     assert!(matches!(session.ed.mode(), Mode::Prompt(_)));
@@ -829,11 +828,7 @@ fn idle_backup_retries_an_unchanged_snapshot_after_a_write_failure() {
     let prompt = session.ed.message().to_owned();
 
     // An existing directory at the destination makes the atomic rename fail.
-    let destination = rec_dir.join(recovery_file_name(
-        std::process::id(),
-        id,
-        Some(path.as_str()),
-    ));
+    let destination = rec_dir.join(recovery_file_name(std::process::id(), id, path.as_str()));
     fs::create_dir(&destination).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     let failed_at = loop {

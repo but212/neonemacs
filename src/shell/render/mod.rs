@@ -7,11 +7,10 @@ mod row;
 
 use crate::core::render::Rect;
 use crate::core::width::{Metrics, column};
-use crate::core::{
-    Buffer, Editor, HighlightScratch, LexState, Mode, Prefix, SyntaxDef, Window, line_at,
-};
+use crate::core::{Buffer, Editor, Mode, Window, line_at};
 pub use cell::{Cell, CellGlyph};
 use cell::{append_combining_mark, glyph};
+use neonemacs_syntax::{LexState, SyntaxDef, TokenSpans};
 use row::line_cells_with_scratch;
 use std::fmt::Write as _;
 
@@ -34,7 +33,7 @@ fn reversed_ranges(ed: &Editor) -> [Option<(usize, usize)>; 2] {
 /// Reusable per-frame scratch buffers for terminal cell-grid assembly.
 #[derive(Debug, Default)]
 pub struct RenderScratch {
-    highlight: HighlightScratch,
+    highlight: TokenSpans,
     status_buf: String,
 }
 
@@ -43,7 +42,7 @@ impl RenderScratch {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            highlight: HighlightScratch::new(),
+            highlight: TokenSpans::new(),
             status_buf: String::new(),
         }
     }
@@ -134,6 +133,7 @@ pub fn render_windows_with_scratch(
     }
 
     if rows > 0 && cols > 0 {
+        let prefix_label: String;
         let message = if let Some(p) = ed.echoed_prompt() {
             let width = p.cursor_width(m);
             let want = (width + 1).saturating_sub(cols);
@@ -143,12 +143,10 @@ pub fn render_windows_with_scratch(
             rest
         } else {
             match ed.mode() {
-                Mode::Normal {
-                    prefix: Prefix::CtlX,
-                } if ed.config().echo_prefix() => "C-x-",
-                Mode::Normal {
-                    prefix: Prefix::Meta,
-                } if ed.config().echo_prefix() => "ESC-",
+                Mode::Normal { prefix } if !prefix.is_empty() && ed.config().echo_prefix() => {
+                    prefix_label = prefix.describe();
+                    &prefix_label
+                }
                 _ => ed.message(),
             }
         };
@@ -173,7 +171,7 @@ fn window_cells_into(
     metrics: Metrics,
     marks: &[Option<(usize, usize)>],
     point_col: usize,
-    highlight: &mut HighlightScratch,
+    highlight: &mut TokenSpans,
 ) -> (usize, usize) {
     let text = buf.text();
     let height = area.text_height();
@@ -337,25 +335,14 @@ mod tests {
     use crate::core::render::scroll_with_areas;
     use crate::core::width::bytes_width;
     use crate::core::{
-        Backing, Code, Config, Doc, DocBuilder, Eol, Key, MAX_SLICE_BYTES, Setting, TokenKind,
-        Value, parse_key, step,
+        Backing, Code, Config, Doc, DocBuilder, Eol, Key, MAX_SLICE_BYTES, Setting, Value,
+        parse_key, step,
     };
     use crate::shell::{RecoveryPolicy, lua, perform_all};
+    use neonemacs_syntax::TokenKind;
     use std::num::NonZeroU8;
 
     const M8: Metrics = Metrics::new(NonZeroU8::new(8).unwrap(), false);
-
-    fn status_text_with_col(
-        buf: &Buffer,
-        point: usize,
-        display_col: usize,
-        width: usize,
-        m: Metrics,
-    ) -> String {
-        let mut out = String::new();
-        write_status_text_into(buf, point, display_col, width, m, &mut out);
-        out
-    }
 
     fn send_keys(mut ed: Editor, keys: &[Key]) -> Editor {
         for &key in keys {
@@ -375,10 +362,6 @@ mod tests {
             &mut grid,
         );
         (grid, cursor)
-    }
-
-    fn grid_row(grid: &[Cell], cols: usize, y: usize) -> &[Cell] {
-        &grid[y * cols..(y + 1) * cols]
     }
 
     fn row_strings(grid: &[Cell], cols: usize) -> Vec<String> {
@@ -403,7 +386,7 @@ mod tests {
     }
 
     fn reversed(grid: &[Cell], cols: usize, row: usize) -> Vec<bool> {
-        grid_row(grid, cols, row)
+        grid[row * cols..(row + 1) * cols]
             .iter()
             .map(|c| c.reverse)
             .collect()
@@ -485,7 +468,7 @@ mod tests {
         let ed = send_keys(ed, &[Key::ctrl('x'), Key::plain(Code::Char('2'))]);
         let (grid, _) = drawn(ed, 10, 8);
         let with_region = (0..8)
-            .filter(|&r| grid_row(&grid, 10, r).iter().any(|c| c.reverse))
+            .filter(|&r| grid[r * 10..(r + 1) * 10].iter().any(|c| c.reverse))
             .count();
         assert_eq!(with_region, 1);
     }
@@ -603,9 +586,7 @@ mod tests {
                 ..w
             });
             let (grid, _) = drawn(ed, 10, 4);
-            grid_row(&grid, 10, 0)
-                .iter()
-                .any(|c| c.style != TokenKind::Normal)
+            grid[..10].iter().any(|c| c.style != TokenKind::Normal)
         };
         assert!(styled(true));
         assert!(!styled(false));
@@ -679,11 +660,15 @@ mod tests {
         let buf = ed.buffer();
         let end = buf.text().total_bytes();
         let end_col = column(buf.text(), end, M8);
-        assert!(status_text_with_col(buf, end, end_col, 60, M8).contains("  2:10  "));
-        assert!(
-            status_text_with_col(buf, 0, column(buf.text(), 0, M8), 60, M8).contains("  1:1  ")
-        );
-        assert!(status_text_with_col(buf, end + 99, end_col, 60, M8).contains("  2:10  "));
+        let mut s = String::new();
+        write_status_text_into(buf, end, end_col, 60, M8, &mut s);
+        assert!(s.contains("  2:10  "));
+        s.clear();
+        write_status_text_into(buf, 0, column(buf.text(), 0, M8), 60, M8, &mut s);
+        assert!(s.contains("  1:1  "));
+        s.clear();
+        write_status_text_into(buf, end + 99, end_col, 60, M8, &mut s);
+        assert!(s.contains("  2:10  "));
     }
 
     #[test]
@@ -699,7 +684,15 @@ mod tests {
     fn status_line_large_point_percentage_calculation() {
         let text = Doc::from_bytes(b"hello world");
         let ed = Editor::new(Config::default()).with_current_buffer(|b| b.with_text(text));
-        let s = status_text_with_col(ed.buffer(), 5, column(ed.buffer().text(), 5, M8), 40, M8);
+        let mut s = String::new();
+        write_status_text_into(
+            ed.buffer(),
+            5,
+            column(ed.buffer().text(), 5, M8),
+            40,
+            M8,
+            &mut s,
+        );
         assert!(s.contains("45%"));
     }
 
@@ -797,8 +790,8 @@ mod tests {
         let at = huge.slice(0..OLD_SYNTAX_THRESHOLD).unwrap();
         let (small_grid, _) = drawn(multiline_viewport_editor(below, 3), 20, 3);
         let (large_grid, _) = drawn(multiline_viewport_editor(at, 3), 20, 3);
-        assert_eq!(grid_row(&small_grid, 20, 0)[0].style, TokenKind::Comment);
-        assert_eq!(grid_row(&large_grid, 20, 0), grid_row(&small_grid, 20, 0));
+        assert_eq!(small_grid[0].style, TokenKind::Comment);
+        assert_eq!(large_grid[..20], small_grid[..20]);
     }
 
     #[test]
@@ -809,15 +802,15 @@ mod tests {
             let (mut ed, _) =
                 scroll_with_areas(multiline_viewport_editor(doc, preceding.len()), 20, 3);
             let (grid, _) = render_grid(&ed, 20, 3);
-            assert_eq!(grid_row(&grid, 20, 0)[0].glyph, "l");
+            assert_eq!(grid[0].glyph, "l");
             if style == TokenKind::Comment {
-                assert_eq!(grid_row(&grid, 20, 0)[0].style, TokenKind::Normal);
+                assert_eq!(grid[0].style, TokenKind::Normal);
             }
             for _ in 0..6 {
                 (ed, _) = scroll_with_areas(ed, 20, 3);
             }
             let (grid, _) = render_grid(&ed, 20, 3);
-            assert_eq!(grid_row(&grid, 20, 0)[0].style, style);
+            assert_eq!(grid[0].style, style);
         }
     }
 
@@ -852,9 +845,9 @@ mod tests {
                     ..w
                 });
             let (grid, cursor) = drawn(ed, 20, 3);
-            assert_eq!(grid_row(&grid, 20, 0)[0].glyph, "l");
+            assert_eq!(grid[0].glyph, "l");
             assert_eq!(cursor, (0, 0));
-            assert_eq!(grid_row(&grid, 20, 0)[0].style, style);
+            assert_eq!(grid[0].style, style);
         }
     }
 
@@ -907,7 +900,7 @@ mod tests {
     fn echo_combining_mark_attaches_to_the_wide_base() {
         let ed = Editor::new(Config::default()).set_message("가\u{0301}x");
         let (grid, _) = render_grid(&ed, 6, 3);
-        let row2 = grid_row(&grid, 6, 2);
+        let row2 = &grid[2 * 6..3 * 6];
         assert_eq!(row2[0].glyph, "가\u{0301}");
         assert_eq!(row2[1].glyph, "");
         assert_eq!(row2[2].glyph, "x");
@@ -915,8 +908,8 @@ mod tests {
 
     #[test]
     fn render_windows_reuses_buffers_without_leaving_cells_from_the_previous_frame() {
-        use crate::core::SyntaxDef;
         use crate::core::render::scroll_with_areas;
+        use neonemacs_syntax::SyntaxDef;
 
         let def = SyntaxDef::new(
             "rust",

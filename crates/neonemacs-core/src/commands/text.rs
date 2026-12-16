@@ -6,9 +6,8 @@ use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
 
 use crate::width::{column, unit_width};
-use crate::{
-    Doc, DocBuilder, Edit, Editor, SyntaxDef, Unit, doc_range_bytes, line_end, line_start,
-};
+use crate::{Doc, DocBuilder, Edit, Editor, Unit, doc_range_bytes, line_end, line_start};
+use neonemacs_syntax::SyntaxDef;
 
 // Lua's %s in the bundled text commands: ASCII space and the five ASCII whitespace controls.
 const fn space(byte: u8) -> bool {
@@ -373,7 +372,8 @@ mod tests {
     use alloc::borrow::ToOwned;
     use alloc::vec;
 
-    fn demo_editor() -> Editor {
+    #[test]
+    fn text_builtins_edit_text_and_preserve_pending_effects() {
         let syntax = SyntaxDef::new(
             "demo",
             vec!["demo".to_owned()],
@@ -383,14 +383,9 @@ mod tests {
             vec![],
             false,
         );
-        Editor::default()
+        let base = Editor::default()
             .with_syntax_registry(|reg| reg.register(syntax))
-            .with_current_buffer(|b| b.set_name("sample.demo"))
-    }
-
-    #[test]
-    fn text_builtins_edit_text_and_preserve_pending_effects() {
-        let base = demo_editor();
+            .with_current_buffer(|b| b.set_name("sample.demo"));
         let pending = [
             Effect::ReloadInit,
             Effect::RunLua {
@@ -460,7 +455,18 @@ mod tests {
 
     #[test]
     fn comment_checks_growth_before_publishing_and_always_allows_uncomment() {
-        let ed = demo_editor()
+        let syntax = SyntaxDef::new(
+            "demo",
+            vec!["demo".to_owned()],
+            vec![],
+            Some("//".to_owned()),
+            vec![],
+            vec![],
+            false,
+        );
+        let ed = Editor::default()
+            .with_syntax_registry(|reg| reg.register(syntax))
+            .with_current_buffer(|b| b.set_name("sample.demo"))
             .insert_at(0, b"a\nb")
             .with_current_buffer(|b| b.set_mark(Some(0)))
             .move_point(3)

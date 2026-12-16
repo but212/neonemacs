@@ -2,7 +2,7 @@
 
 mod args;
 mod init;
-pub(crate) mod open;
+mod open;
 
 pub use args::{FileArg, Invocation, USAGE, parse_args};
 pub(crate) use init::configure;

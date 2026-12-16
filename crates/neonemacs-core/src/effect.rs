@@ -1,6 +1,6 @@
 //! What the core asks the shell to do (`Effect`) and what the shell reports back (`Event`).
 //!
-//! The core performs no I/O. Each `Effect` is answered by at most one `Event` (I-15).
+//! The core performs no I/O. Each `Effect` is answered by at most one `Event` (I-11).
 //! An interactive session handles `RunShell` and `ReloadInit` itself.
 
 use crate::buffer::{BufferId, BufferRevision};
@@ -9,21 +9,21 @@ use crate::{Doc, Eol, Key, ShellSpec};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::{any::Any, marker::PhantomData};
+use core::{any::Any, marker::PhantomData, num::NonZeroUsize};
 
 pub type Effects = Vec<Effect>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Reads the disk state of `path` (I-04).
+    /// Reads the disk state of `path` (I-03).
     StatDisk {
         target: StatTarget,
         path: FilePath,
     },
-    /// Writes a buffer atomically after the I-04 check or a confirmation. The host must
+    /// Writes a buffer atomically after the I-03 check or a confirmation. The host must
     /// return exactly one [`Event::Written`], including when it skips the write.
     WriteFile(WriteRequest),
-    /// Reads `path`. A file longer than `max_size` produces `ReadOutcome::TooLarge` without reading its body.
+    /// Reads `path`. When `max_size > 0`, a file longer than `max_size` produces `ReadOutcome::TooLarge` without reading its body.
     ReadFile {
         target: ReadTarget,
         path: FilePath,
@@ -38,12 +38,12 @@ pub enum Effect {
     DeleteRecovery(RecoveryCleanup),
     RunShell {
         command: String,
-        shell: ShellSpec,
+        shell: Arc<ShellSpec>,
     },
     RunLua {
         name: String,
     },
-    /// Reads `init.lua` again and replaces the settings and the Lua state with the result (I-58).
+    /// Reads `init.lua` again and replaces the settings and the Lua state with the result (I-34).
     ReloadInit,
 }
 
@@ -105,7 +105,7 @@ impl WriteRequest {
     }
 }
 
-/// Why a disk state was read (I-04).
+/// Why a disk state was read (I-03).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatTarget {
     /// Save buffer `id` to its own file. A change since the read asks first.
@@ -135,12 +135,15 @@ pub enum StatOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadTarget {
     /// A new buffer for the file. `show` selects it in the window.
-    Open { line: Option<usize>, show: bool },
+    Open {
+        line: Option<NonZeroUsize>,
+        show: bool,
+    },
     /// Reload the buffer `id` from its file.
     Revert(BufferId),
 }
 
-/// How `init.lua` was applied. The settings never hold part of it (I-54).
+/// How `init.lua` was applied. The settings never hold part of it (I-34).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InitLoad {
     /// There is no `init.lua`. The settings are the bundled ones.

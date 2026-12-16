@@ -1,4 +1,4 @@
-//! Encapsulates the interactive shell session, event loop state, and terminal rendering (I-22, I-24).
+//! Encapsulates the interactive shell session, event loop state, and terminal rendering (I-16, I-17).
 
 mod screen;
 #[cfg(test)]
@@ -62,7 +62,7 @@ impl ActiveShell {
         }
     }
 
-    /// Records that a second command was refused. The refusal left its own message (I-24).
+    /// Records that a second command was refused. The refusal left its own message (I-17).
     pub fn set_already_running(&mut self) {
         self.already_running = true;
         BUSY_MESSAGE.clone_into(&mut self.shown);
@@ -118,9 +118,11 @@ pub struct ShellSession {
     idle_backup_delay: Duration,
 }
 
-pub(super) fn update_editor(slot: &mut Editor, f: impl FnOnce(Editor) -> Editor) {
+pub(super) fn with_editor<R>(slot: &mut Editor, f: impl FnOnce(Editor) -> (Editor, R)) -> R {
     let ed = std::mem::take(slot);
-    *slot = f(ed);
+    let (ed, out) = f(ed);
+    *slot = ed;
+    out
 }
 
 impl ShellSession {
@@ -161,25 +163,28 @@ impl ShellSession {
     }
 
     /// Builds the settings and the Lua state again from `source`. They replace the current ones
-    /// only when `source` applies whole or is absent; the buffers and windows stay (I-54, I-58).
+    /// only when `source` applies whole or is absent; the buffers and windows stay (I-34).
     pub fn reload_init(&mut self, source: InitSource) {
         let absent = matches!(source, InitSource::Absent);
         let candidate = configure(Path::new(self.ed.cwd()), source, &self.recovery_probe);
-        let ed = std::mem::take(&mut self.ed);
-        let (ed, load) = match candidate {
-            Ok((fresh, lua)) => {
-                self.lua = lua;
-                let load = if absent {
-                    InitLoad::Absent
-                } else {
-                    InitLoad::Applied
-                };
-                (ed.adopt_settings(fresh), load)
-            }
-            Err(error) => (ed, InitLoad::Rejected(error.into_message())),
-        };
-        let (ed, fx) = step(ed, CoreEvent::InitLoaded(load));
-        self.ed = perform_all(ed, Some(&self.lua), fx, &self.recovery_probe);
+        let lua = &mut self.lua;
+        let probe = &self.recovery_probe;
+        with_editor(&mut self.ed, |ed| {
+            let (ed, load) = match candidate {
+                Ok((fresh, new_lua)) => {
+                    *lua = new_lua;
+                    let load = if absent {
+                        InitLoad::Absent
+                    } else {
+                        InitLoad::Applied
+                    };
+                    (ed.adopt_settings(fresh), load)
+                }
+                Err(error) => (ed, InitLoad::Rejected(error.into_message())),
+            };
+            let (ed, fx) = step(ed, CoreEvent::InitLoaded(load));
+            (perform_all(ed, Some(lua), fx, probe), ())
+        });
     }
 
     #[must_use]
@@ -195,14 +200,15 @@ impl ShellSession {
         {
             self.last_activity = Instant::now();
             let shell_busy = self.active_shell.is_some();
-            let (ed, outcome) = handle_interactive(
-                std::mem::take(&mut self.ed),
-                Some(&self.lua),
-                CoreEvent::Key(key),
-                shell_busy,
-                &self.recovery_probe,
-            );
-            self.ed = ed;
+            let outcome = with_editor(&mut self.ed, |ed| {
+                handle_interactive(
+                    ed,
+                    Some(&self.lua),
+                    CoreEvent::Key(key),
+                    shell_busy,
+                    &self.recovery_probe,
+                )
+            });
             match outcome {
                 ShellOutcome::Spawned(task) => {
                     self.active_shell = Some(ActiveShell::new(task));
@@ -225,7 +231,7 @@ impl ShellSession {
             let keep =
                 live.is_some_and(|b| b.modified() && b.file_path() == Some(tracked.path.as_str()));
             if !keep && let Some(worker) = &self.recovery {
-                worker.enqueue_remove(id, Some(tracked.path.clone()));
+                worker.enqueue_remove(id, tracked.path.clone());
             }
             keep
         });
@@ -260,7 +266,7 @@ impl ShellSession {
             let eol = buf.eol();
             worker.enqueue_write(RecoverySnapshot {
                 buffer_id: buf.id(),
-                path: Some(path.to_owned()),
+                path: path.to_owned(),
                 name: buf.name().to_owned(),
                 doc: doc.clone(),
                 eol,
@@ -285,9 +291,7 @@ impl ShellSession {
                 .tracked_backups
                 .get_mut(&snap.buffer_id)
                 .filter(|prev| {
-                    snap.path.as_deref() == Some(prev.path.as_str())
-                        && prev.eol == snap.eol
-                        && prev.doc == snap.doc
+                    snap.path == prev.path && prev.eol == snap.eol && prev.doc == snap.doc
                 })
             else {
                 continue;
@@ -307,7 +311,7 @@ impl ShellSession {
         }
     }
 
-    /// Periodic tick (I-24, I-64).
+    /// Periodic tick (I-17, I-40).
     pub fn tick(&mut self) {
         // 1. Check background shell task (only in Normal mode so active Prompt/Isearch/QueryReplace
         // echo state is never clobbered mid-input; completed output stays buffered in the channel).
@@ -318,16 +322,19 @@ impl ShellSession {
                 Some(result) => {
                     let owns_message = active.owns(self.ed.message());
                     self.active_shell = None;
-                    update_editor(&mut self.ed, |ed| {
+                    with_editor(&mut self.ed, |ed| {
                         let ed = if owns_message { ed.clear_message() } else { ed };
                         let (ed, fx) = step(ed, CoreEvent::ShellDone(result));
-                        perform_all(ed, Some(&self.lua), fx, &self.recovery_probe)
+                        (
+                            perform_all(ed, Some(&self.lua), fx, &self.recovery_probe),
+                            (),
+                        )
                     });
                     self.sync_clean_and_killed_buffers();
                 }
                 None if active.owns(self.ed.message()) => {
                     let status = active.format_status();
-                    update_editor(&mut self.ed, |ed| ed.set_message(status));
+                    with_editor(&mut self.ed, |ed| (ed.set_message(status), ()));
                 }
                 None => {}
             }
@@ -335,7 +342,7 @@ impl ShellSession {
         self.poll_backup_failures();
         if matches!(self.ed.mode(), Mode::Normal { .. }) && !self.backup_notice.is_empty() {
             let notice = std::mem::take(&mut self.backup_notice);
-            update_editor(&mut self.ed, |ed| ed.append_message(notice));
+            with_editor(&mut self.ed, |ed| (ed.append_message(notice), ()));
         }
         self.maybe_enqueue_idle_backups();
     }
@@ -364,7 +371,7 @@ impl ShellSession {
         Ok(())
     }
 
-    /// Draws, then handles waiting events and background tasks in a loop (I-22, I-24).
+    /// Draws, then handles waiting events and background tasks in a loop (I-16, I-17).
     ///
     /// # Errors
     /// Returns `io::Error` if terminal rendering, event polling, or reading fails.

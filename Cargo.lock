@@ -727,6 +727,7 @@ dependencies = [
  "crossterm",
  "mlua",
  "neonemacs-core",
+ "neonemacs-syntax",
  "portable-pty",
  "registore",
  "rustix",
@@ -739,10 +740,19 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "memchr",
+ "neonemacs-syntax",
  "proptest",
  "syn 3.0.10",
  "triomphe",
  "unicode-width",
+ "weave-tree",
+]
+
+[[package]]
+name = "neonemacs-syntax"
+version = "0.1.0"
+dependencies = [
+ "memchr",
  "weave-tree",
 ]
 

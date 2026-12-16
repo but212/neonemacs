@@ -50,7 +50,7 @@ pub(super) fn install_command_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
                 ctx.depth.set(ctx.depth.get() + 1);
                 (
                     Rc::clone(&ctx.cell),
-                    is_builtin(&name).then(|| Rc::clone(&ctx.probe)),
+                    is_builtin(&name).then(|| ctx.probe.clone()),
                 )
             };
             let result = if let Some(probe) = probe {
@@ -85,9 +85,9 @@ pub fn call_lua(lua: &Lua, name: &str) -> mlua::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::COMMANDS;
-    use crate::core::{Code, Config, Editor, Key, effect::Event, request_open, step};
+    use crate::core::{Code, Config, Editor, Key, effect::Event, request_open};
     use crate::shell::lua::new_state;
-    use crate::shell::lua::tests::{bootstrapped, script};
+    use crate::shell::lua::tests::{bootstrapped, perform_event, script};
     use crate::shell::{RecoveryPolicy, perform_all};
     use mlua::{Function, Table};
     use std::fs;
@@ -101,8 +101,7 @@ mod tests {
             r#"command("wide", function() set("fill-column", 33); run("undo") end)"#,
         );
         result.unwrap();
-        let (ed, fx) = step(ed, Event::Run("wide".to_owned()));
-        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
+        let ed = perform_event(ed, Some(&lua), Event::Run("wide".to_owned()));
         assert_eq!(ed.config().fill_column(), 33);
         let (ed, result) = script(&lua, ed, r#"command("undo", function() end)"#);
         assert!(result.is_err());
@@ -131,8 +130,7 @@ mod tests {
         );
         result.unwrap();
         assert!(lua.app_data_ref::<bool>().is_some_and(|value| *value));
-        let (ed, fx) = step(ed, Event::Run("test-command".to_owned()));
-        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
+        let ed = perform_event(ed, Some(&lua), Event::Run("test-command".to_owned()));
         assert_eq!(ed.message(), "registered");
     }
 
@@ -146,8 +144,7 @@ mod tests {
                command("outer", function() run("inner"); assert(get("fill-column") == 40) end)"#,
         );
         result.unwrap();
-        let (ed, fx) = step(ed, Event::Run("outer".to_owned()));
-        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
+        let ed = perform_event(ed, Some(&lua), Event::Run("outer".to_owned()));
         assert_eq!(ed.message(), "");
         assert_eq!(ed.config().fill_column(), 40);
     }
@@ -160,10 +157,14 @@ mod tests {
         let lua = new_state().unwrap();
         let ed = Editor::new(Config::default());
         let path_arg = ed.resolve_path(path.to_str().unwrap());
-        let (ed, fx) = request_open(ed, path_arg, None, true, Vec::new());
-        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
-        let (ed, fx) = step(ed, Event::Key(Key::plain(Code::Char('x'))));
-        let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
+        let (ed, fx) = request_open(ed, path_arg, None, true);
+        let ed = perform_all(
+            ed,
+            None,
+            fx.into_iter().collect(),
+            &RecoveryPolicy::Disabled,
+        );
+        let ed = perform_event(ed, None, Event::Key(Key::plain(Code::Char('x'))));
 
         let (ed, result) = script(
             &lua,
@@ -171,8 +172,7 @@ mod tests {
             r#"command("finish", function() run("save-buffer"); run("save-buffers-kill-emacs") end)"#,
         );
         result.unwrap();
-        let (ed, fx) = step(ed, Event::Run("finish".to_owned()));
-        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
+        let ed = perform_event(ed, Some(&lua), Event::Run("finish".to_owned()));
         assert!(ed.quit());
         assert_eq!(fs::read(&path).unwrap(), b"xabc");
     }
@@ -186,8 +186,7 @@ mod tests {
             r#"command("again", function() run("again") end)"#,
         );
         result.unwrap();
-        let (ed, fx) = step(ed, Event::Run("again".to_owned()));
-        let ed = perform_all(ed, Some(&lua), fx, &RecoveryPolicy::Disabled);
+        let ed = perform_event(ed, Some(&lua), Event::Run("again".to_owned()));
         assert_ne!(ed.message(), "");
         assert!(!ed.quit());
     }

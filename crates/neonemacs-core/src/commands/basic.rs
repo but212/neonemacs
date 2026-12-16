@@ -3,15 +3,8 @@
 use crate::buffer::BufferId;
 use crate::editor::{Confirm, Editor, LastCommand};
 use crate::width::{column, pos_and_column};
-use crate::window::{Dir, Window, WindowManager};
+use crate::window::{Dir, Window};
 use crate::{Doc, Edit, line_at, line_end, line_start};
-
-/// Helper for region lookup on `Editor`.
-pub fn region(ed: &Editor) -> Option<(usize, usize)> {
-    ed.buffer()
-        .mark()
-        .map(|m| (ed.window().point.min(m), ed.window().point.max(m)))
-}
 
 pub fn forward_char(ed: Editor) -> Editor {
     let p = ed.window().point;
@@ -118,10 +111,11 @@ pub fn delete_char(ed: Editor) -> Editor {
 }
 
 fn with_region(ed: Editor, f: impl FnOnce(Editor, usize, usize) -> Editor) -> Editor {
-    let Some((start, end)) = region(&ed) else {
+    let Some(mark) = ed.buffer().mark() else {
         return ed.set_message("The mark is not set now");
     };
-    f(ed, start, end)
+    let point = ed.window().point;
+    f(ed, point.min(mark), point.max(mark))
 }
 
 pub fn kill_region(ed: Editor) -> Editor {
@@ -204,21 +198,6 @@ pub fn split(ed: Editor, dir: Dir) -> Editor {
     ed.with_windows(|wm| wm.split(dir))
 }
 
-pub fn other_window(ed: Editor) -> Editor {
-    ed.with_windows(WindowManager::next_window)
-}
-
-pub fn delete_other_windows(ed: Editor) -> Editor {
-    ed.with_windows(WindowManager::delete_other_windows)
-}
-
-/// Shows buffer `id` in the selected window. The old buffer keeps its point.
-#[must_use]
-pub fn switch_to(ed: Editor, id: BufferId) -> Editor {
-    let index = ed.windows().selected();
-    ed.show_buffer_in_window(index, id)
-}
-
 /// Kills buffer `id`. A modified buffer asks first.
 #[must_use]
 pub fn kill_buffer(ed: Editor, id: BufferId) -> Editor {
@@ -242,6 +221,7 @@ mod tests {
     use crate::editor::{KillRing, Mode};
     use crate::file::Backing;
     use crate::test_support::{keys, set_mark, text, typ};
+    use alloc::format;
 
     fn builtin(ed: Editor, name: &str) -> Editor {
         let (ed, fx) = run_named(ed, name, vec![]);
@@ -262,7 +242,7 @@ mod tests {
 
     #[test]
     fn the_mark_is_active_until_an_edit_cancel_or_copy() {
-        // I-47
+        // I-28
         let ed = set_mark(keys(typ(Editor::default(), "abc"), "C-a"));
         assert!(ed.buffer().mark_active());
 
@@ -315,16 +295,7 @@ mod tests {
         assert_eq!(ed.window().point, 8);
     }
 
-    fn numbered(n: usize) -> String {
-        use core::fmt::Write;
-        let mut s = String::new();
-        for i in 0..n {
-            writeln!(s, "l{i}").unwrap();
-        }
-        s
-    }
-
-    /// Byte offset of line `i` in `numbered`: three bytes per line below 10, four from 10.
+    /// Byte offset of line `i` in `l0\nl1\n...`: three bytes per line below 10, four from 10.
     fn ls(i: usize) -> usize {
         if i < 10 { 3 * i } else { 30 + 4 * (i - 10) }
     }
@@ -340,7 +311,8 @@ mod tests {
 
     #[test]
     fn recenter_is_safe_before_first_render() {
-        let ed = typ(Editor::default(), &numbered(5));
+        let text_5: String = (0..5).map(|i| format!("l{i}\n")).collect();
+        let ed = typ(Editor::default(), &text_5);
         assert_eq!(ed.window().height, 0);
         let ed = builtin(ed, "recenter");
         // With no known height the point's own line becomes the top.
@@ -353,8 +325,8 @@ mod tests {
 
     #[test]
     fn recenter_puts_point_line_on_middle_row_and_clamps_to_start() {
-        let base =
-            typ(Editor::default(), &numbered(30)).with_window(|w| Window { height: 10, ..w });
+        let text_30: String = (0..30).map(|i| format!("l{i}\n")).collect();
+        let base = typ(Editor::default(), &text_30).with_window(|w| Window { height: 10, ..w });
         let ed = base.clone().with_window(|w| Window {
             point: ls(20),
             top: 0,
@@ -496,13 +468,13 @@ mod tests {
     fn buffers_remember_point_and_kill_falls_back() {
         let (ed, other) =
             typ(Editor::default(), "hi").add_buffer("b2", Doc::from_bytes(b"xyz"), Backing::None);
-        let ed = switch_to(ed, other);
+        let ed = ed.switch_to(other);
         assert_eq!(ed.window().point, 0);
         let ed = keys(ed, "C-e");
         assert_eq!(ed.window().point, 3);
-        let ed = switch_to(ed, BufferId(0));
+        let ed = ed.switch_to(BufferId(0));
         assert_eq!(ed.window().point, 2);
-        let ed = switch_to(ed, other);
+        let ed = ed.switch_to(other);
         assert_eq!(ed.window().point, 3);
 
         let ed = kill_buffer(ed, other);
@@ -523,9 +495,9 @@ mod tests {
     #[test]
     fn kill_modified_buffer_asks() {
         let (ed, other) = Editor::default().add_buffer("b2", Doc::default(), Backing::None);
-        let ed = switch_to(ed, other);
+        let ed = ed.switch_to(other);
         let ed = typ(ed, "x");
-        let ed = switch_to(ed, BufferId(0));
+        let ed = ed.switch_to(BufferId(0));
 
         let ed = kill_buffer(ed, other);
         assert!(matches!(
@@ -562,7 +534,7 @@ mod tests {
         let ed = keys(ed, "C-f C-w C-y");
         assert!(matches!(ed.last(), LastCommand::Yank { .. }));
         let (ed, other) = ed.add_buffer("other", Doc::default(), Backing::None);
-        let ed = switch_to(ed, other);
+        let ed = ed.switch_to(other);
         assert_eq!(ed.last(), LastCommand::Other);
     }
 }

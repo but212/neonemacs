@@ -3,10 +3,10 @@
 
 use crate::common::{keys, text, typ};
 
-use neonemacs::core::effect::{Effect, Event, StatTarget, WriteRequest};
+use neonemacs::core::effect::{Effect, Event, StatOutcome, StatTarget, WriteRequest};
 use neonemacs::core::{
     Backing, Code, Config, Confirm, DiskState, Doc, Editor, Eol, FilePath, Key, Mode, Prefix,
-    Setting, Value, Window, request_open, step, switch_to,
+    Setting, Value, Window, request_open, step,
 };
 use neonemacs::shell::{RecoveryPolicy, file, perform_all};
 
@@ -17,11 +17,30 @@ fn core_path(path: &Path) -> FilePath {
     FilePath::resolve("", path.to_str().unwrap())
 }
 
+fn disk_state(path: &Path) -> DiskState {
+    match file::inspect_disk(path) {
+        StatOutcome::Present(checkpoint) => DiskState::Known(checkpoint),
+        StatOutcome::Missing => DiskState::Missing,
+        StatOutcome::Failed(_) => DiskState::Unknown,
+    }
+}
+
 fn visit(ed: Editor, path: &Path) -> Editor {
     let path = ed.resolve_path(path.to_str().unwrap());
-    let (ed, fx) = request_open(ed, path, None, true, Vec::new());
-    let ed = perform_all(ed, None, fx, &RecoveryPolicy::Disabled);
+    let (ed, fx) = request_open(ed, path, None, true);
+    let ed = perform_all(
+        ed,
+        None,
+        fx.into_iter().collect(),
+        &RecoveryPolicy::Disabled,
+    );
     ed.with_window(|w| Window { point: 0, ..w })
+}
+
+fn save_as(ed: Editor, path: &Path) -> Editor {
+    let ed = keys(ed, "M-x");
+    let ed = keys(typ(ed, "write-file"), "RET");
+    keys(typ(ed, path.to_str().unwrap()), "RET")
 }
 
 #[test]
@@ -65,7 +84,7 @@ fn external_change_asks_before_overwrite() {
     assert_eq!(
         ed.mode(),
         &Mode::Normal {
-            prefix: Prefix::None
+            prefix: Prefix::none()
         }
     );
     assert_eq!(fs::read(&path).unwrap(), b"external change");
@@ -86,7 +105,7 @@ fn own_save_is_not_external() {
     assert_eq!(
         ed.mode(),
         &Mode::Normal {
-            prefix: Prefix::None
+            prefix: Prefix::none()
         }
     );
     assert_eq!(fs::read(&path).unwrap(), b"dabc");
@@ -96,7 +115,7 @@ fn own_save_is_not_external() {
     assert_eq!(
         ed.mode(),
         &Mode::Normal {
-            prefix: Prefix::None
+            prefix: Prefix::none()
         }
     );
     assert_eq!(fs::read(&path).unwrap(), b"deabc");
@@ -134,7 +153,7 @@ fn confirmed_missing_file_saves_without_asking() {
     assert_eq!(
         ed.mode(),
         &Mode::Normal {
-            prefix: Prefix::None
+            prefix: Prefix::none()
         }
     );
     assert_eq!(fs::read(&path).unwrap(), b"hi");
@@ -201,11 +220,7 @@ fn file_commands_find_goto_revert_write() {
     assert_eq!(text(&ed), "one\ntwo\nthree\n");
 
     let copy = dir.path().join("copy.txt");
-    ed = keys(ed, "M-x");
-    ed = typ(ed, "write-file");
-    ed = keys(ed, "RET");
-    ed = typ(ed, &copy.display().to_string());
-    let _ = keys(ed, "RET");
+    let _ = save_as(ed, &copy);
     assert_eq!(fs::read(&copy).unwrap(), b"one\ntwo\nthree\n");
 }
 
@@ -218,11 +233,7 @@ fn write_file_over_existing_file_asks_first() {
     fs::write(&other, b"precious").unwrap();
     let mut ed = visit(Editor::default(), &path);
 
-    ed = keys(ed, "M-x");
-    ed = typ(ed, "write-file");
-    ed = keys(ed, "RET");
-    ed = typ(ed, &other.display().to_string());
-    ed = keys(ed, "RET");
+    ed = save_as(ed, &other);
     assert!(matches!(
         ed.mode(),
         Mode::Confirm {
@@ -236,11 +247,8 @@ fn write_file_over_existing_file_asks_first() {
     assert_eq!(fs::read(&other).unwrap(), b"precious");
     assert_eq!(ed.buffer().name(), "f.txt");
 
-    ed = keys(ed, "M-x");
-    ed = typ(ed, "write-file");
-    ed = keys(ed, "RET");
-    ed = typ(ed, &other.display().to_string());
-    ed = keys(ed, "RET y");
+    ed = save_as(ed, &other);
+    ed = keys(ed, "y");
     assert_eq!(fs::read(&other).unwrap(), b"abc");
     assert_eq!(ed.buffer().name(), "other.txt");
 }
@@ -408,9 +416,7 @@ fn save_as_beside_a_long_filename(existing: bool) {
     let scratch = ed.buffer().id();
     let ed = visit(ed, &visited);
     assert_eq!(ed.buffer().file_path(), Some(core_path(&visited).as_str()));
-    let ed = keys(typ(switch_to(ed, scratch), "replace"), "M-x");
-    let ed = keys(typ(ed, "write-file"), "RET");
-    let ed = keys(typ(ed, target.to_str().unwrap()), "RET");
+    let ed = save_as(typ(ed.switch_to(scratch), "replace"), &target);
 
     assert_eq!(fs::read(&target).unwrap(), b"replace");
     if existing {
@@ -437,12 +443,7 @@ fn save_as_refuses_an_unproven_missing_alias_without_writing() {
     let ed = visit(ed, &visited);
     let owner = ed.buffer().id();
     assert_eq!(ed.buffer().file_path(), Some(core_path(&visited).as_str()));
-    let save_as = |ed| {
-        let ed = keys(ed, "M-x");
-        let ed = keys(typ(ed, "write-file"), "RET");
-        keys(typ(ed, target.to_str().unwrap()), "RET")
-    };
-    let ed = save_as(typ(switch_to(ed, scratch), "replace"));
+    let ed = save_as(typ(ed.switch_to(scratch), "replace"), &target);
     assert!(!target.exists());
     assert!(ed.buffer().modified());
     assert_eq!(ed.buffer().file_path(), None);
@@ -452,7 +453,7 @@ fn save_as_refuses_an_unproven_missing_alias_without_writing() {
     );
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 
-    let ed = save_as(ed.kill_buffer_id(owner));
+    let ed = save_as(ed.kill_buffer_id(owner), &target);
     assert_eq!(fs::read(&target).unwrap(), b"replace");
     assert_eq!(ed.buffer().file_path(), Some(core_path(&target).as_str()));
     assert!(!ed.buffer().modified());
@@ -511,21 +512,16 @@ fn save_as_does_not_create_a_missing_target_visited_through_a_link() {
                 disk: DiskState::Unknown,
             },
         );
-        switch_to(ed, id)
+        ed.switch_to(id)
     };
     assert_eq!(ed.buffer().file_path(), Some(core_path(&alias).as_str()));
     let owner = ed.buffer().id();
-    let save_as = |ed| {
-        let ed = keys(ed, "M-x");
-        let ed = keys(typ(ed, "write-file"), "RET");
-        keys(typ(ed, real.to_str().unwrap()), "RET")
-    };
-    let ed = save_as(typ(switch_to(ed, scratch), "replace"));
+    let ed = save_as(typ(ed.switch_to(scratch), "replace"), &real);
     assert!(!real.exists());
     assert!(ed.buffer().modified());
     assert_eq!(ed.buffer().file_path(), None);
 
-    let ed = save_as(ed.kill_buffer_id(owner));
+    let ed = save_as(ed.kill_buffer_id(owner), &real);
     assert_eq!(fs::read(&real).unwrap(), b"replace");
     assert!(!ed.buffer().modified());
 }
@@ -558,9 +554,7 @@ fn save_as_refuses_an_alias_of_another_buffers_file() {
         let ed = keys(typ(ed, "switch-to-buffer"), "RET");
         let ed = keys(typ(ed, "*scratch*"), "RET");
         assert_eq!(ed.buffer().name(), "*scratch*");
-        let ed = keys(typ(ed, "replace"), "M-x");
-        let ed = keys(typ(ed, "write-file"), "RET");
-        let ed = keys(typ(ed, destination.to_str().unwrap()), "RET");
+        let ed = save_as(typ(ed, "replace"), destination);
         assert!(matches!(
             ed.mode(),
             Mode::Confirm {
@@ -588,9 +582,7 @@ fn save_as_through_a_windows_alias_keeps_the_existing_name_and_marks_clean() {
         let requested = dir.path().join(alias);
         fs::write(&target, b"old").unwrap();
 
-        let ed = keys(typ(Editor::default(), "new"), "M-x");
-        let ed = keys(typ(ed, "write-file"), "RET");
-        let ed = keys(typ(ed, requested.to_str().unwrap()), "RET");
+        let ed = save_as(typ(Editor::default(), "new"), &requested);
         assert!(matches!(
             ed.mode(),
             Mode::Confirm {
@@ -639,8 +631,8 @@ fn save_symlink_target_and_stat_disk_consistency() {
         |_| Ok(()),
     )
     .unwrap();
-    let stat_via_link = file::disk_state(&link_file);
-    let stat_via_target = file::disk_state(&real_file);
+    let stat_via_link = disk_state(&link_file);
+    let stat_via_target = disk_state(&real_file);
 
     assert_eq!(
         DiskState::from(state_after_save),
@@ -664,7 +656,7 @@ fn save_creates_missing_parent_directories() {
 
     assert_eq!(fs::read(&nested).unwrap(), b"hello");
     assert!(!ed.buffer().modified());
-    assert_eq!(ed.buffer().backing().disk(), file::disk_state(&nested));
+    assert_eq!(ed.buffer().backing().disk(), disk_state(&nested));
 }
 
 #[test]
@@ -678,9 +670,7 @@ fn save_fails_gracefully_when_parent_is_a_regular_file() {
         .unwrap_err();
     assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
 
-    let ed = keys(typ(Editor::default(), "unsaved"), "M-x");
-    let ed = keys(typ(ed, "write-file"), "RET");
-    let ed = keys(typ(ed, blocked_target.to_str().unwrap()), "RET");
+    let ed = save_as(typ(Editor::default(), "unsaved"), &blocked_target);
 
     assert!(ed.buffer().modified());
     assert_eq!(ed.buffer().file_path(), None);
@@ -707,9 +697,7 @@ fn write_file_to_visited_missing_path_does_not_create_parent_dir() {
         Some(core_path(&shared_file).as_str())
     );
 
-    let ed = keys(typ(switch_to(ed, scratch), "conflict"), "M-x");
-    let ed = keys(typ(ed, "write-file"), "RET");
-    let ed = keys(typ(ed, shared_file.to_str().unwrap()), "RET");
+    let ed = save_as(typ(ed.switch_to(scratch), "conflict"), &shared_file);
 
     assert!(!shared_dir.exists());
     assert!(ed.buffer().modified());
