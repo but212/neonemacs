@@ -215,17 +215,6 @@ fn distinct_filenames(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
     false
 }
 
-/// Policy for missing parent directories during [`persist_checked`].
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum ParentPolicy {
-    /// Fail with `NotFound` if the parent directory does not exist.
-    RequireExisting,
-    /// Create missing parent directories (unless `path` is a symlink) and
-    /// roll back newly created directories if preparation or staging fails.
-    /// Does not roll back after atomic replacement succeeds.
-    CreateAndRollback,
-}
-
 fn first_missing_dir(dir: &Path) -> Option<PathBuf> {
     if dir
         .components()
@@ -261,17 +250,16 @@ fn rollback_dirs(parent: &Path, root: &Path) {
     }
 }
 
-/// Resolves the write target and runs `validate` at preparation and on both sides of
-/// atomic replacement. A post-replacement error does not undo the write. On success,
-/// metadata is sampled from the same open parent; it can be unavailable.
+/// Resolves the write target (creating missing parent directories unless `path` is a symlink and
+/// rolling them back on pre-commit failure) and runs `validate` at preparation and on both sides
+/// of atomic replacement. A post-replacement error does not undo the write. On success, metadata
+/// is sampled from the same open parent; it can be unavailable.
 pub fn persist_checked(
     path: &Path,
-    parents: ParentPolicy,
     validate: impl Fn(SaveDestination<'_>) -> io::Result<()>,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<Option<Metadata>> {
-    let created_root = if parents == ParentPolicy::CreateAndRollback
-        && !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+    let created_root = if !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
         && let Some(parent) = path.parent().filter(|&p| !p.as_os_str().is_empty())
     {
         let root = first_missing_dir(parent);
@@ -436,9 +424,7 @@ mod tests {
                 }
             }
         };
-        let result = persist_checked(&target, ParentPolicy::RequireExisting, validate, |w| {
-            w.write_all(b"new")
-        });
+        let result = persist_checked(&target, validate, |w| w.write_all(b"new"));
         assert!(result.is_err());
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_eq!(fs::read(&alias).unwrap(), b"keep");
@@ -531,9 +517,7 @@ mod tests {
             fs::rename(&replacement, &link).unwrap();
             Ok(())
         };
-        let result = persist_checked(&link, ParentPolicy::RequireExisting, validate, |w| {
-            w.write_all(b"replace")
-        });
+        let result = persist_checked(&link, validate, |w| w.write_all(b"replace"));
         assert_eq!(fs::read(&link).unwrap(), b"keep");
         assert_eq!(fs::read(&original).unwrap(), b"validated");
         assert_eq!(result.unwrap_err().to_string(), "save destination changed");
@@ -593,9 +577,7 @@ mod tests {
                 checks.set(checks.get() + 1);
                 Ok(())
             };
-            let result = persist_checked(&target, ParentPolicy::RequireExisting, validate, |w| {
-                w.write_all(b"replace")
-            });
+            let result = persist_checked(&target, validate, |w| w.write_all(b"replace"));
             assert_eq!(result.unwrap_err().to_string(), "destination is visited");
             assert_eq!(fs::read(&target).unwrap(), expected_contents);
         }
@@ -622,9 +604,7 @@ mod tests {
             link_dir(&visited, &other);
             Ok(())
         };
-        let result = persist_checked(&target, ParentPolicy::RequireExisting, validate, |w| {
-            w.write_all(b"replace")
-        });
+        let result = persist_checked(&target, validate, |w| w.write_all(b"replace"));
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_eq!(fs::read(original.join("note.txt")).unwrap(), b"validated");
         assert_eq!(result.unwrap_err().to_string(), "save directory changed");
@@ -697,5 +677,14 @@ mod tests {
                 DestinationUncertainty::PossibleAlias
             ))
         ));
+    }
+
+    #[test]
+    fn missing_parent_directory_returns_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no_such_dir").join("file.txt");
+        let err = persist_checked_in_existing_parent(&path, |_| Ok(()), |w| w.write_all(b"abc"))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }

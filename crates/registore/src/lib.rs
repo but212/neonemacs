@@ -5,10 +5,8 @@ mod destination;
 mod read;
 mod stage;
 
-pub use destination::{
-    DestinationMatch, DestinationUncertainty, ParentPolicy, SaveDestination, persist_checked,
-};
-pub use read::{BoundedRead, read_bounded, read_chunks};
+pub use destination::{DestinationMatch, DestinationUncertainty, SaveDestination, persist_checked};
+pub use read::read_chunks;
 pub use stage::persist;
 
 use cap_fs_ext::MetadataExt;
