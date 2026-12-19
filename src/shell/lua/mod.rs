@@ -87,7 +87,6 @@ pub fn new_state() -> mlua::Result<Lua> {
     let libs = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8;
     let lua = Lua::new_with(libs, LuaOptions::default())?;
     lua.set_memory_limit(LUA_MEMORY_LIMIT)?;
-    lua.gc_set_mode(mlua::state::GcMode::Generational(Default::default()));
     let g = lua.globals();
     for name in ["dofile", "loadfile", "load", "print", "warn", "collectgarbage"] {
         g.set(name, mlua::Value::Nil)?;
