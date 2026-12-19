@@ -1,6 +1,6 @@
 //! Lua `window` table: inspects and manipulates window layout and viewport from Lua.
 
-use mlua::{Lua, Table, Value};
+use mlua::{Lua, Table};
 
 use crate::core::Dir;
 
@@ -47,15 +47,9 @@ pub(super) fn install_window_api(lua: &Lua, g: &Table) -> mlua::Result<()> {
     )?;
     window_table.set(
         "focus",
-        lua.create_function(|lua, action: Value| {
-            let Value::String(action) = action else {
-                return Err(mlua::Error::RuntimeError(
-                    "window.focus expects 'next' or 'only'".to_owned(),
-                ));
-            };
-            let action = action.to_str()?;
+        lua.create_function(|lua, action: String| {
             let ctx = active_context(lua)?;
-            match &*action {
+            match action.as_str() {
                 "next" => mutate_editor(&ctx.cell, |ed| ed.other_window()),
                 "only" => mutate_editor(&ctx.cell, |ed| ed.delete_other_windows()),
                 other => {

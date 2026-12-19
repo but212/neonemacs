@@ -1123,6 +1123,28 @@ fn lua_view_mode_recenter_and_window_commands_work() {
     );
     assert_eq!(ed.window().point, line20);
 
+    // Clamp to line 0 when point is within half a viewport of the start
+    let line2 = ed.buffer().text().line_to_offset(2).unwrap();
+    let ed = ed.with_window(|w| Window {
+        point: line2,
+        top: line20,
+        ..w
+    });
+    let ed = perform_event(ed, Some(&lua), Event::Run("recenter".to_owned()));
+    assert_eq!(ed.window().top, 0);
+    assert_eq!(ed.window().point, line2);
+
+    // Safe before first render (height == 0): point's own line becomes top
+    let ed = ed.with_window(|w| Window {
+        height: 0,
+        point: line20,
+        top: 0,
+        ..w
+    });
+    let ed = perform_event(ed, Some(&lua), Event::Run("recenter".to_owned()));
+    assert_eq!(ed.window().top, line20);
+    assert_eq!(ed.window().point, line20);
+
     // split-window-below, split-window-right, other-window, delete-other-windows
     let ed = perform_event(ed, Some(&lua), Event::Run("split-window-below".to_owned()));
     assert_eq!(ed.windows().leaf_count(), 2);
