@@ -523,7 +523,7 @@ impl Editor {
 
     /// Switches to the buffer named `name`, creating an unbacked buffer (or `*scratch*`) if absent (I-06, I-26).
     #[must_use]
-    pub fn switch_to_named(self, name: &str) -> Self {
+    pub(crate) fn switch_to_named(self, name: &str) -> Self {
         if name.is_empty() {
             return self;
         }
